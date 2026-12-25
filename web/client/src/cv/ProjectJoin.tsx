@@ -16,7 +16,7 @@ import './join.css';
 
 // 把话题收进专项（v38 project_join）和跨专项移动（project_move）：
 // 桌面上从侧栏或专项一览页拖话题到专项上（侧栏的专项、专项一览页的专项卡、看板的专项卡），跨专项移动前弹一句确认；
-// 手机上在话题页点「移到专项」选择目标专项（跨专项同样先确认）。能不能收/移最后由 Covey 按磁盘记录定，它说不行时原样告诉你。
+// 电脑和手机都可在话题页点「移到专项」选择目标专项（跨专项同样先确认）。能不能收/移最后由 Covey 按磁盘记录定，它说不行时原样告诉你。
 
 /** 侧栏里普通话题能不能拖进专项：桌面、侧栏展开、Covey 认 project_join 时 SidebarBody 给 true；手机抽屉一直是 false */
 export const TopicDragOn = React.createContext<boolean>(false);
@@ -121,6 +121,13 @@ export function useProjectMove(): (t: SnapshotTopic, fromKey: string, fromTitle:
   }, [qc]);
 }
 
+const MoveNote: React.FC<{ from: string; to: string; onChecklist: boolean }> = ({ from, to, onChecklist }) => (
+  <div className="mj-confirm-note">
+    任务不中断，不用重选工作区，保留已有分支和 worktree。完成后回执与后续轮次归「{to}」，原专项分流中的问题会转给你处理。
+    {onChecklist ? <div className="mj-confirm-note warn">该话题关联「{from}」未完成的目标检查表条目，移走后会提醒原负责人改派。</div> : null}
+  </div>
+);
+
 /** 跨专项拖动放下后的一句确认弹窗（挂在 Shell 里，侧栏、专项一览页、看板共用） */
 export const ProjectMoveConfirm: React.FC = () => {
   const req: PendingMoveConfirm | null = useConfirmState();
@@ -159,11 +166,7 @@ export const ProjectMoveConfirm: React.FC = () => {
         <div className="mj-confirm-msg">
           确定把「{topicName(req.topic)}」从专项「{fromTitle}」移到「{req.to.title}」吗？
         </div>
-        <div className={`mj-confirm-note${onChecklist ? ' warn' : ''}`}>
-          {onChecklist
-            ? `提示：该会话关联了「${fromTitle}」未完成的目标检查表条目，移走后会提醒原负责人改派；在跑的一轮完成后将归属「${req.to.title}」。`
-            : `在跑的一轮照常继续，完成后回执与后续轮次归「${req.to.title}」；原专项分流中的问题会转给你处理。`}
-        </div>
+        <MoveNote from={fromTitle} to={req.to.title} onChecklist={onChecklist} />
         <div className="mj-confirm-act">
           <button type="button" className="btn sm" disabled={busy} onClick={close}>取消</button>
           <button type="button" className="btn sm pri" disabled={busy} onClick={() => void submitMove()}>
@@ -246,7 +249,7 @@ export function useJoinDrop(p: SnapshotProject, projects: readonly SnapshotProje
   return { props, cls, hint };
 }
 
-/** 手机话题页页头的「移到专项」：普通话题认 project_join、已在未结束专项里的话题认 project_move 才有 */
+/** 话题页页头的「移到专项」：普通话题认 project_join、已在未结束专项里的话题认 project_move 才有 */
 export const MoveToProjectButton: React.FC<{ t: SnapshotTopic; onOpen: () => void }> = ({ t, onOpen }) => {
   const ops = useOps();
   const { data: snap } = useSnapshot();
@@ -257,7 +260,7 @@ export const MoveToProjectButton: React.FC<{ t: SnapshotTopic; onOpen: () => voi
   const label: string = t.project_key ? '移到另一个专项' : '移到专项';
   return (
     <button type="button" className="btn sm" onClick={onOpen} title={label} aria-label={`把 ${topicName(t)} ${label}`} data-testid="move-to-project">
-      <FolderInput style={{ width: 13, height: 13 }} />
+      <FolderInput style={{ width: 13, height: 13 }} />移到专项
     </button>
   );
 };
@@ -287,27 +290,29 @@ export const MoveToProjectSheet: React.FC<{ t: SnapshotTopic; onClose: () => voi
     if (ok) onClose();
   };
   const confirmMove = async (): Promise<void> => {
-    if (!armed || !t.project_key) return;
+    if (!armed || !t.project_key || busy) return;
+    const current = list.find((p) => p.key === armed.key);
+    if (!current || !srcProject || !movable(t, snap?.butler_key, projects) || joinBlock(t, current, projects, allowMove)) {
+      setArmed(null);
+      toast.error('话题或专项状态有变化，请重新选择');
+      return;
+    }
     setBusy(armed.key);
-    const ok: boolean = await move(t, t.project_key, srcProject?.title ?? '原专项', armed);
+    const ok: boolean = await move(t, t.project_key, srcProject.title, current);
     setBusy('');
     setArmed(null);
     if (ok) onClose();
   };
   const onChecklist: boolean = !!srcProject?.checklist_topic_keys?.includes(t.key);
   return (
-    <Sheet title={t.project_key ? '移到另一个专项' : '移到专项'} onClose={onClose}>
+    <Sheet className="project-sheet" title={t.project_key ? '移到另一个专项' : '移到专项'} onClose={onClose}>
       <div className="mj-list" data-testid="move-sheet">
         {armed && t.project_key ? (
           <div className="mj-sheet-confirm">
             <div className="mj-confirm-msg">
               确定把「{topicName(t)}」从专项「{srcProject?.title ?? '原专项'}」移到「{armed.title}」吗？
             </div>
-            <div className={`mj-confirm-note${onChecklist ? ' warn' : ''}`}>
-              {onChecklist
-                ? `提示：该会话关联了「${srcProject?.title ?? '原专项'}」未完成的目标检查表条目，移走后会提醒原负责人改派。`
-                : `在跑的一轮照常继续，完成后回执归「${armed.title}」；原专项分流中的问题会转给你处理。`}
-            </div>
+            <MoveNote from={srcProject?.title ?? '原专项'} to={armed.title} onChecklist={onChecklist} />
             <div className="mj-confirm-act">
               <button type="button" className="btn sm" disabled={!!busy} onClick={() => setArmed(null)}>取消</button>
               <button type="button" className="btn sm pri" disabled={!!busy} onClick={() => void confirmMove()}>
@@ -323,7 +328,8 @@ export const MoveToProjectSheet: React.FC<{ t: SnapshotTopic; onClose: () => voi
                 : `把「${topicName(t)}」收进哪个专项？跑着的一轮照跑，负责人会收到回执。`}
             </div>
             {list.length ? list.map((p: SnapshotProject) => {
-              const why: string = joinBlock(t, p, projects, allowMove);
+              const why: string = !t.project_key && (!canDo(ops, 'project_join') || !joinable(t, snap?.butler_key))
+                ? '暂时不能收进专项' : joinBlock(t, p, projects, allowMove);
               return (
                 <button key={p.key} type="button" className="mj-row" disabled={!!why || !!busy} onClick={() => void pick(p)}>
                   <RoleAvatar name={p.avatar} />

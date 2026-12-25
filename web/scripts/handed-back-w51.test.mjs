@@ -7,6 +7,7 @@
  *   workbench.query.service.ts 单行清洗与 120 字上限、AnswerFoot React.memo 稳态、chatTurn.tsx 极简轮放行、
  *   covey.css 使用 var(--t3) 令牌并支持双端超长专项名换行防溢出。
  */
+import * as workspaceView from '../client/src/cv/workspaceView.ts';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -46,6 +47,7 @@ function loadAnswerFoot() {
       fmtTok: (n) => String(n),
       turnStats: (t) => (t.seconds ? { seconds: t.seconds } : null),
     },
+    './workspaceView': workspaceView,
     './v34': {
       criteriaSummary: (items) => {
         if (!Array.isArray(items) || !items.length) return { text: '', unmet: false };
@@ -146,4 +148,19 @@ test('契约 v63、BFF 单行截断透传、chatTurn 放行、React.memo 稳态�
   assert.match(css, /\.cv \.afoot-handed\{[^}]*color:var\(--t3\)/u);
   assert.match(css, /\.cv \.afoot-handed-t\{[^}]*overflow-wrap:anywhere/u);
   assert.match(css, /\.cv \.afoot-handed\{[^}]*min-width:0/u);
+});
+
+test('AnswerFoot 按每轮 ran_with 显示工作区，在详情里保留已知默认仓', () => {
+  const { AnswerFoot } = loadAnswerFoot();
+  const render = (ran_with) => renderToStaticMarkup(React.createElement(AnswerFoot, {
+    turn: makeTurn({ ran_with: { harness: 'Codex', workspace: 'covey', ...ran_with } }),
+  }));
+  const text = (html) => html.replace(/<[^>]+>/gu, '');
+  const local = render({ project_workspace: 'covey' });
+  assert.doesNotMatch(text(local), /covey/u);
+  assert.match(text(local), /本轮用量/u);
+  assert.match(local, /title="输入：Codex · covey/u);
+  assert.match(text(render({})), /covey/u);
+  assert.match(text(render({ workspace: 'old', project_workspace: 'covey' })), /old/u);
+  assert.match(text(render({ project_workspace: 'covey', worktree: { branch: 'feat/test' } })), /covey · 独立 worktree · feat\/test/u);
 });

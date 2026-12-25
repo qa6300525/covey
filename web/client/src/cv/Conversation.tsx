@@ -231,6 +231,7 @@ export const Conversation: React.FC<{
   butler?: boolean;
   head?: React.ReactNode;
   feedHeader?: React.ReactNode;
+  leadDraftRef?: React.Ref<(draft: string) => string>;
   feedOverlay?: React.ReactNode;
   /** 输入框下面那行小字；不给就是上下文 */
   extra?: React.ReactNode;
@@ -242,7 +243,7 @@ export const Conversation: React.FC<{
   launch?: LaunchBox | null;
   /** 大厅（T624）：管家、负责人和发到私聊的话题结论一条时间线；给 lead 时只看和这位负责人有关的部分，说的话都交给它 */
   room?: { lead?: { key: string; project: string } };
-}> = ({ topicKey, mode, who = '', placeholder, butler = false, head, feedHeader, feedOverlay, extra, config, onUserScroll, launch, room }) => {
+}> = ({ topicKey, mode, who = '', placeholder, butler = false, head, feedHeader, leadDraftRef, feedOverlay, extra, config, onUserScroll, launch, room }) => {
   const desktop: boolean = useIsDesktop();
   const qc = useQueryClient();
   const { data: snap } = useSnapshot();
@@ -1089,6 +1090,7 @@ export const Conversation: React.FC<{
 
   const {
     route,
+    hasQuote,
     councilModal,
     onText,
     sel,
@@ -1122,6 +1124,15 @@ export const Conversation: React.FC<{
     collabMap,
     onUnfollow: unfollowAndSync,
     onFollowBottom: onFollowOnSend,
+  });
+  React.useImperativeHandle(leadDraftRef, () => (draft: string) => {
+    const composer = input.current;
+    if (!leadKey || leadKey !== topicKey || !composer?.setText || !loaded) return '负责人对话尚未就绪，请稍后重试。';
+    if (hasOpenQuestion) return '负责人正在等回答，请先处理问题。可先复制下面的指令。';
+    if (composer.occupied || hasQuote) return '对话中已有草稿、附件或引用，已保留。可先复制下面的指令。';
+    composer.setText(draft);
+    if (desktop) requestAnimationFrame(() => input.current?.focus());
+    return '';
   });
   clearSelRef.current = () => { if (sel) clearSel(); };
 
@@ -1288,9 +1299,9 @@ export const Conversation: React.FC<{
   };
 
   const ownConfig: React.ReactNode = mode === 'topic' && !butler && (topic?.kind === 'topic' || topic?.kind === 'lead')
-    ? <ConfigBar topic={topic} workspace={data?.topic.workspace ?? ''} busy={running || toneOf(topic) === 'queued'} onStop={running ? stop : undefined} stopping={stopping} />
+    ? <ConfigBar topic={topic} project={snap?.projects.find((p) => p.key === topic.project_key)} workspace={data?.topic.workspace ?? ''} busy={running || toneOf(topic) === 'queued'} onStop={running ? stop : undefined} stopping={stopping} />
     : room?.lead && !butler && topic?.kind === 'lead'
-      ? <ConfigBar topic={topic} workspace={tq.data?.topic.workspace ?? ''} busy={leadBusy} onStop={leadBusy ? stop : undefined} stopping={stopping} />
+      ? <ConfigBar topic={topic} project={snap?.projects.find((p) => p.key === leadProject)} workspace={tq.data?.topic.workspace ?? ''} busy={leadBusy} onStop={leadBusy ? stop : undefined} stopping={stopping} />
       : butler && !room?.lead && topic?.kind === 'butler' && topic.config
         ? <ConfigBar topic={topic} workspace={topic.config.workspace ?? ''} busy={running || toneOf(topic) === 'queued'} />
         : undefined;

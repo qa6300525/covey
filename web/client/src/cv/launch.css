@@ -30,3 +30,14 @@
   .cv .lx-hint{padding:0 14px 6px}
   .cv .lx-page-in{width:calc(100% - 24px);padding:16px 0 30px}
 }
+
+.cv .lx-project{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;gap:6px 12px;padding:4px 0 12px}
+.cv .lx-project .mp-label{font-size:14px;font-weight:600;color:var(--t1)}
+.cv .lx-place-hint{grid-column:1/-1;color:var(--t2);font-size:12px;line-height:1.6;overflow-wrap:anywhere}
+.cv .lx-advanced{display:flex;align-items:center;gap:6px;min-height:40px;font-size:13px;font-weight:500;color:var(--t1);border-top:1px solid var(--line);width:100%;text-align:left}
+.cv .lx-advanced span{margin-left:auto;color:var(--t3);font-size:12px;font-weight:400}
+.cv .lx-restore{font-size:12px;color:var(--accent-t);min-height:34px}
+.cv.m .lx-advanced,.cv.m .lx-restore{min-height:44px}
+/* 把导航条留在滚动容器外，键盘聚焦和滚动定位也能避开它。 */
+.cv.m .lx-page{margin-bottom:var(--tabbar)}
+.cv.m .lx-page .lx-page-in{padding-bottom:30px}

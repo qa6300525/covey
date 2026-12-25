@@ -1,3 +1,4 @@
+import * as workspaceView from '../client/src/cv/workspaceView.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
@@ -626,6 +627,7 @@ test('NewTopic 侧栏首次开题回归：URL 指定目标副节点设置不可�
       '@client/src/hooks/use-workbench': { useSettings: getSettings },
       '@client/src/lib/workbench-format': {},
       './Head': {},
+      './ProjectJoin': { useProjectJoin: () => undefined },
       './launch': hook,
       './Composer': { Composer: ComposerSym },
       './LaunchPanel': {},
@@ -731,6 +733,7 @@ test('NewTopic 冷启动回归：/api/me 首次失败前不锁死为本机，发
     '@client/src/hooks/use-workbench': { useSettings: getSettings },
     '@client/src/lib/workbench-format': {},
     './Head': {},
+    './ProjectJoin': { useProjectJoin: () => undefined },
     './launch': hook,
     './Composer': { Composer: ComposerSym },
     './LaunchPanel': {},
@@ -1202,6 +1205,7 @@ test('T244 复核回归 4：直达新节点会话在快照缺行时兜底使用 
     },
     '@client/src/lib/workbench-format': { errorText: String, shortTime: () => '' },
     './Conversation': { Conversation: 'Conversation' },
+    './workspaceView': workspaceView,
     './Head': { Head: HeadSym },
     './store': { setTopicRail: () => {}, useUi: () => ({ topicRail: '' }) },
     './MarqueeTitle': { MarqueeTitle: 'MarqueeTitle' },

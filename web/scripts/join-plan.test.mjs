@@ -204,10 +204,10 @@ test('拖动在桌面侧栏、看板与专项一览页接线，手机抽屉不�
   assert.match(ui, /确定把「\{topicName\(req\.topic\)\}」从专项「\{fromTitle\}」移到「\{req\.to\.title\}」吗？/u);
 });
 
-test('手机：「移到专项」在话题页头，面板画在页头外面，支持跨专项确认', () => {
+test('桌面和手机：「移到专项」在话题页头，面板画在页头外面，支持跨专项确认', () => {
   const page = src('TopicPage.tsx');
   assert.match(page, /<MoveToProjectButton t=\{t\} onOpen=\{\(\) => setMoving\(true\)\} \/>/u);
-  assert.match(page, /\/>\n\s*\{moving && !desktop \? <MoveToProjectSheet t=\{t\} onClose=\{\(\) => setMoving\(false\)\} \/> : null\}\n\s*<\/>/u);
+  assert.match(page, /\/>\n\s*\{moving \? <MoveToProjectSheet key=\{t\.project_key\} t=\{t\} onClose=\{\(\) => setMoving\(false\)\} \/> : null\}\n\s*<\/>/u);
   const ui = src('ProjectJoin.tsx');
   assert.match(ui, /canDo\(ops, 'project_join'\)/u);
   assert.match(ui, /canDo\(ops, 'project_move'\)/u);

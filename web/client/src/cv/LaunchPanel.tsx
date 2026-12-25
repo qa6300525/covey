@@ -24,6 +24,7 @@ import {
 } from './launch';
 import { opWords } from './opWords';
 import { sendOp, type OpResult } from './sendOp';
+import { launchPlaceHint } from './workspaceView';
 import './settings.css';
 import './launch.css';
 import './picker.css';
@@ -54,12 +55,45 @@ function bestHealth(models: LaunchModel[]): ModelHealthBadge | undefined {
   return undefined;
 }
 
+export const LaunchProject: React.FC<{ box: LaunchBox }> = ({ box }) => {
+  const independent = box.sel.run_mode === 'worktree' && !onDevice(box.data, box.sel);
+  const node = box.activeWorkspaces.find((w) => w.name === box.sel.workspace)?.exec_node;
+  const hint = launchPlaceHint(box.project, box.sel.workspace, box.inherited, independent);
+  return (
+    <div className="lx-project">
+      {box.projects.length || box.projectKey ? (
+        <>
+          <span className="mp-label">所属专项</span>
+          <CustomSelect
+            label="所属专项"
+            searchable
+            searchPlaceholder="搜索专项…"
+            options={[
+              { value: '', text: '普通话题（不加入专项）' },
+              ...box.projects.map((p) => ({ value: p.key, text: p.title })),
+            ]}
+            value={box.projectKey}
+            onPick={box.selectProject}
+            disabled={box.phase === 'sending'}
+          />
+        </>
+      ) : null}
+      <div className="lx-place-hint" role="status">
+        {node ? `远端 · ${node} · ${hint} · 仅原目录` : hint}
+        {box.project ? ' · 开好后收进专项' : null}
+      </div>
+    </div>
+  );
+};
+
 /** 配置面板：自定义分段 Harness/预算 + 带可用性标签与一键探活的模型选择器 */
 export const LaunchPanel: React.FC<{ box: PanelBox; className?: string; foot?: React.ReactNode }> = ({ box, className, foot }) => {
   // 面板开着（挂着）时设置每 10 秒取一次：模型可用的小绿点、测一下的结果在里面
   useSettings(true);
   usePeerSettings(!!box.peerUrl, box.peerUrl);
   const { data, sel } = box;
+  const launch = 'projectKey' in box ? box as LaunchBox : null;
+  const [advanced, setAdvanced] = useState(false);
   const qc = useQueryClient();
   const [probing, setProbing] = useState<string>('');
   const m: LaunchModel | undefined = data.models.find((x: LaunchModel) => x.key === sel.model);
@@ -113,7 +147,7 @@ export const LaunchPanel: React.FC<{ box: PanelBox; className?: string; foot?: R
     : [];
   const local = useMemo(() => workspacesForExecNode(workspaceList, undefined), [workspaceList]);
   const localDefault = local.find((w) => w.name === data.preselect.workspace) ?? local[0];
-  const chooseWorkspace = (name: string) => box.edit((d, s) => pickWorkspace(d, s, name));
+  const chooseWorkspace = launch?.chooseWorkspace ?? ((name: string) => box.edit((d, s) => pickWorkspace(d, s, name)));
   const activePlaceWorkspaces = useMemo(
     () => workspacesForExecNode(workspaceList, current?.exec_node),
     [workspaceList, current?.exec_node],
@@ -167,6 +201,7 @@ export const LaunchPanel: React.FC<{ box: PanelBox; className?: string; foot?: R
   return (
     <div className={`lx-panel${className ? ` ${className}` : ''}`}>
       <div className="mp-wrap">
+        {launch && !className ? <LaunchProject box={launch} /> : null}
         {/* 机器节点选择（新建会话时展示主节点与全部已接入副节点及其在线状态） */}
         {hasNodePicker ? (
           <div className="mp-row">
@@ -425,9 +460,15 @@ export const LaunchPanel: React.FC<{ box: PanelBox; className?: string; foot?: R
           </div>
         </div>
 
-        {/* 附加配置区（普通话题：工作区、运行方式、工作模式、脱敏） */}
-        {modes.length || place || m?.redaction ? (
-          <div className="mp-extras">
+        {launch ? (
+          <button type="button" className="lx-advanced" aria-expanded={advanced} onClick={() => setAdvanced(!advanced)}>
+            高级设置
+            <span>{current?.exec_node ? '工作目录 · 仅原目录' : '工作区与运行方式'}</span>
+            {advanced ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
+          </button>
+        ) : null}
+        {place && (!launch || advanced) ? (
+          <div className="mp-extras" data-testid="launch-place">
             {place && workspaceOptions.length > 0 ? (
               <div className="mp-extra-item">
                 <span className="mp-label">{current?.exec_node ? '工作目录' : '工作区'}</span>
@@ -459,6 +500,13 @@ export const LaunchPanel: React.FC<{ box: PanelBox; className?: string; foot?: R
                 {device ? <span className="mp-extra-note">设备上只能原目录</span> : null}
               </div>
             ) : null}
+            {launch && !current?.exec_node ? (
+              <button type="button" className="lx-restore" onClick={launch.restorePlace}>恢复默认</button>
+            ) : null}
+          </div>
+        ) : null}
+        {modes.length || m?.redaction ? (
+          <div className="mp-extras">
             {modes.length ? (
               <div className="mp-extra-item">
                 <span className="mp-label">工作模式</span>
@@ -514,6 +562,7 @@ export const LaunchLine: React.FC<{ box: LaunchBox }> = ({ box }) => {
       {fresh ? (
         <>
           <div className="lx-tags">
+            {box.project ? <span className="lx-tag">{box.project.title}</span> : null}
             {summaryTags(box.data, box.sel, box.selectedNodeLabel).map((t: string, i: number) => (
               <span className="lx-tag" key={`${i}-${t}`}>{t}</span>
             ))}
@@ -534,7 +583,7 @@ export const LaunchNote: React.FC<{ box: LaunchBox }> = ({ box }) => {
   return (
     <>
       {worktree ? <div className="lx-hint">独立 worktree 要在飞书启动卡上点开始（建 worktree 只有启动卡能做）</div> : null}
-      {box.phase === 'sending' ? <div className="lx-hint">正在开话题…</div> : null}
+      {box.phase === 'sending' ? <div className="lx-hint">{box.message || (box.project ? '正在开话题，请留在本页等待收进专项…' : '正在开话题…')}</div> : null}
       {box.executionBlocked && <div className="lx-hint bad" role="status">{box.executionBlocked}</div>}
       {box.phase === 'failed' ? <div className="lx-hint bad" role="alert">{box.message}</div> : null}
       {box.phase === 'late' ? <div className="lx-hint" role="status">{box.message}</div> : null}

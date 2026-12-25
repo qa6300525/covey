@@ -764,7 +764,7 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
   const [oldOpen, setOldOpen] = useState<boolean>(() => pref('grp.old', '0') === '1');
   const [expiredOpen, setExpiredOpen] = useState(false);
   const [oldWas, setOldWas] = useState<string>('');
-  const [topicMode, setTopicMode] = useState<'ws' | 'time'>(() => (pref('side.topicMode', 'ws') === 'time' ? 'time' : 'ws'));
+  const [topicMode, setTopicMode] = useState<'ws' | 'time'>(() => (pref('side.topicMode', 'time') === 'ws' ? 'ws' : 'time'));
   const [emptyWsOpen, setEmptyWsOpen] = useState<boolean>(() => pref('ws.__empty__', '0') === '1');
   const [archOpen, setArchOpen] = useState<boolean>(() => pref('ws.__archived__', '0') === '1');
   const [archWas, setArchWas] = useState<string>('');
@@ -918,7 +918,8 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
     const archivedTopics: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => !!t.archived).sort(byRecent);
     const activeLoose: SnapshotTopic[] = loose.filter((t: SnapshotTopic) => !t.archived);
     const looseHot: SnapshotTopic[] = activeLoose.filter(isHot);
-    const numbered: SnapshotTopic[] = [...looseHot, ...activeLoose.filter((t: SnapshotTopic) => !isHot(t) && !!t.number)];
+    // loose 已按最近更新排序。筛选时保持原顺序，避免旧的运行中话题越过较新的回答。
+    const numbered: SnapshotTopic[] = activeLoose.filter((t: SnapshotTopic) => isHot(t) || !!t.number);
     const unnumbered: SnapshotTopic[] = activeLoose.filter((t: SnapshotTopic) => !isHot(t) && !t.number);
     const isIdleTopic = (t: SnapshotTopic): boolean => !isHot(t) && !t.unseen && now - t.updated_at > QUIET_DAYS * 86400;
     const freshNumbered: SnapshotTopic[] = numbered.filter((t: SnapshotTopic) => !isIdleTopic(t));

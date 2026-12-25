@@ -4,6 +4,7 @@ import { ChevronDown, GitMerge, Search } from 'lucide-react';
 import type { SnapshotProject, SnapshotTopic } from '@shared/api.interface';
 import type { ProgressCard } from '@shared/projectProgress';
 import { isRunning, isWaiting } from './lib';
+import { progressHomeMode } from './progressGraph';
 import { SessionChip } from './SessionChip';
 import './projectProgress.css';
 
@@ -29,16 +30,19 @@ function Sources({ card }: { card: ProgressCard }) {
 }
 
 interface HomeProps {
+  splitAction?: React.ReactNode;
   p: SnapshotProject;
   topics: SnapshotTopic[];
   lead: SnapshotTopic;
   expanded: boolean;
   taken: Set<string>;
   open: (id?: string) => void;
+  close?: () => void;
+  desktop?: boolean;
 }
 const topicLabel = (t: SnapshotTopic) => t.number ? `T${t.number}` : t.title;
 const readKey = (pid: string) => `covey:progress:${pid}`;
-export function ProgressHome({ p, topics, lead, taken, expanded, open }: HomeProps) {
+export function ProgressHome({ p, topics, lead, taken, expanded, open, close, desktop = true, splitAction }: HomeProps) {
   const s = p.progress_summary!;
   const { current, focus } = s;
   const [read, setRead] = React.useState(() => {
@@ -49,6 +53,11 @@ export function ProgressHome({ p, topics, lead, taken, expanded, open }: HomePro
     setRead(s.revision);
     try { localStorage.setItem(readKey(p.key), s.revision); } catch { /* Private browsing. */ }
   }, [expanded, read, p.key, s.revision]);
+  const mode = progressHomeMode(desktop, expanded);
+  const toggle = () => {
+    if (expanded && close) close();
+    else open(current?.id || focus?.id);
+  };
   const waiting = topics.find((t) => !taken.has(t.key) && isWaiting(t));
   const running = topics.find((t) => isRunning(t));
   const gap = topics.find((t) => t.key === s.gap_topic);
@@ -62,33 +71,41 @@ export function ProgressHome({ p, topics, lead, taken, expanded, open }: HomePro
   const nextLine = <><em>下一步</em><span>{next}</span></>;
   const metrics = current?.metrics ?? [];
   return (
-    <section className="pg-home" aria-label="专项进展">
-      <div className="pg-tools">
-        <Link to={`/projects/${encodeURIComponent(p.key)}/graph`}>{topics.length} 个话题 ›</Link>
-        <button type="button" onClick={() => open()}><Search size={14} />找路线</button>
-        <span className="pg-spacer" />
-        <SessionChip topic={lead} />
-      </div>
+    <section className={mode.collapsed ? 'pg-home pg-collapsed' : 'pg-home'} aria-label="专项进展" data-collapsed={mode.collapsed ? 'true' : undefined}>
+      {mode.showTools ? (
+        <div className="pg-tools">
+          <Link to={`/projects/${encodeURIComponent(p.key)}/graph`}>{topics.length} 个话题 ›</Link>
+          <button type="button" onClick={() => open()}><Search size={14} />找路线</button>
+          {splitAction}
+          <span className="pg-spacer" />
+          <SessionChip topic={lead} />
+        </div>
+      ) : null}
       <div className="pg-card">
         <div className="pg-title">
           <GitMerge size={16} /><strong>{read && read !== s.revision ? '进展有更新' : '专项进展'}</strong>
-          <button type="button" className="pg-metrics" onClick={() => open(current?.id)}>
-            {metrics.length ? <><span>{metrics[0].basis}</span>{metrics.map((m) => <b key={m.name}>{m.name} {m.value}{m.unit}</b>)}</> : <span>{current?.title || (s.total ? `${s.total} 次尝试` : '')}</span>}
-          </button>
-          <button type="button" className="pg-toggle" aria-expanded={false} onClick={() => open(current?.id || focus?.id)}>
-            展开完整进展<ChevronDown size={16} />
+          {mode.collapsed ? splitAction : null}
+          {mode.showMetrics ? (
+            <button type="button" className="pg-metrics" onClick={() => open(current?.id)}>
+              {metrics.length ? <><span>{metrics[0].basis}</span>{metrics.map((m) => <b key={m.name}>{m.name} {m.value}{m.unit}</b>)}</> : <span>{current?.title || (s.total ? `${s.total} 次尝试` : '')}</span>}
+            </button>
+          ) : null}
+          <button type="button" className="pg-toggle" aria-expanded={mode.toggleExpanded} onClick={toggle}>
+            {mode.toggleLabel}<ChevronDown size={16} />
           </button>
         </div>
-        <div className="pg-body">
-          {current ? <button type="button" className="pg-mini" onClick={() => open(current.id)}><Sources card={current} /></button> : null}
-          <div className="pg-lines">
-            {urgent ? <Link className="pg-line" to={`/topics/${encodeURIComponent(urgent.key)}`}>{note}</Link>
-              : <button type="button" className="pg-line" onClick={() => open(focus?.id)}>{note}</button>}
-            {next && next !== text ? (s.next
-              ? <button type="button" className="pg-line" onClick={() => open('next')}>{nextLine}</button>
-              : running && <Link className="pg-line" to={`/topics/${encodeURIComponent(running.key)}`}>{nextLine}</Link>) : null}
+        {mode.showBody ? (
+          <div className="pg-body">
+            {current ? <button type="button" className="pg-mini" onClick={() => open(current.id)}><Sources card={current} /></button> : null}
+            <div className="pg-lines">
+              {urgent ? <Link className="pg-line" to={`/topics/${encodeURIComponent(urgent.key)}`}>{note}</Link>
+                : <button type="button" className="pg-line" onClick={() => open(focus?.id)}>{note}</button>}
+              {next && next !== text ? (s.next
+                ? <button type="button" className="pg-line" onClick={() => open('next')}>{nextLine}</button>
+                : running && <Link className="pg-line" to={`/topics/${encodeURIComponent(running.key)}`}>{nextLine}</Link>) : null}
+            </div>
           </div>
-        </div>
+        ) : null}
       </div>
     </section>
   );

@@ -1,10 +1,12 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { topicPlace } from './workspaceView';
 import { createPortal } from 'react-dom';
 import { useLocation } from 'react-router-dom';
 import { ChevronDown, ChevronUp, Server } from 'lucide-react';
 import { useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import type {
+  SnapshotProject,
   LaunchData,
   LaunchModel,
   SnapshotTopic,
@@ -62,11 +64,12 @@ type Phase = 'idle' | 'sending' | 'failed';
  */
 export const ConfigBar: React.FC<{
   topic: SnapshotTopic | undefined;
+  project?: SnapshotProject;
   workspace: string;
   busy: boolean;
   onStop?: () => void;
   stopping?: boolean;
-}> = ({ topic, workspace, busy, onStop, stopping = false }) => {
+}> = ({ topic, project, workspace, busy, onStop, stopping = false }) => {
   const desktop: boolean = useIsDesktop();
   const peers = usePeers();
   const peerUrl: string | undefined = topic ? peerUrlForTopic(topic.key) : undefined;
@@ -194,9 +197,11 @@ export const ConfigBar: React.FC<{
       : (effectiveHarness === 'agy' || effectiveHarness === 'claude' || effectiveHarness === 'codex')
   );
   const remote = remoteAllowed ? remoteWs?.exec_node : undefined;
+  const placeLabel = topic ? topicPlace(topic, shownWorkspace, project, nodeInfo.isPeer || !!remoteWs?.exec_node) : shownWorkspace;
+  const details = !butler && (placeLabel || shownWorkspace) ? ` · 工作区 ${placeLabel || shownWorkspace}` : '';
   const label: string = [
-    butler ? '' : (remote ? `模型在${nodeInfo.label}` : shownWorkspace ? `工作区 ${shownWorkspace}` : ''),
-    butler ? '' : (remote && shownWorkspace && shownWorkspace !== remote ? `工作区 ${shownWorkspace}` : ''),
+    butler ? '' : (remote ? `模型在${nodeInfo.label}` : placeLabel ? `工作区 ${placeLabel}` : ''),
+    butler ? '' : (remote && placeLabel && placeLabel !== remote ? `工作区 ${placeLabel}` : ''),
     model ? `${model.harness_title} · ${model.label}` : engineText(topic),
   ].filter(Boolean).join(' · ');
 
@@ -218,7 +223,7 @@ export const ConfigBar: React.FC<{
 
   if (!all || !data || !config || !base || !effectiveBase) {
     return (
-      <span className="t3 cfg-ro" style={{ fontSize: 12 }}>
+      <span title={shownWorkspace} className="t3 cfg-ro" style={{ fontSize: 12 }}>
         {nodeBadge}
         <span className="cfg-tx">{label}</span>
       </span>
@@ -563,7 +568,7 @@ export const ConfigBar: React.FC<{
               >
                 <div className="cfg-head">
                   <b>{butler ? '换管家的配置' : lead ? '换负责人的配置' : '换配置'}</b>
-                  <span className="t3">机器节点：{nodeInfo.label} · {butler ? '与设置页「管家」共用配置' : lead ? '同飞书专项卡上的「换配置」' : '同飞书话题里的「换配置」'}</span>
+                  <span className="t3">机器节点：{nodeInfo.label}{details} · {butler ? '与设置页「管家」共用配置' : lead ? '同飞书专项卡上的「换配置」' : '同飞书话题里的「换配置」'}</span>
                 </div>
                 {panelInner}
               </div>
@@ -576,7 +581,7 @@ export const ConfigBar: React.FC<{
         <Sheet title={butler ? '换管家的配置' : lead ? '换负责人的配置' : '换配置'} onClose={() => setOpen(false)}>
           <div className="cfg-sheet-body" data-testid="config-bar-sheet">
             <div className="cfg-sheet-sub">
-              机器节点：{nodeInfo.label} · {butler ? '与设置页「管家」共用配置' : lead ? '同飞书专项卡上的「换配置」' : '同飞书话题里的「换配置」'}
+              机器节点：{nodeInfo.label}{details} · {butler ? '与设置页「管家」共用配置' : lead ? '同飞书专项卡上的「换配置」' : '同飞书话题里的「换配置」'}
             </div>
             {panelInner}
           </div>

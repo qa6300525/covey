@@ -556,6 +556,7 @@ export function useCollaboratorRoute({
 
   return {
     route,
+    hasQuote: !!quote,
     councilModal,
     onText,
     sel,

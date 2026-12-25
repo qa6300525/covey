@@ -1,11 +1,12 @@
+import { useProjectJoin } from './ProjectJoin';
 import React, { useEffect } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { useSettings } from '@client/src/hooks/use-workbench';
 import { errorText } from '@client/src/lib/workbench-format';
 import { Head } from './Head';
-import { pickWorkspace, summaryTags, useLaunchBox } from './launch';
+import { summaryTags, useLaunchBox } from './launch';
 import { Composer } from './Composer';
-import { LaunchNote, LaunchPanel } from './LaunchPanel';
+import { LaunchNote, LaunchPanel, LaunchProject } from './LaunchPanel';
 import { NEWLINE_KEY, SEND_KEY } from './composerText';
 import './launch.css';
 
@@ -13,14 +14,14 @@ import './launch.css';
 const DRAFT_KEY = '__new_topic__';
 const NewTopicPage: React.FC = () => {
   const [params] = useSearchParams();
-  const box = useLaunchBox();
+  const box = useLaunchBox(useProjectJoin());
   const sq = useSettings();
   const wantedWs: string = (params.get('workspace') || '').trim();
   const appliedRef = React.useRef<string>('');
   useEffect(() => {
     if (!box || !wantedWs || appliedRef.current === wantedWs) return;
     appliedRef.current = wantedWs;
-    box.edit((d, s) => pickWorkspace(d, s, wantedWs));
+    box.chooseWorkspace(wantedWs);
   }, [box, wantedWs]);
   if (!box) {
     // 选项跟着设置一起来：还在读、没读到、Covey 真的没推，分开说（以前三种都写“更新 Covey 后就能用”）
@@ -45,7 +46,7 @@ const NewTopicPage: React.FC = () => {
       <Head title="新话题" />
       <div className="lx-page">
         <div className="lx-page-in">
-          <p className="lx-sub">和飞书私聊里点「开始任务」一样：选好就直接开工</p>
+          <LaunchProject box={box} />
           <div className="lx-newbox">
             <Composer
               topicKey={DRAFT_KEY}
@@ -53,7 +54,7 @@ const NewTopicPage: React.FC = () => {
               placeholder="写下要开的新话题：要做什么"
               launch={box}
               launchOnly
-              extra={summaryTags(box.data, box.sel, box.selectedNodeLabel).join(' · ')}
+              extra={summaryTags(box.data, box.sel, box.selectedNodeLabel, false).join(' · ')}
               hint={`${SEND_KEY} 开始任务 · ${NEWLINE_KEY} 换行 · 可以粘贴截图、拖文件进来`}
             />
           </div>

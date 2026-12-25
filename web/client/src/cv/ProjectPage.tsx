@@ -1,11 +1,13 @@
 import React, { lazy, Suspense } from 'react';
 import { Link, Navigate, useLocation, useParams } from 'react-router-dom';
-import { PanelRight, Play } from 'lucide-react';
+import { GitFork, PanelRight, Play } from 'lucide-react';
 import type { SnapshotProject, SnapshotTopic } from '@shared/api.interface';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
 import { newOpId, useReport, useSnapshot } from '@client/src/hooks/use-workbench';
 import { shortTime } from '@client/src/lib/workbench-format';
 import { Conversation } from './Conversation';
+import { ProjectSplit } from './ProjectSplit';
+import { isEndedProject } from './joinPlan';
 import { ProgressHome, ProgressBoard } from './ProgressHome';
 import { SessionChip } from './SessionChip';
 import ProjectRail from './ProjectRail';
@@ -141,6 +143,8 @@ const Fallback: React.FC<{ topics: SnapshotTopic[]; sel: string | undefined; des
 
 const ProjectPage: React.FC = () => {
   const { key = '' } = useParams();
+  const leadDraft = React.useRef<((draft: string) => string) | null>(null);
+  const [split, setSplit] = React.useState('');
   const [progress, setProgress] = React.useState<{ project: string; id: string; view: View } | null>(null);
   const loc = useLocation();
   const desktop: boolean = useIsDesktop();
@@ -183,6 +187,11 @@ const ProjectPage: React.FC = () => {
   // 电脑上右栏可一键收起，“记忆与文件”只是对话；没有负责人那一路时也没有右栏
   const view: View = asked === 'rail' && (desktop || !lead) ? 'chat' : asked;
   const hasProgress = !!p.progress_summary;
+  const splitAction = lead && !p.expired && !isEndedProject(p) ? (
+    <button type="button" className="split-open" disabled={!topics.length} onClick={() => setSplit(p.key)}>
+      <GitFork size={14} />拆出新专项
+    </button>
+  ) : null;
   const expanded = hasProgress && progress?.project === key && progress.view === view;
   const open = (id = '') => setProgress({ project: key, id, view });
   const close = () => setProgress(null);
@@ -265,6 +274,7 @@ const ProjectPage: React.FC = () => {
             <Conversation
               key={lead.key}
               topicKey={lead.key}
+              leadDraftRef={leadDraft}
               mode="chat"
               who="负责人"
               room={{ lead: { key: lead.key, project: p.key } }}
@@ -274,7 +284,7 @@ const ProjectPage: React.FC = () => {
                 </div>
                 {detail}
               </> : null}
-              feedHeader={hasProgress ? <ProgressHome key={key} p={p} topics={topics} lead={lead} taken={taken} expanded={expanded} open={open} /> : null}
+              feedHeader={hasProgress ? <ProgressHome key={key} splitAction={splitAction} p={p} topics={topics} lead={lead} taken={taken} expanded={expanded} open={open} close={close} desktop={desktop} /> : null}
               head={hasProgress ? null : (
                 // 会话体检（v47）的胶囊在这句的右边：负责人的会话离新开还有多远
                 <div className="rm-lead-head">
@@ -283,6 +293,7 @@ const ProjectPage: React.FC = () => {
                   ) : (
                     <p className="t3 rm-lead-note">这里说的话交给负责人，和在 <Link to="/butler">大厅</Link> 里 @ 它一样</p>
                   )}
+                  {splitAction}
                   <SessionChip topic={lead} />
                 </div>
               )}
@@ -294,6 +305,10 @@ const ProjectPage: React.FC = () => {
           <Fallback topics={topics} sel={selTopic} desktop={desktop} />
         )}
       </div>
+      {view === 'chat' && splitAction && split === p.key ? (
+        <ProjectSplit key={p.key} p={p} topics={topics} onClose={() => setSplit('')}
+          fill={(draft) => leadDraft.current?.(draft) ?? '负责人对话尚未就绪，请稍后重试。'} />
+      ) : null}
     </>
   );
 };

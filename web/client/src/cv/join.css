@@ -5,7 +5,13 @@
 .cv .join-no{outline:1px dashed var(--fail);outline-offset:-1px;border-radius:7px;cursor:not-allowed}
 .cv .join-hint{display:block;margin:2px 6px 4px 26px;font-size:12px;line-height:1.4;color:var(--a1);pointer-events:none}
 .cv .join-hint.no{color:var(--fail)}
-/* 手机「移到专项」的面板 */
+/* 保留移动入口文字，避免手机页头的操作区挤掉话题名。 */
+.cv.m .topic-actions{display:inline-flex;align-items:center;gap:4px}
+.cv.m .topic-actions .btn{padding:0 5px;min-width:28px;min-height:36px;justify-content:center}
+.cv.m .topic-actions [data-testid="move-to-project"] svg{display:none}
+.cv.m .topic-actions .a-hd-edit{opacity:1;width:26px;height:36px}
+.cv.m .mtop .topic-actions .a-hpin::after{left:0;right:0}
+/* 「移到专项」的面板 */
 .cv .mj-list{display:flex;flex-direction:column;gap:2px;padding:2px 0 8px}
 .cv .mj-what{font-size:13px;color:var(--t2);padding:2px 4px 8px}
 .cv .mj-row{display:flex;align-items:center;gap:10px;min-height:48px;padding:6px 8px;border:0;border-radius:10px;background:none;color:var(--t1);text-align:left;font:inherit;cursor:pointer}
@@ -26,3 +32,37 @@
 .cv .mj-confirm-note.warn{color:var(--warn,var(--fail))}
 .cv .mj-confirm-act{display:flex;justify-content:flex-end;gap:8px;margin-top:4px}
 .cv .mj-sheet-confirm{display:flex;flex-direction:column;gap:10px;padding:4px 2px 8px}
+
+/* 桌面沿用同一个确认流程，手机保留 Sheet 原有的手势和安全区。 */
+.cv:not(.m) .m-sheet-wrap:has(> .project-sheet){position:fixed;inset:0;z-index:120;display:grid;place-items:center;padding:16px}
+.cv:not(.m) .m-sheet-wrap:has(> .project-sheet) .m-sheet-scrim{position:absolute;inset:0;background:rgb(10 12 18 / 46%)}
+.cv:not(.m) .project-sheet{position:relative;display:flex;flex-direction:column;width:min(480px,100%);max-height:calc(100dvh - 48px);border:1px solid var(--line);border-radius:14px;background:var(--s1);box-shadow:0 12px 44px rgb(0 0 0 / 25%)}
+.cv:not(.m) .project-sheet .m-sheet-hd{display:flex;align-items:center;justify-content:space-between;padding:12px 16px;border-bottom:1px solid var(--line)}
+.cv:not(.m) .project-sheet .m-sheet-x{display:grid;place-items:center;width:30px;height:30px;color:var(--t2)}
+.cv:not(.m) .project-sheet .m-sheet-x svg{width:18px}
+.cv:not(.m) .project-sheet .m-sheet-bd{padding:16px;overflow-y:auto;overscroll-behavior:contain}
+.cv .project-sheet,.cv .mj-confirm-note{overflow-wrap:anywhere}
+.cv .project-sheet .mj-confirm-note{font-size:13px;line-height:1.65;color:var(--t2)}
+.cv .project-sheet .mj-confirm-note.warn{color:var(--warn,var(--fail));margin-top:6px}
+.cv .split-form{display:grid;grid-template-columns:minmax(0,1fr);gap:12px;color:var(--t1);font-size:14px;line-height:1.5}
+.cv .split-form>label{display:grid;gap:5px;font-size:13px;color:var(--t2)}
+.cv .split-form>label input,.cv .split-form textarea{display:block;width:100%;min-width:0;border:1px solid var(--line2);border-radius:8px;color:var(--t1);padding:9px 10px;background:var(--s2);font-size:14px;resize:vertical}
+.cv .split-form input:focus-visible,.cv .split-form textarea:focus-visible{outline:2px solid var(--a1)}
+.cv .split-topic{display:flex;align-items:center;gap:10px;padding:8px;min-height:42px;border-radius:8px;cursor:pointer}
+.cv .split-topic:has(:disabled){color:var(--t3);cursor:default}
+.cv .split-topic:has(:checked){background:color-mix(in srgb,var(--a1) 10%,transparent)}
+.cv .split-topic input{flex:none;width:16px;height:16px;accent-color:var(--a1)}
+.cv .split-topic small{display:block;font-size:12px}
+.cv .split-goal{white-space:pre-wrap;color:var(--t2)}
+.cv .split-form ul,.cv .split-topics{max-height:30dvh;overflow:auto;overscroll-behavior:contain}
+.cv .split-form ul{margin:0;padding-left:20px}
+.cv .split-form [role="alert"]{color:var(--warn,var(--fail));font-size:13px}
+/* 妙搭浮标覆盖在页面外层。给弹层正文留出实测高度，滚到底的操作仍能点到。 */
+.cv.m [data-platform-badge] .project-sheet{padding-bottom:var(--badge-bottom);max-height:min(96%,calc(82% + var(--badge-bottom)))}
+.cv.m .project-sheet .mj-confirm-act .btn{min-height:40px}
+.cv.m .split-form>label input,.cv.m .split-form textarea{font-size:16px}
+.cv .split-open{display:inline-flex;gap:5px;align-items:center;flex:none;min-height:36px;white-space:nowrap;color:var(--accent-t);font-size:12px}
+.cv .split-open:disabled{color:var(--t3);cursor:default}
+@media (hover:hover){
+  .cv .mj-row:hover:not(:disabled),.cv .split-topic:hover:not(:has(:disabled)){background:var(--hover)}
+}

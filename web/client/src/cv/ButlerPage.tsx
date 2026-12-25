@@ -1,3 +1,4 @@
+import { useProjectJoin } from './ProjectJoin';
 import React from 'react';
 import { useSnapshot } from '@client/src/hooks/use-workbench';
 import { useLaunchBox } from './launch';
@@ -16,7 +17,7 @@ const ButlerPage: React.FC = () => {
   const { data } = useSnapshot();
   const key: string | null = data?.butler_key ?? null;
   const t = data?.topics.find((x) => x.key === key);
-  const launch = useLaunchBox();
+  const launch = useLaunchBox(useProjectJoin());
   const busy: boolean = !!t && (isRunning(t) || isWaiting(t));
   return (
     <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>

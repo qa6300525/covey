@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
-import type { LaunchData, LaunchModel, LaunchPayload, LaunchWorkspace, SayFile, SettingsOption, SnapshotResponse } from '@shared/api.interface';
+import type { LaunchData, LaunchModel, LaunchPayload, LaunchWorkspace, SayFile, SettingsOption, SnapshotProject, SnapshotResponse, SnapshotTopic } from '@shared/api.interface';
 import {
   disambiguatePeers,
   displayWorkspaceForNode,
@@ -17,6 +17,8 @@ import {
   type PeerInfo,
 } from '@client/src/api/peer';
 import { newOpId, SNAPSHOT_KEY, useAllPeerSettings, usePeers, useSettings, useSnapshot } from '@client/src/hooks/use-workbench';
+import { isEndedProject, joinable, joinBlock } from './joinPlan';
+import { inheritedWorkspace, newLocalTopic, openedNumber } from './workspaceView';
 import { pref, setPref } from './lib';
 import { opWords } from './opWords';
 import { sendOp, type OpResult } from './sendOp';
@@ -199,7 +201,7 @@ export function buildLaunchNodes(params: {
 }
 
 /** 一行标签：[机器节点] · Harness · 模型 · 思考 <预算> · 工作区 · 运行方式 · 脱敏/不脱敏（有工作模式加一个） */
-export function summaryTags(d: LaunchData, sel: Sel, nodeLabel?: string): string[] {
+export function summaryTags(d: LaunchData, sel: Sel, nodeLabel?: string, showPlace = true): string[] {
   const m: LaunchModel | undefined = modelOf(d, sel.model);
   const out: string[] = [];
   const remote = workspaceOf(d, sel.workspace)?.exec_node;
@@ -213,14 +215,15 @@ export function summaryTags(d: LaunchData, sel: Sel, nodeLabel?: string): string
     nodeLabel && nodeLabel !== LOCAL_NODE_LABEL
       ? displayWorkspaceForNode(sel.workspace, { isPeer: true, label: nodeLabel })
       : sel.workspace;
-  if (wsText !== remote) out.push(wsText);
-  out.push(d.run_modes.find((r: SettingsOption) => r.value === sel.run_mode)?.text ?? sel.run_mode);
+  if (showPlace && wsText !== remote) out.push(wsText);
+  if (showPlace || sel.run_mode === 'worktree') out.push(d.run_modes.find((r: SettingsOption) => r.value === sel.run_mode)?.text ?? sel.run_mode);
   out.push(m?.redaction && sel.redaction === 'on' ? '脱敏' : '不脱敏');
   return out;
 }
 
 /* ---------- 选择的状态：没动过就跟着快照的 preselect，动过就保留到发出；A、B 两处共用 ---------- */
 interface Store {
+  manualWorkspace?: boolean;
   touched: Sel | null;
   /** 用户明确选中的目标节点唯一标识：undefined 未主动选择，null 明确选了主节点，string 明确选了该 peer.url */
   targetPeerUrl?: string | null;
@@ -244,7 +247,16 @@ const useStore = (): Store =>
 
 /** late：等满了 Covey 还没回音（不是失败：操作还在发件箱里，Covey 回来会照开；说法同 opWords，P1-C2） */
 export type Phase = 'idle' | 'sending' | 'done' | 'failed' | 'late';
+type ProjectJoin = (topic: SnapshotTopic, project: SnapshotProject) => Promise<boolean>;
+
 export interface LaunchBox {
+  projects: SnapshotProject[];
+  project?: SnapshotProject;
+  projectKey: string;
+  selectProject: (key: string) => void;
+  inherited: boolean;
+  chooseWorkspace: (name: string) => void;
+  restorePlace: () => void;
   data: LaunchData;
   sel: Sel;
   mode: 'butler' | 'new';
@@ -277,12 +289,13 @@ export interface LaunchBox {
 const sleep = (ms: number): Promise<void> => new Promise<void>((r) => window.setTimeout(r, ms));
 
 /** 页面用的开新话题：没有 launch 块（旧 Covey）是 null；配置了数据机时把数据机工作区一并纳入工作区下拉 */
-export function useLaunchBox(): LaunchBox | null {
+export function useLaunchBox(join?: ProjectJoin): LaunchBox | null {
   const { data: settings, isError } = useSettings();
   const { data: snap } = useSnapshot();
   const { data: peerSettingsMap } = useAllPeerSettings();
   const peers = usePeers();
   const st: Store = useStore();
+  const [projectKey, selectProject] = useState('');
   const qc = useQueryClient();
   const nav = useNavigate();
   const [phase, setPhase] = useState<Phase>('idle');
@@ -368,13 +381,23 @@ export function useLaunchBox(): LaunchBox | null {
         ? st.touched
         : data.preselect);
   // 节点配置可用后，若工作区为空或不属于当前节点有效工作区（如从“离线无配置”恢复同步），自动回填该节点默认工作区并保留用户选定的模型/预算
-  const selected: Sel =
+  const initial: Sel =
     nodeReady && fallbackWs && (!rawSel.workspace || (activeWsNames.size > 0 && !activeWsNames.has(rawSel.workspace)))
       ? pickWorkspace(data, { ...rawSel, workspace: fallbackWs }, fallbackWs)
       : rawSel;
+  // 网页开题本身不接收专项键。只有本机明确支持收进专项时，才提供两步操作。
+  const projects = join && settings?.data?.ops?.includes('project_join') && !boundPeerUrl
+    ? (snap?.projects ?? []).filter((p) => !p.is_steward && !p.expired && !isEndedProject(p))
+    : [];
+  const project = projects.find((p) => p.key === projectKey);
+  const inherited = project && !st.manualWorkspace && nodeReady
+    ? inheritedWorkspace(project, activeWorkspaces) : '';
+  const selected = inherited ? pickWorkspace(data, initial, inherited) : initial;
   const workspace = workspaceOf(data, selected.workspace);
   const execNode = workspace?.exec_node;
-  const executionBlocked = execNode && !workspace.exec_online
+  const executionBlocked = projectKey && !project
+    ? '所选专项已不可用，请重新选择所属专项或改为普通话题'
+    : execNode && !workspace.exec_online
     ? `远端 · ${execNode} ${workspace.exec_online === false ? '已离线，请启动执行端' : '状态未确认，请稍后重试'}`
     : undefined;
   const sel = execNode ? pickWorkspace(data, selected, selected.workspace) : selected;
@@ -406,6 +429,7 @@ export function useLaunchBox(): LaunchBox | null {
     if (phase === 'sending') return;
     // 点击当前已选中的节点直接 no-op
     if (nextPeerUrl === (boundPeerUrl ?? null)) return;
+    put({ manualWorkspace: false });
     setMessage('');
     setPhase('idle');
     if (nextPeerUrl === null) {
@@ -428,7 +452,8 @@ export function useLaunchBox(): LaunchBox | null {
     const rawNext: Sel = f(data, sel);
     // 仅当修改了工作区时才按工作区反推目标节点；改思考预算/模型/Harness 等配置必须保持当前已选机器节点，不得被旧工作区改写
     if (rawNext.workspace === sel.workspace) {
-      put({ touched: rawNext });
+      // 专项带出的默认值不写回全局选择，换专项或取消归属后仍使用原来的工作区。
+      put({ touched: inherited && !store.manualWorkspace ? { ...rawNext, workspace: initial.workspace } : rawNext });
       return;
     }
     const nextPeer = resolvePeerForWs(rawNext.workspace);
@@ -448,6 +473,16 @@ export function useLaunchBox(): LaunchBox | null {
       return;
     }
     put({ touched: rawNext, targetPeerUrl: nextPeerUrl });
+  };
+
+  const chooseWorkspace = (name: string): void => {
+    put({ manualWorkspace: true });
+    edit((d, s) => pickWorkspace(d, s, name));
+  };
+  const restorePlace = (): void => {
+    const fallback = activeWorkspaces.find((w) => w.name === fallbackWs);
+    if (!fallback) return;
+    put({ manualWorkspace: false, touched: pickWorkspace(data, { ...sel, run_mode: data.preselect.run_mode }, fallback.name) });
   };
 
   const send = (text: string, onDone: () => void, files: SayFile[] = []): void => {
@@ -492,6 +527,7 @@ export function useLaunchBox(): LaunchBox | null {
       run_mode: onDevice(data, sel) ? 'direct' : sel.run_mode,
       ...(files.length ? { files } : {}),
     };
+    const previous = new Set(snap?.topics?.map((t) => t.key));
     setPhase('sending');
     setMessage('');
     void (async (): Promise<void> => {
@@ -511,26 +547,46 @@ export function useLaunchBox(): LaunchBox | null {
         show('late', opWords('timeout'));
         return;
       }
-      put({ touched: null, targetPeerUrl: undefined });
+      put({ touched: null, targetPeerUrl: undefined, manualWorkspace: false });
       if (alive.current) onDone();
-      show('done', r.message);
-      const num: number = Number(/T(\d+)/.exec(r.message)?.[1] ?? 0);
+      const num = project ? openedNumber(r.message) : Number(/T(\d+)/.exec(r.message)?.[1] ?? 0);
+      if (!project) show('done', r.message);
+      else show('sending', `话题已开，正在等同步后收进「${project.title}」…`);
       // 等新话题推上来再跳：按目标机器匹配 T 号，防止本机与多台数据机同号跳错
       for (let k = 0; num && k < 90 && alive.current; k += 1) {
         if (k > 0) await sleep(k < 12 ? 350 : 1000);
         if (!alive.current) return;
         await qc.refetchQueries({ queryKey: SNAPSHOT_KEY, type: 'active' });
-        const t = qc.getQueryData<SnapshotResponse>(SNAPSHOT_KEY)?.topics.find(
-          (x) => x.number === num && x.kind === 'topic' && (peerUrlForTopic(x.key) ?? undefined) === peerUrl,
-        );
-        if (t) {
-          nav(`/topics/${encodeURIComponent(t.key)}`);
-          return;
+        if (!alive.current) return;
+        const fresh = qc.getQueryData<SnapshotResponse>(SNAPSHOT_KEY);
+        if (!fresh) continue;
+        const t = project
+          ? newLocalTopic(fresh, num, previous, (key) => !peerUrlForTopic(key))
+          : fresh.topics.find((x) => x.number === num && x.kind === 'topic' && (peerUrlForTopic(x.key) ?? undefined) === peerUrl);
+        if (!t) continue;
+        if (project && t.project_key !== project.key) {
+          const target = fresh.projects.find((p) => p.key === project.key);
+          if (!join || !joinable(t, fresh.butler_key) || !target || target.expired || joinBlock(t, target, fresh.projects)) {
+            show('done', `T${num} 已开，归属或目标专项有变化，未自动收进。请到话题页查看。`);
+            return;
+          }
+          // 只收进这一条明确的新话题，失败或未收到回执都不重开、不重投。
+          if (!await join(t, target)) {
+            show('done', `T${num} 已开，尚未确认收进「${target.title}」。请到话题页查看归属，勿重复开题。`);
+            return;
+          }
         }
+        if (alive.current) {
+          show('done', r.message);
+          nav(`/topics/${encodeURIComponent(t.key)}`);
+        }
+        return;
       }
+      if (project) show('done', '话题已开，未能确认新话题编号或归属。请到话题页查看，勿重复开题。');
     })();
   };
   return {
+    projects, project, projectKey, selectProject, inherited: !!inherited, chooseWorkspace, restorePlace,
     data,
     sel,
     mode: st.mode,
@@ -544,6 +600,7 @@ export function useLaunchBox(): LaunchBox | null {
     nodeHint,
     executionBlocked,
     setMode: (m: 'butler' | 'new') => {
+      if (phase === 'sending') return;
       setPref('launch_mode', m);
       put({ mode: m });
       setMessage('');
@@ -551,7 +608,7 @@ export function useLaunchBox(): LaunchBox | null {
     },
     setOpen: (v: boolean) => put({ open: v }),
     edit,
-    setRedaction: (v: 'on' | 'off') => put({ touched: { ...sel, redaction: v } }),
+    setRedaction: (v: 'on' | 'off') => edit((_d, s) => ({ ...s, redaction: v })),
     phase,
     message,
     send,

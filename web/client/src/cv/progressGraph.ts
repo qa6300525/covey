@@ -61,3 +61,24 @@ export function matchesAttempt(n: ProgressNode, q: string, number?: number | nul
   return [n.title, n.group, n.id, n.reason, n.result, n.choice, n.evidence, `#${n.job_id}`, number ? `T${number}` : '']
     .some((v) => v?.toLowerCase().includes(q.trim().toLowerCase()));
 }
+
+export interface ProgressHomeMode {
+  collapsed: boolean;
+  showTools: boolean;
+  showMetrics: boolean;
+  showBody: boolean;
+  toggleLabel: string;
+  toggleExpanded: boolean;
+}
+
+/** 手机窄屏（!desktop，与 .cv.m / useIsDesktop <1024px 同源）默认完全收起顶部进度摘要主体，仅保留触发入口；桌面端保持默认展开展示。 */
+export function progressHomeMode(desktop: boolean, expanded: boolean): ProgressHomeMode {
+  return {
+    collapsed: !desktop,
+    showTools: desktop,
+    showMetrics: desktop,
+    showBody: desktop,
+    toggleLabel: expanded ? '收起完整进展' : '展开完整进展',
+    toggleExpanded: expanded,
+  };
+}

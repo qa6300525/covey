@@ -1,4 +1,5 @@
 // 远端执行位置按 exec_node 聚合 + 远端工作目录选择器（T368）
+import * as workspaceView from '../client/src/cv/workspaceView.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
@@ -335,6 +336,7 @@ test('ConfigBar 选中远端工作目录时保留「远端 · mac」徽标并在
     },
     './LaunchPanel': { LaunchPanel: 'LaunchPanel' },
     './CustomSelect': { HealthDot: 'HealthDot' },
+    './workspaceView': workspaceView,
     './Sheet': { Sheet: 'Sheet' },
     './lib': { engineText: () => '' },
     './opWords': { opWords: (p, m) => m || p, plainReceipt: (s) => s, STOPPING_WORD: '停止中' },
@@ -387,4 +389,24 @@ test('ConfigBar 选中远端工作目录时保留「远端 · mac」徽标并在
     badge: '主节点',
     tx: '工作区 covey · Antigravity · Gemini 4 Neon',
   });
+});
+
+test('LaunchPanel 新建入口隐藏工作区与运行方式，换配置入口仍可直接修改', () => {
+  const LaunchPanel = loadLaunchPanel(loadLaunchModule());
+  const base = { data: SAMPLE_DATA, sel: { ...SAMPLE_DATA.preselect, workspace: 'covey' } };
+  const render = (box) => {
+    const labels = [];
+    const toggles = [];
+    walk(LaunchPanel({ box, className: 'flat' }), (n) => {
+      if (n.type === CustomSelectSym) labels.push(n.props.label);
+      if (n.props.className === 'lx-advanced') toggles.push(n.props['aria-expanded']);
+    });
+    return { labels, toggles };
+  };
+  const fresh = render({ ...base, projectKey: '', projects: [] });
+  assert.deepEqual(fresh.toggles, [false]);
+  assert.ok(!fresh.labels.includes('工作区') && !fresh.labels.includes('运行方式'));
+  const change = render(base);
+  assert.deepEqual(change.toggles, []);
+  assert.ok(change.labels.includes('工作区') && change.labels.includes('运行方式'));
 });

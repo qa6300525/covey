@@ -2,7 +2,7 @@
 .cv .pg-home{flex:none;min-width:0;padding:0 22px 10px;container-type:inline-size}
 .cv .pg-home button,.cv .pg-board button{font:inherit;cursor:pointer}
 .cv .pg-tools,.cv .pg-title,.cv .pg-line,.cv .pg-mini,.cv .pg-filter,.cv .pg-metrics{display:flex;align-items:center;min-width:0}
-.cv .pg-tools{gap:18px;min-height:36px;font-size:12px;color:var(--t2);margin-bottom:6px;border-bottom:1px solid var(--line)}
+.cv .pg-tools{flex-wrap:wrap;gap:0 clamp(8px,2vw,18px);min-height:36px;font-size:12px;color:var(--t2);margin-bottom:6px;border-bottom:1px solid var(--line)}
 .cv .pg-tools button,.cv .pg-toggle,.cv .pg-tools a{display:inline-flex;align-items:center;gap:5px;min-height:36px;white-space:nowrap;color:var(--accent-t)}
 .cv .pg-spacer{flex:1}
 .cv .pg-card{max-width:1040px;margin:auto;border:1px solid color-mix(in srgb,var(--accent-t) 28%,var(--line));border-radius:14px;padding:4px 14px 8px;background:linear-gradient(110deg,color-mix(in srgb,var(--accent-t) 6%,var(--s1)),var(--s1) 60%)}
@@ -27,7 +27,7 @@
 .cv .pg-line b{background:var(--s2);color:var(--accent-t)}
 .cv .pg-home button:hover,.cv .pg-lines a:hover,.cv .pg-node:hover{background:var(--hover)}
 .cv .pg-covered>:not(.pg-layer){visibility:hidden;pointer-events:none}
-.cv .pg-layer{position:absolute;inset:0;background:var(--bg);display:flex;flex-direction:column;z-index:var(--z-sticky)}
+.cv .pg-layer{position:absolute;inset:0;background:var(--bg);display:flex;flex-direction:column;overflow:hidden;z-index:var(--z-sticky)}
 .cv .pg-return{display:flex;align-items:center;justify-content:space-between;gap:6px;flex:none;padding:4px 16px 8px;font-weight:600}
 .cv .pg-return .pg-toggle{min-height:40px;background:var(--s1);border:1px solid var(--line);border-radius:9px;padding:0 10px;font-weight:500}
 .cv .pg-board{min-height:0;min-width:0;flex:1;display:flex;flex-direction:column;gap:8px;padding:0 22px 8px;container-type:inline-size}
@@ -73,7 +73,7 @@
   .cv .pg-tools button,.cv .pg-tools a,.cv .pg-title .pg-toggle,.cv .pg-lines .pg-line{min-height:40px}
 }
 @media (max-height:780px){
-  .cv .pg-body .pg-mini,.cv .pg-tools{display:none}
+  .cv .pg-body .pg-mini,.cv .pg-tools:not(:has(.split-open)){display:none}
   .cv .pg-title .pg-metrics{min-height:22px}
 }
 @media (max-height:670px){
@@ -84,3 +84,25 @@
   .cv .pg-diagram{height:140px}
   .cv .pg-scroll{overflow:visible}
 }
+/* 手机窄屏默认收起态：仅保留单行紧凑触发条，避免挤压对话与输入区 */
+.cv .pg-home.pg-collapsed{padding:0 10px 4px;container-type:normal}
+.cv .pg-home.pg-collapsed .pg-card{padding:2px 6px 2px 10px;border-radius:10px}
+.cv .pg-home.pg-collapsed .pg-title{flex-wrap:nowrap;gap:6px;min-height:36px}
+.cv .pg-home.pg-collapsed .pg-title strong{font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cv .pg-home.pg-collapsed .pg-title .pg-toggle{min-height:34px;padding:0 10px;flex:none}
+/* 收起条内并排保留两个独立入口，窄屏仅省去拆分图标。 */
+.cv .pg-home.pg-collapsed .pg-title .split-open{flex:none;margin-left:auto;min-height:36px;padding:0 4px;gap:4px;font-size:12px}
+.cv .pg-home.pg-collapsed .pg-title .split-open+.pg-toggle{margin-left:0;padding:0 8px}
+@media (max-width:359px){
+  .cv .pg-home.pg-collapsed .split-open svg{display:none}
+}
+/* 手机端对话区裁切溢出，防止进度区域或完整进展层压住输入框、输入文字与发送按钮 */
+.cv.m .feedwrap{overflow:hidden}
+/* 手机软键盘弹起时（iOS visualViewport 缩小不触发 max-height 媒体查询）彻底隐藏顶部进度条，且令已展开的完整进展板保持可滚动 */
+.cv.m.kb-open .pg-home{display:none}
+.cv.m.kb-open .pg-return{padding:2px 10px 4px}
+.cv.m.kb-open .pg-return .pg-toggle{min-height:36px}
+.cv.m.kb-open .pg-legend{display:none}
+.cv.m.kb-open .pg-split{overflow:auto;display:block}
+.cv.m.kb-open .pg-diagram{height:140px}
+.cv.m.kb-open .pg-scroll{overflow:visible}

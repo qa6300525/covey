@@ -2,7 +2,8 @@ import React, { useEffect, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { Archive, ArchiveRestore, PanelRight, Pencil, Server, Share2 } from 'lucide-react';
 import { toast } from 'sonner';
-import type { SnapshotTopic, TurnView } from '@shared/api.interface';
+import { topicPlace } from './workspaceView';
+import type { SnapshotProject, SnapshotTopic, TurnView } from '@shared/api.interface';
 import { displayWorkspaceForNode, topicNodeInfo } from '@client/src/api/peer';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
 import { useArchiveTopic, usePeers, useRenameTopic, useSettings, useSnapshot, useTurns } from '@client/src/hooks/use-workbench';
@@ -30,11 +31,12 @@ export const TopicHead: React.FC<{
   t: SnapshotTopic | undefined;
   workspace: string;
   node?: string;
+  project?: SnapshotProject;
   failed: boolean;
   railOpen?: boolean;
   railActive?: boolean;
   onToggleRail?: () => void;
-}> = ({ t, workspace, node, failed, railOpen, railActive, onToggleRail }) => {
+}> = ({ t, workspace, node, project, failed, railOpen, railActive, onToggleRail }) => {
   const nav = useNavigate();
   const desktop: boolean = useIsDesktop();
   const peers = usePeers();
@@ -44,7 +46,7 @@ export const TopicHead: React.FC<{
   const renameMut = useRenameTopic();
   const [editing, setEditing] = useState<boolean>(false);
   const [draft, setDraft] = useState<string>('');
-  // 手机上「移到专项」的面板：画在页头外面（手机顶栏是毛玻璃，里面的固定定位会被它框住）
+  // 「移到专项」的面板：画在页头外面（手机顶栏是毛玻璃，里面的固定定位会被它框住）
   const [moving, setMoving] = useState<boolean>(false);
   const inpRef = useRef<HTMLInputElement>(null);
   useEffect(() => {
@@ -59,7 +61,7 @@ export const TopicHead: React.FC<{
   }, [editing]);
   if (!t) return <Head title="话题" back="/" />;
   // 置顶（v59）：普通话题才有；电脑放在右边那行小字里，手机放在页头右边
-  const pin = (canPin || isPinned(t)) && t.kind === 'topic' ? <PinButton t={t} className="btn sm a-hpin" label /> : null;
+  const pin = (canPin || isPinned(t)) && t.kind === 'topic' ? <PinButton t={t} className="btn sm a-hpin" label={desktop} /> : null;
   // 停住的跟看板走：看板不列了（看过、点了不管了）就是灰的“已停止”，不再是红的“停住了”（T550 P1-4）
   const tn: ToneKey = failed && !isRunning(t) && !isWaiting(t) ? (stopPressing(t) ? 'stopped' : 'cancelled') : listTone(t);
   const word: string = toneWord(tn);
@@ -76,7 +78,8 @@ export const TopicHead: React.FC<{
   const location = remote ? `模型在${nodeInfo.label} · 远端执行 ${remote}` : nodeInfo.label;
   const shownWorkspace: string = displayWorkspaceForNode(workspace, nodeInfo);
   const started: string = t.started_at ? `${shortTime(t.started_at).split(' ')[0]} 起` : '';
-  const meta: string = [engineText(t), shownWorkspace, started].filter(Boolean).join(' · ');
+  const place = topicPlace(t, shownWorkspace, project, nodeInfo.isPeer || !!remoteWs?.exec_node);
+  const meta: string = [engineText(t), place, started].filter(Boolean).join(' · ');
   const nodeChip = (
     <span
       className={`a-node-chip${nodeInfo.isPeer || remote ? ' peer' : ''}`}
@@ -183,14 +186,15 @@ export const TopicHead: React.FC<{
     <Head
       title={titleNode}
       docTitle={t.number ? `T${t.number} ${t.title}` : t.title}
-      sub={desktop ? undefined : `${location} · ${stateText}`}
+      sub={desktop ? undefined : [location, place, stateText].filter(Boolean).join(' · ')}
       back={desktop ? undefined : t.project_key ? `/projects/${encodeURIComponent(t.project_key)}` : '/board'}
       tags={t.number && desktop ? <TopicBadge number={t.number} /> : undefined}
       badge={desktop ? <><Pill tone={tn} text={stateText} />{nodeChip}</> : undefined}
       right={
         desktop ? (
           <span className="a-hmeta">
-            <span>{meta}</span>
+            <span title={meta}>{meta}</span>
+            <MoveToProjectButton t={t} onOpen={() => setMoving(true)} />
             {pin}
             {archiveBtn}
             {t.project_key ? (
@@ -213,7 +217,7 @@ export const TopicHead: React.FC<{
             ) : null}
           </span>
         ) : (
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+          <span className="topic-actions">
             {renameBtn}
             {pin}
             <MoveToProjectButton t={t} onOpen={() => setMoving(true)} />
@@ -222,7 +226,7 @@ export const TopicHead: React.FC<{
         )
       }
     />
-    {moving && !desktop ? <MoveToProjectSheet t={t} onClose={() => setMoving(false)} /> : null}
+    {moving ? <MoveToProjectSheet key={t.project_key} t={t} onClose={() => setMoving(false)} /> : null}
     </>
   );
 };
@@ -240,7 +244,7 @@ const TopicPage: React.FC = () => {
   const last: TurnView | undefined = lastAgent(turns);
   const running: boolean = (!!t && isRunning(t)) || turns.some((x: TurnView) => x.status === 'running');
   const failed: boolean = !running && last?.status === 'failed';
-  const workspace: string = data?.topic.workspace ?? '';
+  const workspace: string = data?.topic.workspace || t?.config?.workspace || t?.workspace || '';
   const hn: string = harnessName(t?.harness ?? '') || '它';
   const placeholder: string = running
     ? desktop ? `补充一句，${hn}${/[A-Za-z0-9]$/u.test(hn) ? ' ' : ''}会在这一轮里看到` : '补充一句…'
@@ -284,6 +288,7 @@ const TopicPage: React.FC = () => {
         <TopicHead
           t={t}
           workspace={workspace}
+          project={snap?.projects.find((p) => p.key === t?.project_key)}
           node={data?.topic.node}
           failed={failed}
           railOpen={railOpen}

@@ -273,6 +273,11 @@ export const RichText = forwardRef<
       editor?.chain().focus().insertContentAt({ from, to }, text).run();
     },
   }), [editor]);
+  // 从轻量输入框直接带入长草稿时，父层测高可能早于编辑器就绪。
+  // 句柄安装后先量一次，避免首次 ResizeObserver 通知里再改变上层对话区高度。
+  useLayoutEffect(() => {
+    if (editor && last.current) cb.current.onLayout?.();
+  }, [editor]);
   return (
     <div ref={box} className={`cp-richbox${className ? ` ${className}` : ''}`} onClick={(e: React.MouseEvent) => e.target === box.current && editor?.commands.focus('end')}>
       <EditorContent editor={editor} />

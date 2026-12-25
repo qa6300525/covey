@@ -2,6 +2,7 @@ import React, { useMemo, useState, useSyncExternalStore } from 'react';
 import { Check, Copy, CornerDownRight } from 'lucide-react';
 import { toast } from 'sonner';
 import type { SnapshotTopic, TurnRanWith, TurnView } from '@shared/api.interface';
+import { turnPlace } from './workspaceView';
 import { fmtDur, fmtTok, turnStats } from './lib';
 import { criteriaSummary, deliveryBits } from './v34';
 
@@ -147,7 +148,7 @@ export function inputBits(r: TurnRanWith | undefined): string[] {
   const modelLabel: string = r.actual_model
     ? (r.model && r.model !== r.actual_model ? `${r.model} (${r.actual_model})` : r.actual_model)
     : (r.model ?? '');
-  return [r.harness, r.provider, modelLabel, r.effort ? `思考 ${r.effort}` : '', r.redaction ? (r.redaction === 'on' ? '脱敏开' : '脱敏关') : '', r.workspace]
+  return [r.harness, r.provider, modelLabel, r.effort ? `思考 ${r.effort}` : '', r.redaction ? (r.redaction === 'on' ? '脱敏开' : '脱敏关') : '', turnPlace(r) || r.workspace]
     .filter((x): x is string => !!x);
 }
 
@@ -174,6 +175,8 @@ function compactMetaBits(turn: TurnView): { bits: string[]; tip: string } {
     if (m) conciseIn.push(r.effort ? `${m} (${r.effort})` : m);
     else if (r.effort) conciseIn.push(`思考 ${r.effort}`);
   }
+  const place = turnPlace(r);
+  if (place) conciseIn.push(place);
   const bits: string[] = [...conciseIn, ...outBits];
   const tipParts: string[] = [];
   if (inBits.length) tipParts.push(`输入：${inBits.join(' · ')}`);
@@ -191,12 +194,13 @@ interface AnswerFootProps {
  *  有代码改动或完成标准时才额外展开对应行。已包 React.memo 且不订阅整份快照。 */
 const AnswerFootInner: React.FC<AnswerFootProps> = ({ turn, copy: what }) => {
   const [done, setDone] = useState<boolean>(false);
+  const [usage, setUsage] = useState(false);
   const [open, setOpen] = useState<boolean>(false);
   const rows = useMemo(() => {
     const meta = compactMetaBits(turn);
     const deliv: string[] = deliveryBits(turn.delivery);
     return [
-      ...(meta.bits.length ? [{ key: 'meta', tip: meta.tip, bits: meta.bits }] : []),
+      ...(meta.bits.length || turn.ran_with?.workspace ? [{ key: 'meta', tip: meta.tip, bits: meta.bits }] : []),
       ...(deliv.length
         ? [{ key: 'deliv', label: '改动', tip: turn.delivery?.verified ? `自检：${turn.delivery.verified}` : '这一轮的提交和部署', bits: deliv }]
         : []),
@@ -230,10 +234,16 @@ const AnswerFootInner: React.FC<AnswerFootProps> = ({ turn, copy: what }) => {
           {r.label ? <b>{r.label}</b> : null}
           <span className="afoot-bits">
             {r.bits.map((x: string, j: number) => <span key={j}>{x}</span>)}
+            {r.key === 'meta' ? (
+              <button type="button" className="afoot-crit" aria-expanded={usage} onClick={() => setUsage(!usage)}>
+                {usage ? '收起用量' : '本轮用量'}
+              </button>
+            ) : null}
             {i === rows.length - 1 ? button : null}
           </span>
         </div>
       ))}
+      {usage && rows[0]?.key === 'meta' ? <div className="afoot-usage">{rows[0].tip}</div> : null}
       {rows.length || !button ? null : <div className="afoot-row">{button}</div>}
       {crit.text ? (
         <div className="afoot-row">

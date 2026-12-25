@@ -127,6 +127,7 @@ export interface ComposerHandle {
   mention: (attrs: MentionAttrs, range?: Trigger) => void;
   /** 外部命令式写入草稿（如撤回排队消息/退回气泡/移除胶囊），避免父层 Conversation 托管 draft 导致每键重绘 */
   setText?: (v: string) => void;
+  occupied?: boolean;
 }
 
 /** 大厅和话题页的输入框：上沿多一块（点到谁、由谁汇总、引用哪条、@ 候选）；按键先给 keys（@ 候选的上下键、回车、Esc），它返回 true 就不再往下走 */
@@ -421,7 +422,7 @@ export const Composer: React.FC<{
     setDraft(topicKey, v);
     onValue?.(v);
   };
-  useImperativeHandle(inputRef, () => ({ focus, insert, mention, setText: setTextImperative }));
+  useImperativeHandle(inputRef, () => ({ focus, insert, mention, setText: setTextImperative, occupied: !!text || att.items.length > 0 }));
   const change = (v: string): void => {
     if (!isControlled) setOwn(v);
     setDraft(topicKey, v);
