@@ -1663,7 +1663,7 @@ def _session_compacted(state_dir, topic_id, key, session_id, records=None) -> bo
         return False
     rows.sort(key=lambda r: int(r.get("job_id") or 0))
     last = rows[-1]
-    if has_compaction_step(state_dir, last, default_on_error=False):
+    if has_compaction_step(state_dir, last, default_on_error=True):
         return True
     tokens = last.get("context_tokens")
     if type(tokens) is int and tokens > 0:
@@ -1688,7 +1688,7 @@ def lead_turn(ctx, job, prompt, session_id, log, release, now=None, *, compactin
     ctx = held(dataclasses.replace(ctx, options={**ctx.options, "mcp_config": config}))
     if job.kind != "chat":
         return ctx, prompt
-    full = not session_id or compacting
+    full = not session_id or compacting or bool(ctx.options.get("resume_at"))
     previous = {}
     if not full:
         try:

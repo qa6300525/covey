@@ -439,6 +439,8 @@ class TurnTest(Case):
         self.assertNotIn("话题（还没有）", message)
         self.assertIn("把账单迁到新库", resume("other"))
         self.assertIn("把账单迁到新库", resume("sid", True))
+        with mock.patch("covey.core.trace_store.load_trace", side_effect=OSError):
+            self.assertIn("把账单迁到新库", resume("sid"))
 
     def test_a_lead_whose_record_is_gone_goes_on_unchanged_and_says_so(self):
         projects.record_path(self.state, PID).unlink()
