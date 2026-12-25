@@ -18,6 +18,7 @@ import os
 import stat
 import tempfile
 import threading
+import zlib
 from pathlib import Path
 
 from covey.core import fast_json
@@ -90,14 +91,18 @@ def _gzipped(path: Path) -> Path:
     return path.with_name(path.name + ".gz")
 
 
-def _apply_lines(flat: dict, lines: list[bytes]) -> dict:
+def _apply_lines(flat: dict, lines, *, strict=False) -> dict:
     for raw_line in lines:
         if not raw_line:
             continue
         try:
             entry = fast_json.loads(raw_line)
         except ValueError:
+            if strict:
+                raise
             continue  # A torn last line from a crash; earlier lines stay valid.
+        if strict and (not isinstance(entry, dict) or not isinstance(entry.get("set"), list)):
+            raise ValueError("invalid trace event")
         if not isinstance(entry, dict):
             continue
         if entry.get("full"):
@@ -109,7 +114,17 @@ def _apply_lines(flat: dict, lines: list[bytes]) -> dict:
     return flat
 
 
-def _replay(path: Path) -> dict:
+def _replay(path: Path, *, strict=False) -> dict:
+    if strict:
+        # A tolerant reader may have cached a damaged prefix. Read the file itself for a
+        # compaction decision, including the last line and the gzip integrity trailer.
+        opener = gzip.open if path.suffix == ".gz" else open
+        try:
+            with opener(path, "rb") as handle:
+                flat = _apply_lines({}, handle, strict=True)
+        except (EOFError, zlib.error, TypeError, IndexError) as exc:
+            raise ValueError("invalid trace stream") from exc
+        return flat
     cache_key = str(path)
     if path.suffix == ".gz":
         try:
@@ -223,20 +238,27 @@ def save_trace(state_dir: Path, key: str, snapshot: dict) -> None:
                 "set": [[list(k), v] for k, v in flat.items()]}, ensure_ascii=False) + "\n")
 
 
-def _saved(path: Path) -> dict:
+def _saved(path: Path, *, strict=False) -> dict:
     """What the task's file holds, plain or gzipped; {} without one."""
     for candidate in (path, _gzipped(path)):
-        if candidate.exists():
-            flat = _replay(candidate)
-            if flat:
-                return flat
+        try:
+            flat = _replay(candidate, strict=strict)
+        except FileNotFoundError:
+            continue  # No trace is normal. Other errors propagate in strict mode.
+        if flat:
+            return flat
     return {}
 
 
-def load_trace(state_dir: Path, record: dict) -> dict | None:
+def load_trace(state_dir: Path, record: dict, *, strict=False) -> dict | None:
     """The task's process snapshot: its own file (gzipped once the task is long finished)."""
-    flat = _saved(trace_path(state_dir, str(record["key"]))) if record.get("key") else {}
-    return _unflatten(flat) if flat else None
+    flat = _saved(trace_path(state_dir, str(record["key"])), strict=strict) if record.get("key") else {}
+    try:
+        return _unflatten(flat) if flat else None
+    except (AttributeError, IndexError, TypeError) as exc:
+        if strict:
+            raise ValueError("invalid trace path") from exc
+        return None
 
 
 def compress_trace(state_dir: Path, key: str, *, older_than: float, finished) -> int:
@@ -296,7 +318,7 @@ def has_compaction_step(state_dir: Path | str, record: dict, *, default_on_error
     ``ToolTrace.apply_normalized`` stores ``STEP_TITLES['context_compaction']`` in ``step['title']`` rather than
     ``step['name']``, so match both ``title`` and legacy/raw ``name``."""
     try:
-        steps = (load_trace(Path(state_dir), record) or {}).get("steps") or {}
+        steps = (load_trace(Path(state_dir), record, strict=default_on_error) or {}).get("steps") or {}
     except (OSError, ValueError):
         return default_on_error
     rows = steps.values() if isinstance(steps, dict) else steps

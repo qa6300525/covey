@@ -233,6 +233,33 @@ class TtftSourceTest(unittest.TestCase):
 class CompactionStepTest(unittest.TestCase):
     """A context compaction (backends/claude/compaction.py, or Claude Code's own) in 执行过程."""
 
+    def test_compaction_strict_read_distinguishes_missing_torn_gzip_and_unreadable_files(self):
+        from covey.core.trace_store import has_compaction_step
+        with tempfile.TemporaryDirectory() as folder:
+            state, record = Path(folder), {"key": "saved"}
+            path = trace_path(state, record["key"])
+            self.assertFalse(has_compaction_step(state, record, default_on_error=True))
+            save_trace(state, "saved", {"output_tokens": 3})
+            self.assertFalse(has_compaction_step(state, record, default_on_error=True))
+            with path.open("ab") as stream:
+                stream.write(b'{"set":broken}\n')
+            self.assertEqual(load_trace(state, record)["output_tokens"], 3)  # Warm the tolerant cache.
+            self.assertTrue(has_compaction_step(state, record, default_on_error=True))
+            self.assertFalse(has_compaction_step(state, record))
+            with self.assertRaises(ValueError):
+                load_trace(state, record, strict=True)
+            path.rename(path.with_suffix(".jsonl.gz"))
+            self.assertTrue(has_compaction_step(state, record, default_on_error=True))
+            path.write_text('{"set": []}\n')
+            path.chmod(0o000)
+            try:
+                with self.assertRaises(PermissionError):
+                    load_trace(state, record, strict=True)
+                self.assertTrue(has_compaction_step(state, record, default_on_error=True))
+                self.assertFalse(has_compaction_step(state, record))
+            finally:
+                path.chmod(0o600)
+
     def test_it_is_a_line_of_its_own_and_the_status_line_names_it(self):
         from covey.core.status_line import trace_progress
         trace, now = task_trace(), time.time()
