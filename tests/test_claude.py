@@ -1275,6 +1275,45 @@ class ClaudeCompactionTests(unittest.TestCase):
         self.assertEqual([(s["id"], s["status"]) for s in steps],
                          [("compact-auto-1", "running"), ("compact-auto-1", "done"), ("compact-auto-2", "running")])
 
+    def test_authoritative_input_replaces_empty_start_and_omitted_cache_bucket(self):
+        from covey.backends.claude.usage import ClaudeTurnUsage
+        from covey.core.trace import ToolTrace
+        for start, final, total, read, write in [
+                (dict(input_tokens=0), dict(input_tokens=800), 800, None, None),
+                (dict(input_tokens=910), dict(input_tokens=10, cache_read_input_tokens=900), 910, 900, None),
+                (dict(input_tokens=910, cache_creation_input_tokens=55),
+                 dict(input_tokens=10, cache_read_input_tokens=900), 910, 900, None),
+                (dict(input_tokens=900, cache_read_input_tokens=900),
+                 dict(input_tokens=10, cache_creation_input_tokens=15), 25, None, 15)]:
+            with self.subTest(start=start, final=final):
+                trace = ToolTrace()
+                usage = ClaudeTurnUsage(trace.accept)
+                first = {"type": "stream_event", "event": {"type": "message_start",
+                         "message": {"id": "m", "usage": dict(start, output_tokens=1)}}}
+                usage.accept(first, 1)
+                usage.accept({"type": "assistant", "message": {"id": "m", "usage": dict(final, output_tokens=40)}}, 2)
+                usage.accept(first, 3)
+                self.assertEqual((trace.input_tokens, trace.cache_read_tokens, trace.cache_write_tokens,
+                                  trace.context_tokens), (total, read, write, total + 40))
+                usage.accept({"type": "assistant", "message": {"id": "m", "usage": dict(
+                    input_tokens=10, cache_read_input_tokens=800, cache_creation_input_tokens=90, output_tokens=40)}}, 4)
+                usage.accept({"type": "result", "usage": dict(input_tokens=9999, output_tokens=41)}, 5)
+                self.assertEqual((trace.input_tokens, trace.output_tokens), (900, 41))
+
+    def test_claude_correction_survives_intervening_output_only_publication(self):
+        from covey.backends.claude.usage import ClaudeTurnUsage
+        from covey.core.trace import ToolTrace
+        trace = ToolTrace()
+        usage = ClaudeTurnUsage(trace.accept)
+        usage.accept({"type": "stream_event", "event": {"type": "message_start", "message": {
+            "id": "m1", "usage": {"input_tokens": 900, "output_tokens": 3}}}}, 1)
+        usage.accept({"type": "assistant", "message": {"id": "m2", "usage": {"output_tokens": 5}}}, 2)
+        self.assertEqual(trace.input_tokens, 900)
+        usage.accept({"type": "assistant", "message": {"id": "m1", "usage": dict(
+            input_tokens=10, cache_read_input_tokens=100, cache_creation_input_tokens=0, output_tokens=4)}}, 3)
+        usage.accept({"type": "assistant", "message": {"id": "m2", "usage": {"input_tokens": 20}}}, 4)
+        self.assertEqual((trace.input_tokens, trace.output_tokens), (130, 9))
+
     def test_split_usage_replaces_gateway_total_without_changing_official_stream(self):
         from covey.backends.claude.usage import ClaudeTurnUsage
         from covey.core.trace import ToolTrace

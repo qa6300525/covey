@@ -230,7 +230,9 @@ class ClaudeTurnUsage:
         self.emit = emit
         self.start = self.clock = self.message_id = None
         self.messages = {}
-        self.split = set()  # Requests with an authoritative input breakdown.
+        self.confirmed = set()  # A non-start event has supplied the input total for the request.
+        self.split = set()  # An authoritative, complete breakdown cannot be downgraded.
+        self.last_input = None  # Last published input, even across output-only reports.
         self.has_children = False
         self.ttft = FirstToken(emit, 'claude_delta')
         self.last = None
@@ -249,18 +251,27 @@ class ClaudeTurnUsage:
         # A gateway may put the whole prompt in message_start.input_tokens. Replace the
         # buckets together. Output-only deltas and late starts must not undo a split.
         valid = {k: usage[k] for k in NATIVE_FIELDS if type(usage.get(k)) is int and usage[k] >= 0}
-        if not provisional and all(k in valid for k in NATIVE_FIELDS[:3]):
-            counts.update({k: valid[k] for k in NATIVE_FIELDS[:3]})
-            self.split.add(mid)
-        elif mid not in self.split:
-            for field in NATIVE_FIELDS[:3]:
-                if field in valid:
-                    counts.setdefault(field, valid[field])
+        inputs = {k: valid[k] for k in NATIVE_FIELDS[:3] if k in valid}
+        if provisional:
+            if mid not in self.confirmed:
+                for field, value in inputs.items():
+                    counts.setdefault(field, value)
+        elif 'input_tokens' in inputs:
+            if len(inputs) == 3:
+                counts.update(inputs)
+                self.split.add(mid)
+            elif mid not in self.split:
+                if mid not in self.confirmed:
+                    # A gateway may omit a zero bucket. Do not inherit provisional cache estimates.
+                    for field in NATIVE_FIELDS[1:3]:
+                        counts.pop(field, None)
+                counts.update(inputs)
+            self.confirmed.add(mid)
         if 'output_tokens' in valid:
             counts['output_tokens'] = max(counts.get('output_tokens', 0), valid['output_tokens'])
         if not context:
             self.outside.add(mid)
-        elif all(k in counts for k in NATIVE_FIELDS[:3]):
+        elif mid in self.confirmed or all(k in counts for k in NATIVE_FIELDS[:3]):
             self.context = sum(counts.get(k, 0) for k in NATIVE_FIELDS)
         self.publish(now)
 
@@ -294,8 +305,9 @@ class ClaudeTurnUsage:
             event = result.copy()
             if 'input_tokens' in result:
                 event['input_accounting'] = 'claude_split_v2'
-            if self.last and result.get('input_tokens', 0) < self.last.get('input_tokens', 0):
-                event['input_corrected'] = True
+                if self.last_input is not None and result['input_tokens'] < self.last_input:
+                    event['input_corrected'] = True
+                self.last_input = result['input_tokens']
             self.last = result
             self.emit('token_usage', event)
 
