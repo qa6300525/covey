@@ -241,6 +241,16 @@ class CodexJudgeTest(Case):
         self.catalog([("gpt-big", "Our most capable model.", ("low", "medium"))])
         self.assertEqual(codex_judge.choose(env, heavy=False, environ={}), ("", "low"))  # None light: the default's.
 
+    def test_codex_records_its_default_before_run_lines_fails(self):
+        from covey.core import background_usage
+        with (background_usage.call(None, "project_tidy", "claude", "sonnet") as meter,
+              mock.patch.object(codex_judge, "choose", return_value=("", "medium")),
+              mock.patch.object(codex_judge, "JudgeHome", return_value=mock.MagicMock()),
+              mock.patch.object(codex_judge, "run_lines", side_effect=AskFailed("timeout")),
+              self.assertRaises(AskFailed)):
+            codex_judge.ask_once(self.ctx("codex"), "s", "{}", limit=1)
+        self.assertEqual((meter.row["backend"], meter.row["model"]), ("codex", ""))
+
     def test_a_turn_that_never_completes_is_a_timeout(self):
         self.rows(CODEX_ROWS[:2], FAKE_MODE="hang")
         with self.assertRaises(AskFailed) as caught:
@@ -267,6 +277,16 @@ class AgyJudgeTest(Case):
                                  "supported_reasoning_levels": [{"effort": "low"}, {"effort": "high"}]}})
         return agy_judge.ask_once(backend, self.ctx("agy"), "只回一行 JSON", QUESTION, heavy=heavy, limit=limit,
                                   settings=READ_ONLY_SETTINGS)
+
+    def test_agy_records_selected_model_before_run_lines_fails(self):
+        from covey.core import background_usage
+        with (background_usage.call(None, "model_council", "claude", "haiku") as meter,
+              mock.patch.object(agy_judge, "signed_in", return_value=True),
+              mock.patch.object(agy_judge, "ScratchHome", return_value=mock.MagicMock()),
+              mock.patch.object(agy_judge, "run_lines", side_effect=AskFailed("timeout")),
+              self.assertRaises(AskFailed)):
+            self.ask()
+        self.assertEqual((meter.row["backend"], meter.row["model"]), ("agy", "gemini-3.8-flash"))
 
     def test_without_a_sign_in_nothing_starts(self):
         with self.assertRaises(AskFailed) as caught:

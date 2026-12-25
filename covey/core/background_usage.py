@@ -76,8 +76,9 @@ def observe(payload, wire, *, backend="", model=""):
     meter = _active.get()
     if meter is None:
         return
-    if backend:
+    if backend and backend != meter.row["backend"]:
         meter.row["backend"] = backend
+        meter.row["model"] = ""  # The old route's model says nothing about a native default.
     if model:
         meter.row["model"] = str(model)[:200]
     if isinstance(payload, dict):

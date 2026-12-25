@@ -196,6 +196,37 @@ class SummaryTests(unittest.TestCase):
             self.assertEqual([row[k] for k in ("calls", "unreported", "input", "output", "cache", "uncached_input")],
                              [4, 1, 180, 15, 38, 142])
 
+    def test_background_failures_name_actual_route_without_inheriting_claude_model(self):
+        from types import SimpleNamespace
+        from covey.app import project_sorter, model_council, track_judge
+        from covey.core import background_usage as usage
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            ctx = SimpleNamespace(state_dir=state, options={"harness_id": "agy"})
+            backend = object()
+            with (mock.patch.object(track_judge, "available", return_value=True),
+                  mock.patch.object(track_judge, "tools", return_value=(backend, ctx)),
+                  mock.patch.object(track_judge, "via_of", side_effect=["codex", "agy"]),
+                  mock.patch.object(track_judge, "ask", side_effect=OSError)):
+                with self.assertRaises(OSError):
+                    project_sorter.metered_ask(state, None, "sys", "data", backend, ctx, 4)
+                result = model_council._judge_council_convergence(None, {}, {"a": "yes", "b": "no"}, state)
+                self.assertIsNone(result)
+            with usage.call(state, "model_council", "claude", "sonnet"):
+                usage.observe_rows([], "codex", "")
+            rows = list(usage.entries(state, 0, time.time()+1))
+            self.assertEqual([(r["backend"], r["model"], r["status"]) for r in rows],
+                             [("codex", "", "failed"), ("agy", "", "failed"), ("codex", "", "failed")])
+
+    def test_council_uses_protocol_not_shape_to_count_gateway_cache(self):
+        from covey.app import model_council
+        from covey.core import background_usage
+        body = json.dumps({"output_text": "ok", "usage": dict(input_tokens=30, cache_read_tokens=20, output_tokens=4)})
+        for wire, expected in (("claude", 50), ("codex", 30)):
+            with background_usage.call(None, "model_council", "gateway", "model") as meter:
+                self.assertEqual(model_council._extract_gateway_text(body, wire=wire), "ok")
+                self.assertEqual(meter.row["input_tokens"], expected)
+
     def test_background_calls_isolate_concurrent_wire_buckets(self):
         from concurrent.futures import ThreadPoolExecutor
         from covey.core import background_usage

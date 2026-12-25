@@ -79,6 +79,7 @@ def ask_once(backend, ctx, system: str, data: str, *, heavy: bool = False, limit
     if not signed_in(env):
         raise AskFailed("not_signed_in")
     model, effort = choose(backend.model_catalog(ctx), heavy=heavy, environ=environ)
+    background_usage.observe(None, "agy", backend="agy", model=model)
     line = json.dumps({"event": "user", "message": {"content": f"{system}\n\n{data}"}}, ensure_ascii=False) + "\n"
     with ScratchHome(Path(ctx.state_dir) / "tmp", env) as home:
         rows = run_lines(argv(ctx, model, effort, settings), line, env={**env, "HOME": str(home)}, cwd=str(folder),

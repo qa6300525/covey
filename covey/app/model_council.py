@@ -497,14 +497,14 @@ def _read_context_file(
     return content
 
 
-def _extract_gateway_text(body: str) -> str:
+def _extract_gateway_text(body: str, *, wire: str = "codex") -> str:
     try:
         data = json.loads(body)
     except ValueError:
         return ""
     if not isinstance(data, dict):
         return ""
-    background_usage.observe(data, "claude" if isinstance(data.get("content"), list) else "codex")
+    background_usage.observe(data, wire)
     direct = data.get("output_text")
     if isinstance(direct, str) and direct.strip():
         return direct.strip()
@@ -585,7 +585,7 @@ def _call_gateway(gateway, model: str, system: str, prompt: str, *, harness: str
             status = int(getattr(resp, "status", 200) or 200)
             body = resp.read(512 * 1024).decode("utf-8", "replace")
             if 200 <= status < 300:
-                text = _extract_gateway_text(body)
+                text = _extract_gateway_text(body, wire="claude" if harness == "claude" else "codex")
                 if text:
                     return True, text, ""
                 return False, "", "bad_output"
@@ -633,6 +633,7 @@ def _ask_council_once(env, state, harness, model, system, prompt, *, workdir, ti
 
     gateway = gateways.for_model(harness, model) if harness in ("codex", "claude", "pi") else None
     if gateway is not None:
+        background_usage.observe(None, harness, backend="gateway", model=model)
         gw_limit = gateway_timeout if (type(gateway_timeout) is int and gateway_timeout > 0) else GATEWAY_TIMEOUT
         if harness == "claude":
             ok, text, code = _call_gateway(gateway, model, system, prompt, harness="claude", timeout=min(timeout, gw_limit))
@@ -1746,7 +1747,9 @@ def _judge_council_convergence(
             lbl = participants.get(k, k)
             lines.append(f"### {lbl}\n{str(body or '').strip()[:1500]}")
         cwd = workdir if (workdir is not None and workdir.is_dir()) else Path.cwd()
-        with background_usage.call(ctx.state_dir, "model_council", "claude", track_judge.MODEL) as meter:
+        via = track_judge.via_of(backend, ctx) or "unknown"
+        model = track_judge.MODEL if via == "claude" else ""
+        with background_usage.call(ctx.state_dir, "model_council", via, model) as meter:
             raw = track_judge.ask(_CONVERGENCE_SYSTEM, "\n\n".join(lines), backend=backend, ctx=ctx, limit=18.0, cwd=cwd)
             meter.envelope(raw)
             meter.row["status"] = "returned"

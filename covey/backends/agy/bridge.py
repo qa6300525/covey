@@ -1024,16 +1024,26 @@ class AntigravityEventAdapter:
                 bucket[skey] = bucket.get(skey, "") + delta
             if step.get("state") == "DONE":
                 counts = usage_counts(step.get("usage"))
+                if counts is None:
+                    return
+                out_t, uncached, read_t = counts
+                if read_t is None:
+                    read_t = 0
+                if not all(type(n) is int and n >= 0 for n in (out_t, uncached, read_t)) or not any(counts):
+                    return
+                # Prefer a stable native identifier for replay. Anonymous completions with no
+                # identifier are distinct requests, even if they happen to cost the same.
+                if index is None:
+                    step_id = step.get("step_id") or step.get("id") or step.get("request_id")
+                    index = ("id", str(step_id)) if step_id is not None else object()
                 key = (sub_id, self.segment, index)
-                if (counts is not None and all(type(v) is int and v >= 0 for v in counts)
-                        and any(counts) and key not in self.subagent_counted):
+                if key not in self.subagent_counted:
                     self.subagent_counted.add(key)
                     self.subagents[sub_id]["usage_status"] = "reported"
-                    out_t, uncached, read_t = counts
                     acc = self.subagent_usage.setdefault(sub_id, {"input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0})
-                    acc["input_tokens"] += (uncached or 0) + (read_t or 0)
-                    acc["output_tokens"] += (out_t or 0)
-                    acc["cache_read_tokens"] += (read_t or 0)
+                    acc["input_tokens"] += uncached + read_t
+                    acc["output_tokens"] += out_t
+                    acc["cache_read_tokens"] += read_t
                     self._emit_subagent_usage()
 
     def accept_subagent(self, step, now):

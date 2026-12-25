@@ -158,7 +158,8 @@ def ask(system, data, backend, ctx, limit) -> str:
 
 
 def metered_ask(state, call, system, data, backend, ctx, limit):
-    with background_usage.call(state, "project_tidy", "claude", proposals.model()) as meter:
+    via = track_judge.via_of(backend, ctx) or "unknown"
+    with background_usage.call(state, "project_tidy", via, proposals.model() if via == "claude" else "") as meter:
         raw = (call or ask)(system, data, backend, ctx, limit)
         meter.envelope(raw)
         meter.row["status"] = "returned"

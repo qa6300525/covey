@@ -165,6 +165,18 @@ class UnifiedSubagentsTests(unittest.TestCase):
         self.assertEqual(len(turns[1]["tool_calls"]), 1)
         self.assertIn("已完成检查", turns[1]["body"])
 
+    def test_unindexed_agy_subagent_steps_count_uncached_input_and_deduplicate_native_ids(self):
+        updates = []
+        adapter = AntigravityEventAdapter(lambda kind, data: updates.append(data) if kind == "subtask_usage" else None)
+        adapter._upsert_subagent("child", time.time())
+        step = dict(state="DONE", step_type="agent_response", conversation_id="child",
+                    usage=dict(input_tokens=15, output_tokens=2, cache_read_tokens=None))
+        for event in (step, dict(step), dict(step, step_id="a"), dict(step, step_id="a"), dict(step, step_id="b")):
+            adapter.accept_subagent(event, time.time())
+        child = updates[-1]["agents"]["child"]
+        self.assertEqual((child["input_tokens"], child["output_tokens"], child["cache_read_tokens"]), (60, 8, 0))
+        self.assertEqual(updates[-1]["unreported"], 0)
+
     def test_agy_missing_usage_then_duplicate_completion_is_not_a_zero_or_double_count(self):
         from covey.core.jobs import find_job_record
         topic = "topic-agy-usage"

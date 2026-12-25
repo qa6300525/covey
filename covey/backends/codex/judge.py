@@ -105,6 +105,7 @@ def ask_once(ctx, system: str, data: str, *, heavy: bool = False, limit: float, 
     ensure_private_dir(folder)
     env = child_process_env(folder)
     model, effort = choose(env, heavy=heavy, environ=environ)
+    background_usage.observe(None, "codex", backend="codex", model=model)
     with JudgeHome(ctx.state_dir, env) as home_env:
         rows = run_lines(argv(ctx, system, model, effort), data, env=home_env, cwd=str(folder), limit=limit,
                          done=lambda row: row.get("type") in ("turn.completed", "turn.failed", "error"))
