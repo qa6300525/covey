@@ -813,6 +813,8 @@ def after_runner(log, state_dir, job) -> None:
                 log(f"project review started job=#{record.get('job_id')} review={rev.review_id}")
             elif rev.reason in ("already_reviewed", "already_delivered"):
                 log(f"project receipt deduped job=#{record.get('job_id')}: {rev.reason} {rev.review_id}")
+            elif rev.reason == "owner_transient":
+                log(f"project review skipped job=#{record.get('job_id')}: transient topic owner unreadable")
             else:
                 target_pid = rev.review_id if rev.reason == "moved_plain" and rev.review_id else found.id
                 note = "（本话题独立复核已达上限，跳过自动复核）" if rev.reason == "rework_cap" else ""

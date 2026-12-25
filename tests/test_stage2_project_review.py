@@ -1776,6 +1776,239 @@ class Stage2T527BlockersRegressionTests(unittest.TestCase):
             finally:
                 butler.configure_state(prev_state)
 
+    def test_r3_b3_transient_owner_read_during_move_and_emit_inbox_dedupe(self):
+        import errno
+        import threading
+        from covey.app import model_council, project_context, project_lead, project_loop, project_members, project_review as pr
+        from covey.core import state as cstate
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state = root / "state"
+            repo = root / "repo"
+            c0 = _init_repo(repo)
+            (repo / "r3.py").write_text("k = 1\n", encoding="utf-8")
+            _git(repo, "add", "r3.py")
+            _git(repo, "commit", "-m", "feat: r3")
+            sha = _git(repo, "rev-parse", "HEAD")
+
+            lead_a = projects.lead_topic_id("oc_test", "projr3a001")
+            lead_b = projects.lead_topic_id("oc_test", "projr3b001")
+            lead_c = projects.lead_topic_id("oc_test", "projr3c001")
+            tid_replay = "a1" * 32
+            tid_noreplay = "a2" * 32
+            tid_persist = "a3" * 32
+            tid_ctrl = "a4" * 32
+            tid_emit = "a5" * 32
+            _seed_project(state, "projr3a001", name="R3专项A", lead=lead_a,
+                          threads=[tid_replay, tid_noreplay, tid_persist, tid_ctrl], review=True)
+            _seed_project(state, "projr3b001", name="R3专项B关复核", lead=lead_b, threads=[tid_emit], review=False)
+            _seed_project(state, "projr3c001", name="R3专项C开复核", lead=lead_c, threads=[], review=True)
+            for ltid, pid in ((lead_a, "projr3a001"), (lead_b, "projr3b001"), (lead_c, "projr3c001")):
+                _seed_topic(state, ltid, repo)
+                set_topic_project(state, ltid, pid, projects.LEAD)
+            for tid in (tid_replay, tid_noreplay, tid_persist, tid_ctrl):
+                _seed_topic(state, tid, repo, project_id="projr3a001", worktree={"base_commit": c0})
+            _seed_topic(state, tid_emit, repo, project_id="projr3b001", worktree={"base_commit": c0})
+
+            real_read_json = cstate.read_json
+            orig_collect = project_context.collect_progress
+            fake_env = SimpleNamespace(state_dir=state, runtime=SimpleNamespace(log=lambda _m: None))
+            fake_catalog = {
+                "codex:gpt-5.3": {"harness": "codex", "model": "gpt-5.3"},
+                "claude:opus": {"harness": "claude", "model": "claude-opus-4-6"},
+            }
+            model_calls = []
+
+            def fake_ask(*_a, **_kw):
+                model_calls.append(1)
+                return True, json.dumps({
+                    "verdict": "blocked", "summary": "阻断",
+                    "blockers": [{"title": "缺陷", "evidence": "r3.py:1", "detail": "需要修复"}],
+                    "to_verify": [], "dropped": [],
+                }, ensure_ascii=False), ""
+
+            pr.attach(
+                fake_env,
+                ask_model=fake_ask,
+                pick_models=model_council.pick_healthy_models,
+                model_family=model_council.model_family_of,
+                list_catalog=lambda _e: fake_catalog,
+            )
+
+            # (1) Move A(review=True) -> B(review=False) + replay on B + transient OSError(EIO) on first re-read in start_review.
+            cp1 = root / "cp_r3_1.json"
+            cp1.write_text(json.dumps({"delivery": {"commit": sha, "verified": "ok"}}, ensure_ascii=False), encoding="utf-8")
+            key1 = job_key("om_r3_1", 931)
+            upsert_job_record(
+                state, key=key1, job_id=931, message_id="om_r3_1", chat_id="oc_test",
+                topic_id=tid_replay, status="done", checkpoint_path=str(cp1), updated_at=time.time(),
+            )
+            job1 = {"topic_id": tid_replay, "chat_id": "oc_test", "message_id": "om_r3_1", "job_id": 931}
+            entered1, release1 = threading.Event(), threading.Event()
+            fail_once1 = {"armed": False, "fired": False}
+            tpath1 = pr.topic_file(state, tid_replay)
+
+            def collect1(*args, **kwargs):
+                if not entered1.is_set():
+                    entered1.set()
+                    release1.wait(timeout=5)
+                return orig_collect(*args, **kwargs)
+
+            def flaky_read1(path):
+                if Path(path) == tpath1 and fail_once1["armed"] and not fail_once1["fired"]:
+                    fail_once1["fired"] = True
+                    raise OSError(errno.EIO, "transient topic read EIO")
+                return real_read_json(path)
+
+            with patch.dict(os.environ, {"COVEY_PROJECTS": "1", "COVEY_PROJECT_REVIEW": "1"}), \
+                    patch.object(model_council.model_health, "is_cooling_down", return_value=(False, 0)), \
+                    patch.object(project_context, "collect_progress", side_effect=collect1), \
+                    patch.object(pr, "read_json", side_effect=flaky_read1):
+                t1 = threading.Thread(target=project_loop.after_runner, args=(lambda _m: None, state, job1))
+                t1.start()
+                self.assertTrue(entered1.wait(timeout=5))
+                project_members.move_topic(state, "projr3a001", "projr3b001", tid_replay, by="owner")
+                project_loop.after_runner(lambda _m: None, state, job1)
+                fail_once1["armed"] = True
+                release1.set()
+                t1.join(timeout=5)
+                self.assertFalse(t1.is_alive())
+            self.assertTrue(fail_once1["fired"])
+            b_ends1 = [it for it in project_lead.inbox_items(state, "projr3b001")
+                       if it.get("thread") == tid_replay and it.get("kind") == "thread_end"]
+            a_ends1 = [it for it in project_lead.inbox_items(state, "projr3a001")
+                       if it.get("thread") == tid_replay and it.get("kind") == "thread_end"]
+            self.assertEqual(len(b_ends1), 1, b_ends1)
+            self.assertEqual(len(a_ends1), 0, a_ends1)
+            self.assertEqual(pr.list_reviews(state, tid_replay), [])
+            self.assertEqual(model_calls, [])
+
+            # (2) Move A(review=True) -> B(review=False) WITHOUT replay on B + transient OSError(EIO) on first re-read.
+            cp2 = root / "cp_r3_2.json"
+            cp2.write_text(json.dumps({"delivery": {"commit": sha, "verified": "ok"}}, ensure_ascii=False), encoding="utf-8")
+            key2 = job_key("om_r3_2", 932)
+            upsert_job_record(
+                state, key=key2, job_id=932, message_id="om_r3_2", chat_id="oc_test",
+                topic_id=tid_noreplay, status="done", checkpoint_path=str(cp2), updated_at=time.time(),
+            )
+            job2 = {"topic_id": tid_noreplay, "chat_id": "oc_test", "message_id": "om_r3_2", "job_id": 932}
+            entered2, release2 = threading.Event(), threading.Event()
+            fail_once2 = {"armed": False, "fired": False}
+            tpath2 = pr.topic_file(state, tid_noreplay)
+
+            def collect2(*args, **kwargs):
+                if not entered2.is_set():
+                    entered2.set()
+                    release2.wait(timeout=5)
+                return orig_collect(*args, **kwargs)
+
+            def flaky_read2(path):
+                if Path(path) == tpath2 and fail_once2["armed"] and not fail_once2["fired"]:
+                    fail_once2["fired"] = True
+                    raise OSError(errno.EIO, "transient topic read EIO")
+                return real_read_json(path)
+
+            with patch.dict(os.environ, {"COVEY_PROJECTS": "1", "COVEY_PROJECT_REVIEW": "1"}), \
+                    patch.object(model_council.model_health, "is_cooling_down", return_value=(False, 0)), \
+                    patch.object(project_context, "collect_progress", side_effect=collect2), \
+                    patch.object(pr, "read_json", side_effect=flaky_read2):
+                t2 = threading.Thread(target=project_loop.after_runner, args=(lambda _m: None, state, job2))
+                t2.start()
+                self.assertTrue(entered2.wait(timeout=5))
+                project_members.move_topic(state, "projr3a001", "projr3b001", tid_noreplay, by="owner")
+                fail_once2["armed"] = True
+                release2.set()
+                t2.join(timeout=5)
+                self.assertFalse(t2.is_alive())
+            self.assertTrue(fail_once2["fired"])
+            b_ends2 = [it for it in project_lead.inbox_items(state, "projr3b001")
+                       if it.get("thread") == tid_noreplay and it.get("kind") == "thread_end"]
+            a_ends2 = [it for it in project_lead.inbox_items(state, "projr3a001")
+                       if it.get("thread") == tid_noreplay and it.get("kind") == "thread_end"]
+            self.assertEqual(len(b_ends2), 1, b_ends2)
+            self.assertEqual(len(a_ends2), 0, a_ends2)
+            self.assertEqual(pr.list_reviews(state, tid_noreplay), [])
+            self.assertEqual(model_calls, [])
+
+            # (3) Persistent transient OSError(EIO) across all retries: must NOT start review on old project A or falsely report delivered.
+            cp3 = root / "cp_r3_3.json"
+            cp3.write_text(json.dumps({"delivery": {"commit": sha, "verified": "ok"}}, ensure_ascii=False), encoding="utf-8")
+            key3 = job_key("om_r3_3", 933)
+            rec3 = upsert_job_record(
+                state, key=key3, job_id=933, message_id="om_r3_3", chat_id="oc_test",
+                topic_id=tid_persist, status="done", checkpoint_path=str(cp3), updated_at=time.time(),
+            )
+            tpath3 = pr.topic_file(state, tid_persist)
+            logs3 = []
+
+            def always_eio(path):
+                if Path(path) == tpath3:
+                    raise OSError(errno.EIO, "persistent EIO")
+                return real_read_json(path)
+
+            with patch.dict(os.environ, {"COVEY_PROJECTS": "1", "COVEY_PROJECT_REVIEW": "1"}), \
+                    patch.object(pr, "read_json", side_effect=always_eio):
+                res3 = pr.start_review(state, "projr3a001", tid_persist, key3, rec3, env=fake_env, log=logs3.append, async_run=False)
+            self.assertFalse(res3.started)
+            self.assertEqual(res3.reason, "owner_transient")
+            self.assertTrue(any("transient" in m for m in logs3), logs3)
+            self.assertEqual(pr.list_reviews(state, tid_persist), [])
+            self.assertEqual(model_calls, [])
+
+            # (4) Control: move A(review=True) -> C(review=True) + transient EIO on first re-read -> starts 1 review, 1 receipt on C, 0 on A.
+            cp4 = root / "cp_r3_4.json"
+            cp4.write_text(json.dumps({"delivery": {"commit": sha, "verified": "ok"}}, ensure_ascii=False), encoding="utf-8")
+            key4 = job_key("om_r3_4", 934)
+            rec4 = upsert_job_record(
+                state, key=key4, job_id=934, message_id="om_r3_4", chat_id="oc_test",
+                topic_id=tid_ctrl, status="done", checkpoint_path=str(cp4), updated_at=time.time(),
+            )
+            project_members.move_topic(state, "projr3a001", "projr3c001", tid_ctrl, by="owner")
+            tpath4 = pr.topic_file(state, tid_ctrl)
+            fail_once4 = {"fired": False}
+
+            def flaky_read4(path):
+                if Path(path) == tpath4 and not fail_once4["fired"]:
+                    fail_once4["fired"] = True
+                    raise OSError(errno.EIO, "transient topic read EIO")
+                return real_read_json(path)
+
+            with patch.dict(os.environ, {"COVEY_PROJECTS": "1", "COVEY_PROJECT_REVIEW": "1"}), \
+                    patch.object(model_council.model_health, "is_cooling_down", return_value=(False, 0)), \
+                    patch.object(pr, "read_json", side_effect=flaky_read4):
+                res4 = pr.start_review(state, "projr3a001", tid_ctrl, key4, rec4, env=fake_env, async_run=False)
+            self.assertTrue(res4.started)
+            self.assertTrue(fail_once4["fired"])
+            self.assertEqual(len(model_calls), 1)
+            c_ends4 = [it for it in project_lead.inbox_items(state, "projr3c001")
+                       if it.get("thread") == tid_ctrl and it.get("kind") == "thread_end"]
+            a_ends4 = [it for it in project_lead.inbox_items(state, "projr3a001")
+                       if it.get("thread") == tid_ctrl and it.get("kind") == "thread_end"]
+            self.assertEqual(len(c_ends4), 1, c_ends4)
+            self.assertEqual(len(a_ends4), 0, a_ends4)
+
+            # (5) emit_review_receipt fallback dedupe when target inbox already has a thread_end for the same job_key.
+            jk_emit = "om_r3_emit_dup"
+            project_lead.add_receipt(
+                state, "projr3b001", "thread_end", "已有普通回执",
+                thread=tid_emit, outcome="done", source_job_key=jk_emit,
+            )
+            pr.save_review(state, tid_emit, {
+                "id": "rev-r3-emit-dup", "topic_id": tid_emit, "job_key": jk_emit, "job_id": 935, "round": 1,
+                "status": "done", "receipt": "pending",
+                "step1": {}, "step2": {"verdict": "pass", "summary": "ok", "blockers": [], "to_verify": [], "dropped": []},
+                "created_at": time.time(), "updated_at": time.time(),
+            })
+            emitted = pr.emit_review_receipt(state, tid_emit, "rev-r3-emit-dup")
+            self.assertFalse(emitted)
+            rev_emit_after = pr.read_review(state, tid_emit, "rev-r3-emit-dup")
+            self.assertEqual(rev_emit_after.get("receipt"), "sent")
+            self.assertEqual(rev_emit_after.get("receipt_project_id"), "projr3b001")
+            self.assertEqual(rev_emit_after.get("receipt_disposition"), "already_in_inbox")
+            b_emit_ends = [it for it in project_lead.inbox_items(state, "projr3b001")
+                           if it.get("thread") == tid_emit and it.get("kind") == "thread_end"]
+            self.assertEqual(len(b_emit_ends), 1, b_emit_ends)
+
 
 if __name__ == "__main__":
     unittest.main()

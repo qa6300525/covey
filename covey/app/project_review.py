@@ -1324,6 +1324,10 @@ def emit_review_receipt(state_dir: str | Path, topic_id: str, review_id: str, *,
                 disposition = "covered_by_lead_request"
                 if callable(log):
                     log(f"project review receipt deduped review={review_id}: covered by lead_request")
+            elif job_key and _inbox_has_job_thread_end(state, owner.id, job_key):
+                disposition = "already_in_inbox"
+                if callable(log):
+                    log(f"project review receipt deduped review={review_id}: job thread_end already in inbox")
             else:
                 project_lead.add_receipt(
                     state,
@@ -1536,69 +1540,88 @@ def start_review(
     except (OSError, ValueError, KeyError, TypeError, OverflowError):
         pass
 
-    with topic_lock(_topic_ctx(state, topic_id)):
-        existing = list_reviews(state, topic_id)
-        for item in existing:
-            if str(item.get("job_key") or "") == str(job_key_value):
-                if item.get("status") == "running" or item.get("receipt") == "pending":
-                    return StartResult(True, str(item["id"]), "already_active")
-                return StartResult(False, str(item["id"]), "already_reviewed")
+    review_id = ""
+    backoffs = (0.05, 0.1, 0.15)
+    for attempt in range(len(backoffs) + 1):
+        retry_owner = False
+        with topic_lock(_topic_ctx(state, topic_id)):
+            existing = list_reviews(state, topic_id)
+            for item in existing:
+                if str(item.get("job_key") or "") == str(job_key_value):
+                    if item.get("status") == "running" or item.get("receipt") == "pending":
+                        return StartResult(True, str(item["id"]), "already_active")
+                    return StartResult(False, str(item["id"]), "already_reviewed")
 
-        # Re-verify current owning project inside topic_lock before registering the review.
-        owner_state, owner = _read_topic_owner_strict(state, topic_id)
-        if owner_state in ("missing", "detached"):
-            return StartResult(False, "", "already_delivered")
-        if owner_state == "member" and owner is not None:
-            cur_pid = owner.id
-            if cur_pid != project_id:
-                cur_prec = projects.read_record(state, cur_pid)
-                cur_enabled = project_enabled(cur_prec)
+            # Re-verify current owning project inside topic_lock before registering the review.
+            # On transient read error, release topic_lock and retry with bounded backoff; never fall back to old project.
+            owner_state, owner = _read_topic_owner_strict(state, topic_id)
+            if owner_state == "transient":
+                retry_owner = True
+            elif owner_state in ("missing", "detached") or owner is None:
+                return StartResult(False, "", "already_delivered")
             else:
-                cur_enabled = True
-            if not cur_enabled:
-                # Topic moved to a review-disabled project before registration: check whether the target inbox already
-                # received a receipt for this job_key so callback replay never double-delivers.
-                with projects.lock_records(state, cur_pid):
-                    if _inbox_has_job_thread_end(state, cur_pid, str(job_key_value)):
-                        return StartResult(False, "", "already_delivered")
-                return StartResult(False, cur_pid, "moved_plain")
-            if cur_pid != project_id:
-                with projects.lock_records(state, cur_pid):
-                    if _inbox_has_job_thread_end(state, cur_pid, str(job_key_value)):
-                        return StartResult(False, "", "already_delivered")
+                cur_pid = owner.id
+                if cur_pid != project_id:
+                    pstate = _read_project_strict(state, cur_pid)
+                    if pstate == "transient":
+                        retry_owner = True
+                    else:
+                        cur_enabled = project_enabled(projects.read_record(state, cur_pid)) if pstate == "ok" else False
+                else:
+                    cur_enabled = True
+                if not retry_owner:
+                    if not cur_enabled:
+                        # Topic moved to a review-disabled project before registration: check whether the target inbox
+                        # already received a receipt for this job_key so callback replay never double-delivers.
+                        with projects.lock_records(state, cur_pid):
+                            if _inbox_has_job_thread_end(state, cur_pid, str(job_key_value)):
+                                return StartResult(False, "", "already_delivered")
+                        return StartResult(False, cur_pid, "moved_plain")
+                    if cur_pid != project_id:
+                        with projects.lock_records(state, cur_pid):
+                            if _inbox_has_job_thread_end(state, cur_pid, str(job_key_value)):
+                                return StartResult(False, "", "already_delivered")
 
-        if len(existing) >= MAX_REWORK:
-            return StartResult(False, "", "rework_cap")
+                    if len(existing) >= MAX_REWORK:
+                        return StartResult(False, "", "rework_cap")
 
-        now = time.time()
-        review_id = f"rev-{time.strftime('%Y%m%d-%H%M%S', time.localtime(now))}-{secrets.token_hex(3)}"
-        tdata = read_object(topic_file(state, topic_id))
-        review = {
-            "id": review_id,
-            "topic_id": str(topic_id),
-            "job_key": str(job_key_value),
-            "job_id": job_record.get("job_id"),
-            "round": len(existing) + 1,
-            "owner_instance": PROCESS_INSTANCE_ID,
-            "commit_text": commit_text,
-            "delivery": delivery,
-            "author_harness": str(job_record.get("harness_id") or tdata.get("harness_id") or ""),
-            "author_model": str(job_record.get("model") or tdata.get("model") or ""),
-            "base_commit": "",
-            "head_commits": [],
-            "linear": False,
-            "diff_truncated": False,
-            "diff_incomplete": False,
-            "step1": {},
-            "step2": {},
-            "status": "running",
-            "receipt": "pending",
-            "created_at": now,
-            "updated_at": now,
-        }
-        save_review(state, topic_id, review)
-        with _ENV_LOCK:
-            _LIVE_REVIEWS.add((str(topic_id), review_id))
+                    now = time.time()
+                    review_id = f"rev-{time.strftime('%Y%m%d-%H%M%S', time.localtime(now))}-{secrets.token_hex(3)}"
+                    tdata = read_object(topic_file(state, topic_id))
+                    review = {
+                        "id": review_id,
+                        "topic_id": str(topic_id),
+                        "job_key": str(job_key_value),
+                        "job_id": job_record.get("job_id"),
+                        "round": len(existing) + 1,
+                        "owner_instance": PROCESS_INSTANCE_ID,
+                        "commit_text": commit_text,
+                        "delivery": delivery,
+                        "author_harness": str(job_record.get("harness_id") or tdata.get("harness_id") or ""),
+                        "author_model": str(job_record.get("model") or tdata.get("model") or ""),
+                        "base_commit": "",
+                        "head_commits": [],
+                        "linear": False,
+                        "diff_truncated": False,
+                        "diff_incomplete": False,
+                        "step1": {},
+                        "step2": {},
+                        "status": "running",
+                        "receipt": "pending",
+                        "created_at": now,
+                        "updated_at": now,
+                    }
+                    save_review(state, topic_id, review)
+                    with _ENV_LOCK:
+                        _LIVE_REVIEWS.add((str(topic_id), review_id))
+                    break
+        if retry_owner and attempt < len(backoffs):
+            time.sleep(backoffs[attempt])
+
+    if not review_id:
+        if callable(log):
+            log(f"project review skipped topic={topic_id[:8]} job=#{job_record.get('job_id')}: persistent transient owner read error")
+        return StartResult(False, "", "owner_transient")
 
     if async_run:
         t = threading.Thread(
