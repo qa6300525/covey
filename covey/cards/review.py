@@ -229,12 +229,14 @@ def recent_user_questions(rows: list[dict[str, Any]], current_text: str, limit: 
     return questions[-limit:]
 
 
-def render_history(rows: list[dict[str, Any]]) -> str:
+def render_history(rows: list[dict[str, Any]], *, limit=2000) -> str:
     rendered = []
     for row in rows:
         role = row.get("role", "user")
         content = str(row.get("content", "")).strip()
         if content:
+            if limit and len(content) > limit:
+                content = content[:limit - 1] + "…"
             rendered.append(f"{role}: {content}")
     return "\n".join(rendered[-12:])
 

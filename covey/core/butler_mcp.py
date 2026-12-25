@@ -23,6 +23,7 @@ from covey.core.butler_tool_specs import ALL_NAMES, BUTLER_PROJECT_NAMES, PEER_N
 
 PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")  # Newest first: the answer to a version not here.
 SERVER = {"name": "harness-bridge", "title": "Harness Bridge", "version": "1"}
+CONTENT_BYTES = 16 * 1024  # UTF-8 budget for the entire returned text block, including data.
 DATA_CHARS = 2000  # Of the JSON line after an answer's text.
 PARSE_ERROR, INVALID_REQUEST, NO_METHOD, INVALID_PARAMS = -32700, -32600, -32601, -32602
 
@@ -38,9 +39,16 @@ def content(answer) -> dict:
     answer = answer if isinstance(answer, dict) else {}
     text = str(answer.get("text") or ("做完了" if answer.get("ok") else "Bridge 没有给出说明"))
     data = answer.get("data")
+    suffix = ""
     if isinstance(data, dict) and data:
         extra = json.dumps(data, ensure_ascii=False, default=str)
-        text += "\n\n" + (extra if len(extra) <= DATA_CHARS else extra[:DATA_CHARS] + "…")
+        suffix = "\n\n" + (extra if len(extra) <= DATA_CHARS else extra[:DATA_CHARS] + "…")
+    budget = CONTENT_BYTES - len(suffix.encode("utf-8"))
+    raw = text.encode("utf-8")
+    if len(raw) > budget:
+        hint = "…（返回内容已截断。请缩小查询范围，检查表用 read_id 按编号查。勿重复执行写入操作。）"
+        text = raw[:budget - len(hint.encode("utf-8"))].decode("utf-8", "ignore") + hint
+    text += suffix
     return {"content": [{"type": "text", "text": text}], "isError": not answer.get("ok")}
 
 

@@ -1163,6 +1163,14 @@ def project_checklist(env, request):
     state = Path(env.state_dir)
     rows = request.args.get("items") if isinstance(request.args.get("items"), list) else []
     close = request.args.get("close_gaps") if isinstance(request.args.get("close_gaps"), list) else []
+    read_id = str(request.args.get("read_id") or "").strip()
+    if read_id:
+        if rows or close:
+            return reply(False, "按编号查询不能同时修改目标检查表。")
+        if not any(item["id"] == read_id for item in checklist.items(record)):
+            return reply(False, "当前目标检查表里没有这个编号。")
+        return reply(True, project_lead.checklist_block(state, record, project_lead.member_rows(state, record),
+                                                        detail=True, read_id=read_id))
     if rows or close:
         active(record, "改目标检查表")
         chat, wanted = env.chat(), []

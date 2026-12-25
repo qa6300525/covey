@@ -37,6 +37,7 @@ LANGUAGE_RULE = ("写给人看的话都用用户提问的语言，用户用中�
 # and its runaway searches are a deployment's (an extension's SETTINGS ``search_rules``, core/extensions.py), as is
 # their sentence in the resumed turns' reminder (``search_reminder``).
 SEARCH_RULE = "搜索限定目录并设超时。"
+OUTPUT_RULE = "预计会产生大量输出时，先重定向到工作区允许的文件，再用 tail 或 grep 只读必要片段，不把整份日志带回对话。"
 SEARCH_RULES_SETTING, SEARCH_REMINDER_SETTING = "search_rules", "search_reminder"
 
 
@@ -53,6 +54,7 @@ def search_rules() -> tuple[str, ...]:
 # these lines restate the reply contract on each resumed turn (``resume_reminders``).
 RESUME_HEAD = (
     "接着这个话题（会话）做，要追问就在这个话题里问。",
+    OUTPUT_RULE,
     "报告留在本地，用户要求发布时才发；不要选全局最新的评审结果。",
     "只回复要发回飞书的消息正文，用适合飞书的 Markdown：短小节、列表、编号步骤，需要时用代码块。",
     "要确认之前，先把用户要的方案和决策背景写完整，不要缩成一句提问。",
@@ -122,6 +124,7 @@ def constraints(backend_name: str, runtime_note: str = "", notes: tuple[str, ...
         "- 权限允许时，用户要你做的，你可以在当前工作区里看文件、改代码、跑验证命令。",
         "- 不做破坏性操作、不碰密钥、不大范围改文件系统、不从飞书启动长期运行的服务，除非用户最新一条消息明确要求而且风险低。",
         *search_rules(),
+        "- " + OUTPUT_RULE,
         # A supplement such as 'the QR code expired, send a new one' must not wait minutes for a wait loop to end.
         "- 你干活时用户发来的话，只在两次工具调用之间才送到你这里。要等用户（扫码、确认）或外面的事（部署、任务、网页）时，"
         "用每次最多 30 秒的短命令轮询，不要用一个长时间阻塞的命令或循环，这样新的指示几秒内就能读到。",
@@ -149,6 +152,7 @@ def proxy_constraints(backend_name: str, runtime_note: str = "", notes: tuple[st
         "不要自己用 lark-cli 或别的工具发飞书消息，回复由 Bridge 发出。",
         "- 不用写检查点，也不写话题要点。",
         *search_rules(),
+        "- " + OUTPUT_RULE,
         "- " + LANGUAGE_RULE,
         *("- " + note for note in notes),
     ))
@@ -465,8 +469,8 @@ def earlier_history(rows: list[dict[str, Any]], message_id: str, user_text: str)
 RECENT_HEAD = "最近的对话："  # app/switch_handoff.py names it.
 
 
-def first_turn_message(user_text: str, history_snapshot: list[dict[str, Any]]) -> str:
-    history = render_history(history_snapshot)
+def first_turn_message(user_text: str, history_snapshot: list[dict[str, Any]], *, handoff=False) -> str:
+    history = render_history(history_snapshot, limit=None if handoff else 2000)
     return "\n".join((
         f"当前时间：{_now()}",
         "",

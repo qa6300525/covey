@@ -147,6 +147,15 @@ class McpServerTest(unittest.TestCase):
         codes = [json.loads(line).get("error", {}).get("code") for line in out]
         self.assertEqual(codes, [butler_mcp.PARSE_ERROR, butler_mcp.INVALID_REQUEST, None])
 
+    def test_tool_content_caps_combined_utf8_and_preserves_small_receipt(self):
+        result = butler_mcp.content({"ok": True, "text": "长输出" * 9000, "data": {"id": "c42"}})
+        text = result["content"][0]["text"]
+        self.assertLessEqual(len(text.encode()), 16384)
+        self.assertIn("已截断", text)
+        self.assertNotIn("�", text)
+        self.assertEqual(json.loads(text.splitlines()[-1]), {"id": "c42"})
+        self.assertFalse(result["isError"])
+
     def test_arguments_must_be_an_object(self):
         server = butler_mcp.Server({butler.STATE_ENV: "/s", butler.JOB_ENV: "k"},
                                  submit=mock.Mock(side_effect=AssertionError("not submitted")))

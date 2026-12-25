@@ -494,6 +494,7 @@ CHECKLIST_TOOLS = (
                     "还有 open、blocked 的条目或没处理的协作缺口时，project_finish 会拒绝收尾。"
                     "缺口处理完（补齐了、或主人说不用补）用 close_gaps 写怎么处理的。什么都不传就是看现在的检查表。",
      "input_schema": {"type": "object", "properties": {
+         "read_id": {"type": "string", "description": "只读一条完整检查项，如 c12。不可与修改参数同用。"},
          "items": {"type": "array", "maxItems": 20, "items": CHECKLIST_ITEM,
                    "description": "要新加或修改的条目；改的只写要改的项"},
          "close_gaps": {"type": "array", "items": {"type": "object", "required": ["gap", "how"], "properties": {

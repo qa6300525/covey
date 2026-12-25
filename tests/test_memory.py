@@ -164,6 +164,17 @@ class TurnCase(Case):
 
 
 class TurnTest(TurnCase):
+    def test_replayed_history_is_bounded_without_cutting_the_new_message(self):
+        from covey.app.prompts import first_turn_message
+        history = [{"role": "assistant", "content": "旧" * 3000}, {"role": "user", "content": "前" * 4000}]
+        prompt = first_turn_message("新" * 3001, history)
+        self.assertEqual(prompt.splitlines()[3:5], ["assistant: " + "旧" * 1999 + "…", "user: " + "前" * 1999 + "…"])
+        self.assertEqual(prompt.splitlines()[-1], "新" * 3001)
+        self.assertIn("前" * 4000, first_turn_message("交接", history, handoff=True))
+        self.assertEqual(len(history[0]["content"]), 3000)
+        self.assertIn("tail", self.app().runs.bridge_rules(self.ctx, self.job()))
+        self.assertIn("grep", resume_reminders())
+
     def test_switch_off_the_rules_the_reminder_and_the_cards_are_what_they_were(self):
         self.env(**{knowledge.ENV: "1"})
         self.seed()

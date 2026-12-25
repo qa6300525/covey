@@ -1020,7 +1020,7 @@ class Runs:
         if proxy_topic(ctx):
             earlier = brief_history(earlier)  # Each earlier batch by its messages; its rules are this batch's.
         # After a switch each earlier message is cut short: the transcript file has them whole.
-        return ctx, first_turn_message(user_text, capped(earlier) if handoff else earlier) + handoff
+        return ctx, first_turn_message(user_text, capped(earlier) if handoff else earlier, handoff=bool(handoff)) + handoff
 
     def _handoff_block(self, ctx: BridgeContext, job: ReplyJob, element: dict) -> None:
         """The 交接 block (app/switch_handoff.py) on the job's task card, right above its answer; replaced in place."""

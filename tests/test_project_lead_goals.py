@@ -210,6 +210,15 @@ class ChecklistToolTest(ToolsCase):
         self.assertNotIn("旧库时区", changed)
         self.assertNotIn("新库名称", changed)
 
+    def test_read_one_item_beyond_the_mcp_cut_is_read_only(self):
+        projects.update(self.state, PID, lambda record: record.update(checklist=CHECKLIST))
+        answer = self.tool("project_checklist", read_id="c2")
+        self.assertIn("对账报告", answer["text"])
+        self.assertNotIn("导出 2024 年账单", answer["text"])
+        self.assertFalse(self.tool("project_checklist", read_id="c1", items=[{"id": "c1", "gap": "改写"}])["ok"])
+        self.assertFalse(self.tool("project_checklist", read_id="c99")["ok"])
+        self.assertEqual(self.reload()["checklist"], CHECKLIST)
+
     def test_an_item_not_met_in_the_record_holds_the_finish(self):
         projects.update(self.state, PID, lambda record: record.update(checklist=CHECKLIST))
         refused = self.tool("project_finish", summary="做完了")

@@ -1265,7 +1265,7 @@ def delivering(item) -> str:
     return item.get("topic") or (found[0] if found else "")
 
 
-def checklist_block(state_dir, record, rows, detail=False, *, delta=None, fold=False) -> str:
+def checklist_block(state_dir, record, rows, detail=False, *, delta=None, fold=False, read_id="") -> str:
     """The 目标检查表 and the 协作 gaps not dealt with, as the pack says them (core/project_checklist.py)."""
     entries = project_checklist.items(record)
     out = []
@@ -1281,6 +1281,8 @@ def checklist_block(state_dir, record, rows, detail=False, *, delta=None, fold=F
             out.append(UNTITLED_HEAD.format(n=len(missing), ids=_id_list(missing, FOLDED_SHOWN)))
         folded = []
         for item in entries:
+            if read_id and item["id"] != read_id:
+                continue
             changed = delta is not None and delta.changed("check:" + item["id"], item)
             if fold and item["state"] in project_checklist.MET and not changed:
                 folded.append(item["id"])
@@ -1305,8 +1307,10 @@ def checklist_block(state_dir, record, rows, detail=False, *, delta=None, fold=F
                                                for need in item["needs"]))
             parts += [f"{name}：{item[key]}" for key, name in (("evidence", "证据"), ("gap", "缺口")) if item[key]]
             out.append("- " + " · ".join(parts))
+            if read_id:
+                return out[-1]
         if folded:
-            out.append(f"{len(folded)} 条已完成（含不做了）：" + "、".join(folded) + "。用 project_checklist 查详情。")
+            out.append(f"{len(folded)} 条已完成（含不做了）：" + "、".join(folded) + "。用 project_checklist 的 read_id 查详情。")
         for item, waiting in project_checklist.conflicts(record):
             out.append(f"⚠️ {item['id']} 标了{project_checklist.STATE_WORDS[item['state']]}，但它依赖的 {'、'.join(waiting)} "
                        "还没满足：核对是不是冲突，或漏了前置结果。")
