@@ -377,7 +377,12 @@ class Runs:
         self._save_delta(ctx, job, delta)
         if not parts and not fresh:
             parts.append(RESUME_RULES_SAME)
-        parts.append(knowledge_turn.block(ctx, job, owner_turn=owner, resumed=bool(delta.previous)))
+        # Knowledge has its own cursor. A failed attempt or a pre-upgrade session without
+        # prompt fingerprints must not replay the whole library on the next successful turn.
+        resume_knowledge = not fresh and not ctx.options.get("resume_at") and (
+            bool(delta.previous) or not _session_lost_to_compaction(
+                ctx, job, ordinary_topic(ctx, job), session_id=session_id, compacting=compacting))
+        parts.append(knowledge_turn.block(ctx, job, owner_turn=owner, resumed=resume_knowledge))
         if fresh:
             parts.append(workspace_gists.block(ctx, job, owner_turn=owner))
         if knowledge_turn.remembers(ctx, job, owner_turn=owner):
