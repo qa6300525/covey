@@ -2009,6 +2009,202 @@ class Stage2T527BlockersRegressionTests(unittest.TestCase):
                            if it.get("thread") == tid_emit and it.get("kind") == "thread_end"]
             self.assertEqual(len(b_emit_ends), 1, b_emit_ends)
 
+    def test_t159_b3_single_strict_project_record_read_across_modes_and_fault_injection(self):
+        import errno
+        import threading
+        from covey.app import project_context, project_lead, project_loop, project_members, project_review as pr
+        from covey.core import state as cstate
+
+        def run_move_case(global_mode: str, target_review: bool, fail_on_read: int | str):
+            """Run real move_topic + after_runner with fault injection on target C's project record."""
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                state = root / "state"
+                repo = root / "repo"
+                c0 = _init_repo(repo)
+                (repo / "m.py").write_text("x = 1\n", encoding="utf-8")
+                _git(repo, "add", "m.py")
+                _git(repo, "commit", "-m", "feat: m")
+                sha = _git(repo, "rev-parse", "HEAD")
+
+                lead_a = projects.lead_topic_id("oc_test", "proj159a01")
+                lead_c = projects.lead_topic_id("oc_test", "proj159c01")
+                tid = "b1" * 32
+                _seed_project(state, "proj159a01", name="专项A", lead=lead_a, threads=[tid], review=True)
+                _seed_project(state, "proj159c01", name="专项C", lead=lead_c, threads=[], review=target_review)
+                _seed_topic(state, lead_a, repo)
+                _seed_topic(state, lead_c, repo)
+                set_topic_project(state, lead_a, "proj159a01", projects.LEAD)
+                set_topic_project(state, lead_c, "proj159c01", projects.LEAD)
+                _seed_topic(state, tid, repo, project_id="proj159a01", worktree={"base_commit": c0})
+
+                cp = root / "cp.json"
+                cp.write_text(json.dumps({"delivery": {"commit": sha, "verified": "ok"}}, ensure_ascii=False), encoding="utf-8")
+                jk = job_key("om_t159_move", 951)
+                upsert_job_record(
+                    state, key=jk, job_id=951, message_id="om_t159_move", chat_id="oc_test",
+                    topic_id=tid, status="done", checkpoint_path=str(cp), updated_at=time.time(),
+                )
+                job = {"topic_id": tid, "chat_id": "oc_test", "message_id": "om_t159_move", "job_id": 951}
+
+                real_read_json = cstate.read_json
+                orig_collect = project_context.collect_progress
+                orig_start = pr.start_review
+                c_record_path = projects.record_path(state, "proj159c01")
+                stats = {"armed": False, "reads": 0, "threads": 0}
+                logs: list[str] = []
+
+                def wrapped_start(*args, **kwargs):
+                    try:
+                        return orig_start(*args, **kwargs)
+                    finally:
+                        stats["armed"] = False
+
+                def collect_and_move(*args, **kwargs):
+                    out = orig_collect(*args, **kwargs)
+                    project_members.move_topic(state, "proj159a01", "proj159c01", tid, by="owner")
+                    stats["armed"] = True
+                    return out
+
+                def counting_read_json(path):
+                    if stats["armed"] and Path(path) == c_record_path:
+                        stats["reads"] += 1
+                        if fail_on_read == "all" or stats["reads"] == fail_on_read:
+                            raise OSError(errno.EIO, "injected C record EIO")
+                    return real_read_json(path)
+
+                class FakeThread:
+                    def __init__(self, *args, **kwargs):
+                        pass
+
+                    def start(self):
+                        stats["threads"] += 1
+
+                with patch.dict(os.environ, {"COVEY_PROJECTS": "1", "COVEY_PROJECT_REVIEW": global_mode}), \
+                        patch.object(pr, "start_review", side_effect=wrapped_start), \
+                        patch.object(project_context, "collect_progress", side_effect=collect_and_move), \
+                        patch.object(cstate, "read_json", side_effect=counting_read_json), \
+                        patch.object(pr, "read_json", side_effect=counting_read_json), \
+                        patch.object(threading, "Thread", FakeThread):
+                    project_loop.after_runner(logs.append, state, job)
+
+                ends_a = [it for it in project_lead.inbox_items(state, "proj159a01")
+                          if it.get("thread") == tid and it.get("kind") == "thread_end"]
+                ends_c = [it for it in project_lead.inbox_items(state, "proj159c01")
+                          if it.get("thread") == tid and it.get("kind") == "thread_end"]
+                return stats["reads"], stats["threads"], len(pr.list_reviews(state, tid)), [len(ends_a), len(ends_c)], logs
+
+        # --- Mode COVEY_PROJECT_REVIEW=1, move target C has review=True ---
+        # No fault: strictly 1 read of C's project record (no redundant 2nd read), 1 review started.
+        reads, threads, revs, ends, _ = run_move_case("1", True, 99)
+        self.assertEqual((reads, threads, revs, ends), (1, 1, 1, [0, 0]))
+        # 1st read fails -> lock-free retry succeeds on 2nd read -> 1 review started.
+        reads, threads, revs, ends, _ = run_move_case("1", True, 1)
+        self.assertEqual((reads, threads, revs, ends), (2, 1, 1, [0, 0]))
+        # Inject fault on 2nd read -> no 2nd read ever happens, still 1 review started (fails on c49c009e0!).
+        reads, threads, revs, ends, _ = run_move_case("1", True, 2)
+        self.assertEqual((reads, threads, revs, ends), (1, 1, 1, [0, 0]))
+        # Persistent fault -> conservative owner_transient (4 attempts, 0 reviews, 0 threads, no plain receipt).
+        reads, threads, revs, ends, logs = run_move_case("1", True, "all")
+        self.assertEqual((reads, threads, revs, ends), (4, 0, 0, [0, 0]))
+        self.assertTrue(any("transient" in m for m in logs), logs)
+
+        # --- Mode COVEY_PROJECT_REVIEW=all, move target C has review=False ---
+        # No fault: strictly 1 read of C's project record, 0 reviews, 1 plain receipt routed to C.
+        reads, threads, revs, ends, _ = run_move_case("all", False, 99)
+        self.assertEqual((reads, threads, revs, ends), (1, 0, 0, [0, 1]))
+        # 1st read fails -> retry succeeds on 2nd read -> 0 reviews, 1 plain receipt to C.
+        reads, threads, revs, ends, _ = run_move_case("all", False, 1)
+        self.assertEqual((reads, threads, revs, ends), (2, 0, 0, [0, 1]))
+        # Inject fault on 2nd read -> no 2nd read ever happens, 0 reviews, 1 plain receipt to C (fails on c49c009e0!).
+        reads, threads, revs, ends, _ = run_move_case("all", False, 2)
+        self.assertEqual((reads, threads, revs, ends), (1, 0, 0, [0, 1]))
+        # Persistent fault -> conservative owner_transient (4 attempts, 0 reviews, 0 threads, no plain receipt).
+        reads, threads, revs, ends, logs = run_move_case("all", False, "all")
+        self.assertEqual((reads, threads, revs, ends), (4, 0, 0, [0, 0]))
+        self.assertTrue(any("transient" in m for m in logs), logs)
+
+        # --- Initial project gate fault injection (start_review initial strict read + after_runner) ---
+        def run_initial_case(global_mode: str, init_review: bool, fail_on_read: int | str):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                state = root / "state"
+                repo = root / "repo"
+                c0 = _init_repo(repo)
+                (repo / "init.py").write_text("y = 1\n", encoding="utf-8")
+                _git(repo, "add", "init.py")
+                _git(repo, "commit", "-m", "feat: init")
+                sha = _git(repo, "rev-parse", "HEAD")
+
+                lead_a = projects.lead_topic_id("oc_test", "proj159i01")
+                tid = "b2" * 32
+                _seed_project(state, "proj159i01", name="初始专项A", lead=lead_a, threads=[tid], review=init_review)
+                _seed_topic(state, lead_a, repo)
+                set_topic_project(state, lead_a, "proj159i01", projects.LEAD)
+                _seed_topic(state, tid, repo, project_id="proj159i01", worktree={"base_commit": c0})
+
+                cp = root / "cp_init.json"
+                cp.write_text(json.dumps({"delivery": {"commit": sha, "verified": "ok"}}, ensure_ascii=False), encoding="utf-8")
+                jk = job_key("om_t159_init", 952)
+                upsert_job_record(
+                    state, key=jk, job_id=952, message_id="om_t159_init", chat_id="oc_test",
+                    topic_id=tid, status="done", checkpoint_path=str(cp), updated_at=time.time(),
+                )
+                job = {"topic_id": tid, "chat_id": "oc_test", "message_id": "om_t159_init", "job_id": 952}
+
+                real_read_json = cstate.read_json
+                orig_start = pr.start_review
+                orig_collect = project_context.collect_progress
+                a_record_path = projects.record_path(state, "proj159i01")
+                stats = {"armed": False, "reads": 0, "threads": 0, "reason": ""}
+                logs: list[str] = []
+
+                def wrapped_start(*args, **kwargs):
+                    stats["armed"] = True
+                    try:
+                        res = orig_start(*args, **kwargs)
+                        stats["reason"] = res.reason
+                        return res
+                    finally:
+                        stats["armed"] = False
+
+                def disarm_on_collect(*args, **kwargs):
+                    stats["armed"] = False
+                    return orig_collect(*args, **kwargs)
+
+                def counting_read_json(path):
+                    if stats["armed"] and Path(path) == a_record_path:
+                        stats["reads"] += 1
+                        if fail_on_read == "all" or stats["reads"] == fail_on_read:
+                            raise OSError(errno.EIO, "injected A record EIO")
+                    return real_read_json(path)
+
+                class FakeThread:
+                    def __init__(self, *args, **kwargs):
+                        pass
+
+                    def start(self):
+                        stats["threads"] += 1
+
+                with patch.dict(os.environ, {"COVEY_PROJECTS": "1", "COVEY_PROJECT_REVIEW": global_mode}), \
+                        patch.object(pr, "start_review", side_effect=wrapped_start), \
+                        patch.object(project_context, "collect_progress", side_effect=disarm_on_collect), \
+                        patch.object(cstate, "read_json", side_effect=counting_read_json), \
+                        patch.object(pr, "read_json", side_effect=counting_read_json), \
+                        patch.object(threading, "Thread", FakeThread):
+                    project_loop.after_runner(logs.append, state, job)
+
+                ends_a = [it for it in project_lead.inbox_items(state, "proj159i01")
+                          if it.get("thread") == tid and it.get("kind") == "thread_end"]
+                return stats["reads"], stats["threads"], len(pr.list_reviews(state, tid)), len(ends_a), stats["reason"]
+
+        # Initial project gate: mode=1, review=True -> 1st read fails, retries & starts 1 review; persistent -> owner_transient.
+        self.assertEqual(run_initial_case("1", True, 1), (2, 1, 1, 0, "started"))
+        self.assertEqual(run_initial_case("1", True, "all"), (4, 0, 0, 0, "owner_transient"))
+        # Initial project gate: mode=all, review=False -> 1st read fails, retries & skips to 1 plain receipt; persistent -> owner_transient.
+        self.assertEqual(run_initial_case("all", False, 1), (2, 0, 0, 1, "skip"))
+        self.assertEqual(run_initial_case("all", False, "all"), (4, 0, 0, 0, "owner_transient"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1231,18 +1231,20 @@ def _inbox_has_job_thread_end(state: Path, project_id: str, job_key_value: str) 
     return False
 
 
-def _read_project_strict(state: Path, project_id: str) -> str:
-    """Return ``'ok'``, ``'missing'``, or ``'transient'`` for ``project_id``'s record file."""
+def _read_project_strict(state: Path, project_id: str) -> tuple[str, dict[str, Any] | None]:
+    """Return ``('ok', record)``, ``('missing', None)``, or ``('transient', None)`` for ``project_id``'s record."""
     if not projects.valid_id(project_id):
-        return "missing"
+        return "missing", None
     rpath = projects.record_path(state, project_id)
     try:
         raw = read_json(rpath)
     except FileNotFoundError:
-        return "missing"
+        return "missing", None
     except (OSError, ValueError):
-        return "transient"
-    return "ok" if isinstance(raw, dict) and raw.get("id") else "transient"
+        return "transient", None
+    if isinstance(raw, dict) and raw.get("id"):
+        return "ok", raw
+    return "transient", None
 
 
 def emit_review_receipt(state_dir: str | Path, topic_id: str, review_id: str, *, log=None) -> bool:
@@ -1305,7 +1307,7 @@ def emit_review_receipt(state_dir: str | Path, topic_id: str, review_id: str, *,
             latest_state, latest_owner = _read_topic_owner_strict(state, topic_id)
             if latest_state != "member" or latest_owner is None or latest_owner.id != owner.id:
                 return False
-            proj_state = _read_project_strict(state, owner.id)
+            proj_state, _ = _read_project_strict(state, owner.id)
             if proj_state == "transient":
                 if callable(log):
                     log(f"project review receipt deferred review={review_id}: transient project read error")
@@ -1524,8 +1526,19 @@ def start_review(
                     return StartResult(True, str(item["id"]), "already_active")
                 return StartResult(False, str(item["id"]), "already_reviewed")
 
-    prec = projects.read_record(state, project_id)
-    if not project_enabled(prec):
+    backoffs = (0.05, 0.1, 0.15)
+    pstate0, prec0 = "transient", None
+    for attempt in range(len(backoffs) + 1):
+        pstate0, prec0 = _read_project_strict(state, project_id)
+        if pstate0 != "transient":
+            break
+        if attempt < len(backoffs):
+            time.sleep(backoffs[attempt])
+    if pstate0 == "transient":
+        if callable(log):
+            log(f"project review skipped topic={topic_id[:8]} job=#{job_record.get('job_id')}: persistent transient project read error")
+        return StartResult(False, "", "owner_transient")
+    if pstate0 == "missing" or prec0 is None or not project_enabled(prec0):
         return StartResult(False, "", "skip")
 
     cp_path = str(job_record.get("checkpoint_path") or "")
@@ -1541,7 +1554,6 @@ def start_review(
         pass
 
     review_id = ""
-    backoffs = (0.05, 0.1, 0.15)
     for attempt in range(len(backoffs) + 1):
         retry_owner = False
         with topic_lock(_topic_ctx(state, topic_id)):
@@ -1562,11 +1574,13 @@ def start_review(
             else:
                 cur_pid = owner.id
                 if cur_pid != project_id:
-                    pstate = _read_project_strict(state, cur_pid)
+                    pstate, cur_prec = _read_project_strict(state, cur_pid)
                     if pstate == "transient":
                         retry_owner = True
+                    elif pstate == "missing" or cur_prec is None:
+                        return StartResult(False, "", "already_delivered")
                     else:
-                        cur_enabled = project_enabled(projects.read_record(state, cur_pid)) if pstate == "ok" else False
+                        cur_enabled = project_enabled(cur_prec)
                 else:
                     cur_enabled = True
                 if not retry_owner:
