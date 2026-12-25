@@ -20,10 +20,17 @@ whole context. One past ``COMPACT_SECONDS`` is not tried again.
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
+import json
+import re
+import subprocess
 import time
 import uuid
 
 from covey.backends.claude.events import compacted_sizes
+from covey.core.harness import JobCancelled
+from covey.core.state import write_private_text
 from covey.backends.claude.sessions import ClaudeSessionStore, claude_projects_root
 from covey.backends.claude.transcript import json_row
 from covey.core.process import device_of
@@ -137,11 +144,59 @@ def request_usage(row):
     return totals if "output_tokens" in totals else None
 
 
-def compact_once(request, spawn, usage):
+def save_compaction(request, trigger, reason, started, *, meta=None, controls=(), attempt=None, timings=()):
+    """Write only numeric measurements and locally assigned labels, never CLI text."""
+    run_id = getattr(request.inputs, "run_id", "")
+    if not isinstance(run_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", run_id):
+        return
+    model = request.context.model
+    data = {"trigger": trigger, "reason": reason, "elapsed_ms": max(0, round((time.monotonic() - started) * 1000)),
+            "route_hash": hashlib.sha256(model.encode()).hexdigest()[:16] if model else "",
+            "control_types": sorted(set(controls) & {"can_use_tool", "hook_callback", "other"})}
+    if attempt is not None:
+        data["attempt"] = attempt
+    samples = [
+        {key: value for key, value in sample.items()
+         if key in ("first_byte_ms", "cli_attempt", "http_status") and type(value) is int and 0 <= value <= 10**9}
+        for sample in timings
+    ]
+    if any(samples):
+        data["cli_timings"] = [sample for sample in samples if sample]
+    if isinstance(meta, dict):
+        cli_trigger = meta.get("trigger")
+        if cli_trigger in ("manual", "auto"):
+            data["cli_trigger"] = cli_trigger
+        for key in ("pre_tokens", "post_tokens", "duration_ms"):
+            value = meta.get(key)
+            if type(value) is int and 0 <= value <= 10**9:
+                data[key] = value
+    path = request.context.state_dir / "claude-diagnostics" / (
+        f"{run_id}.compact-{trigger}-{time.monotonic_ns()}.json")
+    with contextlib.suppress(OSError):
+        write_private_text(path, json.dumps(data))
+
+
+def reply_to_compact_control(process, row):
+    request_id = row.get("request_id")
+    request = row.get("request")
+    if not isinstance(request_id, str) or not request_id or not isinstance(request, dict):
+        raise ValueError("Invalid Claude compaction control request")
+    subtype = request.get("subtype")
+    response = {"request_id": request_id, "subtype": "error", "error": "Unsupported during compaction"}
+    if subtype == "can_use_tool":
+        response = {"request_id": request_id, "subtype": "success", "response": {
+            "behavior": "deny", "message": "Tools are unavailable during compaction."}}
+    process.send({"type": "control_response", "response": response})
+    return subtype if subtype in ("can_use_tool", "hook_callback") else "other"
+
+
+def compact_once(request, spawn, usage, attempt=1):
     """One ``/compact`` of ``request.session_id`` in a claude process of its own: (``compact_boundary``
     metadata, None) when it compacted, else (None, why not). A stop or the task's deadline raises."""
     ctx, session_id = request.context, request.session_id
     meta = outcome = process = None
+    started = time.monotonic()
+    controls = set()
     try:
         process = spawn()
         process.initialize()
@@ -159,6 +214,9 @@ def compact_once(request, spawn, usage):
             if row.get("type") in {"bridge_error", "bridge_eof"}:
                 outcome = EXITED
                 break
+            if row.get("type") == "control_request":
+                controls.add(reply_to_compact_control(process, row))
+                continue
             if row.get("session_id") not in (None, session_id) or row.get("parent_tool_use_id") is not None:
                 continue
             if row.get("type") == "system" and row.get("subtype") == "compact_boundary":
@@ -178,14 +236,26 @@ def compact_once(request, spawn, usage):
                 row = process.receive()
                 if row is not None and row.get("type") in {"bridge_error", "bridge_eof"}:
                     break
+    except JobCancelled:
+        outcome = "cancelled"
+        raise
+    except subprocess.TimeoutExpired:
+        outcome = "task_deadline"
+        raise
     except (OSError, RuntimeError, ValueError):
         outcome = BROKE
     finally:
         if process is not None:
             process.close()
         request.observers.process(None)
-    if outcome is None and meta is None:
-        outcome = NOT_COMPACTED
+        if outcome is None and meta is None:
+            outcome = NOT_COMPACTED
+        save_compaction(request, "before-turn", {
+            None: "completed", TIMED_OUT: "timeout", EXITED: "exited", FAILED: "cli_failed",
+            BROKE: "transport_error", NOT_COMPACTED: "missing_boundary",
+            "cancelled": "cancelled", "task_deadline": "task_deadline",
+        }[outcome], started, meta=meta, controls=controls, attempt=attempt,
+                        timings=[sample for _, sample in getattr(process, "compact_timings", ())])
     return (meta, None) if outcome is None else (None, outcome)
 
 
@@ -211,7 +281,7 @@ def compact_before_turn(request, env, spawn, emit, flush, usage):
     flush()
     failures = []
     for attempt in range(1, ATTEMPTS + 1):
-        meta, outcome = compact_once(request, spawn, usage)
+        meta, outcome = compact_once(request, spawn, usage, attempt)
         if outcome is None:
             break
         failures.append(outcome)

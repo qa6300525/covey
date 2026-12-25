@@ -32,7 +32,7 @@ SYSTEM_RULES_DIR = "system-rules-sessions"
 # A turn ended by these keeps its native session where the Harness can resume it (``resume_interrupted``): the owner's
 # own stops (a recall is not one: its message is gone) and the failures below, which say nothing of the session.
 KEPT_STOPS = OWNER_STOPS - {RECALLED}
-KEPT_FAILURES = frozenset({"rate_limited", "server_fault"})
+KEPT_FAILURES = frozenset({"claude_compaction_timeout", "rate_limited", "server_fault"})
 
 
 def _rules_mark(ctx, backend: str, sid: str) -> Path:
@@ -172,7 +172,7 @@ class Sessions:
 
     def keeps(self, ctx, job, outcome, old_sid, new_sid) -> bool:
         """Whether the turn's one native session stays resumable although the turn did not complete: the owner stopped
-        it (not by a recall) or a rate limit / transient server fault ended it (``KEPT_FAILURES``), on a Harness that
+        it (not by a recall) or a recoverable backend failure ended it (``KEPT_FAILURES``), on a Harness that
         resumes such a session (``resume_interrupted``); never after a SIGTERM to the task runner, a paused native
         question, a policy stop, or with more than one root session."""
         try:
@@ -189,6 +189,9 @@ class Sessions:
             if job.cancel_requested_by not in KEPT_STOPS:
                 return False
         elif not (outcome is not None and outcome.status == "failed" and outcome.error_code in KEPT_FAILURES):
+            return False
+        if (outcome is not None and outcome.error_code == "claude_compaction_timeout"
+                and not (outcome.cleanup_confirmed and outcome.identity_confirmed and outcome.protection_confirmed)):
             return False
         return len({sid for sid in (*job.native_session_claims, old_sid, new_sid) if sid}) == 1
 

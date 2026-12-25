@@ -16,7 +16,7 @@ from covey.core.model_policy import POLICY_CODES, POLICY_RECOVERY, policy_summar
 MAX_REPLY_BYTES = 4 * 1024 * 1024
 EXECUTION_STATES = frozenset({"completed", "failed", "cancelled", "timed_out", "unknown"})
 ERROR_CODES = frozenset({"", "child_error", "child_aborted", "child_unknown", "settle_timeout",
-    "root_failed", "root_incomplete", "cancelled", "timeout", "transport_error", "cleanup_unconfirmed",
+    "root_failed", "root_incomplete", "cancelled", "timeout", "claude_compaction_timeout", "transport_error", "cleanup_unconfirmed",
     "protocol_error", "session_guard", "process_exit", "identity_mismatch", "output_missing", "storage_failed",
     "max_turns", "budget_exceeded", "authentication_error", "rate_limited", "workspace_routing_timeout",
     "workdir_missing", "background_timeout", "quota_exhausted", "model_blocked", "redaction_failed",
@@ -83,6 +83,7 @@ NOTICE = {
 KEPT = ("在本话题再发一条消息会接着原来的会话继续，之前读过的内容都在；"
         "被打断的命令不会自动重跑，需要时让模型先核对。")
 RECOVERY_KEPT = {
+    "claude_compaction_timeout": "原会话已保留，可以接着做。",
     "rate_limited": ("本轮没有产出回复。\n\n**怎么继续**\n"
                      "- 限流一般几分钟内恢复。稍后在本话题直接发一条消息（例如“继续”）：会接着原来的会话继续，"
                      "之前读过的内容都在；被打断的命令不会自动重跑，需要时让模型先核对。\n"
@@ -97,6 +98,7 @@ NOTICE_KEPT = {
 # The job record's status line after a turn that ended without a full reply, by error code; INCOMPLETE_STATUS
 # for the others (app/turn_settle.py _settle_status; app/auto_retry.py KINDS says it again once a retry is off).
 STATUS_MESSAGES = {
+    "claude_compaction_timeout": "Claude Code 轮内压缩超时，本轮已停止",
     "rate_limited": "模型服务限流，本轮没有产出回复",
     "server_fault": "模型服务临时故障，本轮没有产出回复",
     "quota_exhausted": "模型服务额度已用完，本轮没有产出回复",
@@ -117,6 +119,7 @@ INCOMPLETE_STATUS = "本轮执行未全部完成，原生会话不可续接"
 # The detail after a failure's label (ExecutionOutcome.summary: Claude Code and the failure card), by error
 # code; a route's own words for the error replace it.
 DETAILS = {
+    "claude_compaction_timeout": "Claude Code 轮内压缩超时。",
     "child_error": "至少一个子任务执行失败。",
     "child_aborted": "至少一个子任务已中止。",
     "child_unknown": "部分子任务的结束状态无法确认。",

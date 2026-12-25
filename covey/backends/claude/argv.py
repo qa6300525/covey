@@ -14,7 +14,7 @@ from pathlib import Path
 
 from covey.backends.claude import redaction, subagents, tool_guard
 from covey.backends.claude.sessions import ClaudeSessionStore, claude_projects_root
-from covey.core import exec_targets
+from covey.core import env as cenv, exec_targets
 from covey.core.harness import CONSULT, LEAD, LOOK, PROXY, READ, TOOL_LIMIT, TOOL_NOTES
 from covey.core.process import device_of
 
@@ -208,7 +208,8 @@ def remote_turn_files(ctx, *, checkpoint_path: str = "", read_only: bool | None 
         yield target, files
 
 
-def stream_argv(backend, ctx, session_id=None, *, catalog=False, instructions="", remote_files=None):
+def stream_argv(backend, ctx, session_id=None, *, catalog=False, instructions="", remote_files=None,
+                compact_debug=False):
     argv = [
         *ctx.backend_cmd,
         "-p",
@@ -311,6 +312,9 @@ def stream_argv(backend, ctx, session_id=None, *, catalog=False, instructions=""
             if limit == PROXY:
                 settings["hooks"] = tool_guard.settings(ctx.options.get(TOOL_NOTES, ""))
             argv += ["--settings", json.dumps(settings, ensure_ascii=False)] if settings else []
+    if (compact_debug and sys.platform.startswith("linux") and not catalog and not device_of(ctx)
+            and remote_files is None and cenv.get("COVEY_CLAUDE_COMPACT_DEBUG") == "1"):
+        argv += ["--debug-file", "/dev/stderr"]
     return backend.wrap_argv(argv, ctx)
 
 

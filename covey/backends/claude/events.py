@@ -68,6 +68,9 @@ class ClaudeEventAdapter:
     def __init__(self, emit):
         self.emit = emit
         self.steps = Steps(emit)
+        self.compact_started = None
+        self.compact_finished = None
+        self.compact_controls = set()
         self.notes = AnswerNotes(emit)  # Root text before a tool call.
         self.partial_text = ""
         self.agents = {}
@@ -178,16 +181,31 @@ class ClaudeEventAdapter:
         Claude Code repeats ``status: compacting`` every 30 s while one compaction runs (2.1.318), so a
         repeat while a step is running is that step, not a new one (a 329 s compaction showed 11 steps)."""
         if row.get("subtype") == "status" and row.get("status") == "compacting":
+            if self.compact_started is None:
+                self.compact_started = time.monotonic()
             self.steps.open_slot(COMPACT_SLOT, "context_compaction", time.time(), "Claude Code 自动压缩")
-        elif row.get("subtype") == "status" and row.get("compact_result") not in (None, "success"):
-            self.steps.close_slot(COMPACT_SLOT, False, time.time(), "Claude Code 自动压缩没有成功")
+        elif row.get("subtype") == "status" and row.get("compact_result") is not None:
+            if self.compact_started is not None:
+                ok = row.get("compact_result") == "success"
+                self.end_compaction("completed" if ok else "cli_failed")
+                if not ok:
+                    self.steps.close_slot(COMPACT_SLOT, False, time.time(), "Claude Code 自动压缩没有成功")
         elif row.get("subtype") == "compact_boundary":
             meta = row.get("compact_metadata") if isinstance(row.get("compact_metadata"), dict) else {}
+            if self.compact_started is not None or self.compact_finished is None:
+                self.end_compaction("completed", meta)
+            elif self.compact_finished[1] == "completed":
+                self.compact_finished = (*self.compact_finished[:2], meta)
             manual = meta.get("trigger") == "manual"
             # A boundary with no status row before it is a compaction of its own that started and ended now.
             self.steps.close_slot(COMPACT_SLOT, True, time.time(),
                                   ("" if manual else "Claude Code 自动压缩 · ") + compacted_sizes(meta),
                                   name="context_compaction")
+
+    def end_compaction(self, reason, meta=None):
+        started = self.compact_started
+        self.compact_started = None
+        self.compact_finished = (started if started is not None else time.monotonic(), reason, meta)
 
     def policy_where(self, signal):
         """Who a refusal ``signal`` (backends/claude/policy.py policy_signal) stopped and what it was doing, in words:

@@ -1300,6 +1300,61 @@ class ClaudeCompactionTests(unittest.TestCase):
         self.assertEqual(usage["model"], "claude-opus-4-6-20250514")
         self.assertEqual(usage["context_window"], 1000000)
 
+    def test_native_compaction_heartbeats_do_not_reset_timeout(self):
+        from covey.backends.claude import runtime
+
+        clock = iter((0.0, 0.25, 0.5, 1.0))
+        original_accept = runtime.accept_row
+
+        def accept(*args):
+            row = args[0]
+            if row.get("status") == "compacting":
+                elapsed[0] = next(clock)
+            return original_accept(*args)
+
+        elapsed = [0.0]
+        with mock.patch.object(runtime, "_compact_timeout_seconds", return_value=0.5, create=True), \
+                mock.patch.object(runtime, "accept_row", side_effect=accept), \
+                mock.patch("covey.backends.claude.events.time", SimpleNamespace(
+                    time=time.time, monotonic=lambda: elapsed[0])), \
+                mock.patch.object(runtime, "time", SimpleNamespace(
+                    time=time.time, monotonic=lambda: elapsed[0], monotonic_ns=time.monotonic_ns)):
+            answer = self.run_turn("native-compact-hang")
+        self.assertEqual(answer.outcome.error_code, "claude_compaction_timeout")
+        self.assertEqual(answer.session_id, SID)
+        self.assertTrue(answer.outcome.cleanup_confirmed)
+        self.assertIsNone(answer.public_reply)
+        self.assertEqual(answer.outcome.reply_fingerprint, "")
+        self.assertEqual(self.steps()[-1]["status"], "failed")
+
+    def test_native_compaction_boundary_clears_timer(self):
+        adapter = ClaudeEventAdapter(lambda *_: None)
+        adapter.accept({"type": "system", "subtype": "status", "status": "compacting"})
+        self.assertIsNotNone(getattr(adapter, "compact_started", None))
+        adapter.accept({"type": "system", "subtype": "compact_boundary"})
+        self.assertIsNone(adapter.compact_started)
+
+    def test_compact_control_is_denied_and_diagnostics_exclude_content(self):
+        with mock.patch("covey.backends.claude.compaction.COMPACT_SECONDS", 0.5):
+            answer = self.run_turn("compact-control", compact_first=True)
+        self.assertFalse(answer.is_error)
+        self.assertEqual(self.steps()[-1]["status"], "done")
+        path = codex_context(self.root, "stream-json").state_dir / "claude-diagnostics"
+        data, = [json.loads(p.read_text()) for p in path.glob("*.compact-before-turn-*.json")]
+        self.assertEqual(data["control_types"], ["can_use_tool"])
+        self.assertEqual((data["pre_tokens"], data["post_tokens"]), (20, 10))
+        self.assertNotIn("PRIVATE", json.dumps(data))
+
+    def test_compact_debug_parser_keeps_only_numeric_fields(self):
+        from covey.backends.claude.process import compact_debug_sample
+
+        timestamp = "2026-12-25T01:02:03.004Z "
+        self.assertEqual(compact_debug_sample(timestamp + "[DEBUG] [API:timing] first byte after 2004ms"),
+                         {"first_byte_ms": 2004})
+        self.assertEqual(compact_debug_sample(timestamp + "[ERROR] API error (attempt 1/11): 429 PRIVATE_BODY"),
+                         {"cli_attempt": 1, "http_status": 429})
+        self.assertIsNone(compact_debug_sample(timestamp + "[DEBUG] PRIVATE_BODY first byte after 99ms"))
+
     def test_the_compaction_request_is_counted_but_is_not_generation(self):
         from covey.backends.claude.usage import ClaudeTurnUsage
         events = []

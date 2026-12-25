@@ -101,6 +101,19 @@ class WorkerKeepsTests(unittest.TestCase):
             raise JobCancelled("任务已停止")
         return script
 
+    def test_native_compaction_timeout_keeps_session_without_authorizing_reply(self):
+        def script(request, job):
+            request.callbacks.session(OLD)
+            outcome = ExecutionOutcome("failed", "claude_compaction_timeout", True, True, True)
+            return RunResult("PRIVATE_PARTIAL", OLD, True, outcome=outcome)
+
+        ctx, app, _, record = self.turn(script, by="")
+        self.assertEqual(record["status"], "failed")
+        self.assert_kept(ctx, app, OLD, record)
+        self.assertIn("轮内压缩超时", record["final_text"])
+        self.assertIn("原会话已保留", record["final_text"])
+        self.assertNotIn("PRIVATE_PARTIAL", record["final_text"])
+
     def test_an_owner_stop_without_a_reply_keeps_the_session(self):
         ctx, app, job, record = self.turn(self.stopped(OLD))
         self.assertEqual(record["status"], "cancelled")

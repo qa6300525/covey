@@ -554,7 +554,13 @@ class InProcessClaudeProcess:
         elif kind == "control_response":
             import json as _json
             answer = row["response"]["response"]
-            if self._awaiting_handoff_tool:
+            if row["response"]["request_id"] == "compact-permission":
+                assert answer["behavior"] == "deny"
+                self._emit({"type": "system", "subtype": "compact_boundary", "session_id": SID,
+                            "compact_metadata": {"trigger": "manual", "pre_tokens": 20, "post_tokens": 10,
+                                                 "summary": "PRIVATE_SUMMARY"}})
+                self._emit({"type": "result", "subtype": "success", "session_id": SID})
+            elif self._awaiting_handoff_tool:
                 self._awaiting_handoff_tool = False
                 (self.workdir / "handoff-permission.json").write_text(_json.dumps(answer))
                 self._finish_handoff()
@@ -577,6 +583,10 @@ class InProcessClaudeProcess:
             handle.write("1\n")
         self._emit({"type": "system", "subtype": "init", "session_id": SID, "model": "fixture-model"})
         self._emit({"type": "system", "subtype": "status", "status": "compacting", "session_id": SID})
+        if self.scenario == "compact-control":
+            self._emit({"type": "control_request", "request_id": "compact-permission",
+                        "request": {"subtype": "can_use_tool", "input": {"text": "PRIVATE_INPUT"}}})
+            return
         marker = self.workdir / "compact-failed-once"
         once = self.scenario in {"compact-error-once", "compact-exit-once"} and not marker.exists()
         if once:
@@ -674,6 +684,10 @@ class InProcessClaudeProcess:
                     self._emit({"type": "stream_event", "session_id": SID, "event": event,
                                 "parent_tool_use_id": "child-policy-2"})
                 self._finish("THIS LATER SUCCESS MUST NOT BE DELIVERED")
+        elif sc == "native-compact-hang":
+            self._assistant("PRIVATE_PARTIAL", "progress")
+            for _ in range(3):
+                self._emit({"type": "system", "subtype": "status", "status": "compacting", "session_id": SID})
         elif sc in {"cancel", "timeout"}:
             self._assistant("working", "progress")
         elif sc == "question":

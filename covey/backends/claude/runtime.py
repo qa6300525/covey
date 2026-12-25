@@ -18,10 +18,10 @@ import uuid
 from covey.backends.claude import redaction
 from covey.backends.claude.argv import (CONTEXT_FILE, RemoteConfigError, remote_turn_files, stream_argv,
                                         subagents_dir, turn_env)
-from covey.backends.claude.compaction import compact_before_turn
+from covey.backends.claude.compaction import compact_before_turn, save_compaction
 from covey.backends.claude.completion import ClaudeReplyState, result_failure
 from covey.backends.claude.control import ClaudeControl
-from covey.backends.claude.events import ClaudeEventAdapter
+from covey.backends.claude.events import COMPACT_SLOT, ClaudeEventAdapter
 from covey.backends.claude.hooks import TurnHooks
 from covey.backends.claude.process import (ClaudeProcess, IMAGE_FRAME, failure_event, said_words,
                                             save_transport_details, transport_error, transport_failure_details)
@@ -123,13 +123,23 @@ def _claude_stall_seconds() -> float:
     return float(mins * 60) if 0 < mins <= 1440 else 0.0
 
 
-def read_rows(process, state, control, adapter, waiting, flush_events, keep_last_reply):
+def _compact_timeout_seconds():
+    raw = str(cenv.get("COVEY_CLAUDE_COMPACT_TIMEOUT_MINUTES", "") or "")
+    try:
+        minutes = int(raw)
+    except ValueError:
+        minutes = 10
+    return (minutes if 0 < minutes <= 1440 else 10) * 60
+
+
+def read_rows(process, state, control, adapter, waiting, flush_events, keep_last_reply, compact_diagnostic=None):
     """Read the CLI's rows until its output ends, the settle wait after the root result runs out
     or the completion budget expires: (rc, failure, stopped). Stops, timeouts and stream or
     transport errors raise to run_stream."""
     rc, failure, stopped = None, None, False
     replied = closing_deadline = None
     stall_sec = _claude_stall_seconds()
+    compact_seconds = _compact_timeout_seconds()
     last_row_at = time.monotonic()
     while True:
         if control.control_error:
@@ -147,19 +157,33 @@ def read_rows(process, state, control, adapter, waiting, flush_events, keep_last
                     # Output ended but the CLI did not exit: not a task timeout. close() reaps it.
                     failure = ("failed", "process_exit")
                 break
+            if kind == "control_request" and adapter.compact_started is not None:
+                payload = row.get("request")
+                subtype = payload.get("subtype") if isinstance(payload, dict) else None
+                adapter.compact_controls.add(subtype if subtype in ("can_use_tool", "hook_callback") else "other")
             replied, closing_deadline = accept_row(row, state, control, adapter, waiting, process, replied,
                                                    closing_deadline)
+            if (compact_diagnostic and adapter.compact_finished is not None
+                    and not (kind == "system" and row.get("subtype") == "status"
+                             and row.get("compact_result") == "success")):
+                compact_diagnostic(*adapter.compact_finished)
+                adapter.compact_finished = None
             if state.policy_event:
                 failure = ("cancelled", "policy_" + state.policy_event["kind"])
                 process.policy_stop = True
                 break  # close_stream stops this task's private process group before UI delivery.
             flush_events()
-        elif stall_sec > 0 and closing_deadline is None and state.result is None:
+        elif stall_sec > 0 and adapter.compact_started is None and closing_deadline is None and state.result is None:
             has_active_work = bool(getattr(adapter, "foreground_commands", None) or getattr(adapter, "commands", None))
             if not has_active_work and (time.monotonic() - last_row_at) >= stall_sec:
                 failure = ("failed", "server_fault")
                 stopped = True
                 break
+        if adapter.compact_started is not None and time.monotonic() - adapter.compact_started >= compact_seconds:
+            adapter.steps.close_slot(COMPACT_SLOT, False, time.time(), "Claude Code 轮内压缩超时")
+            adapter.end_compaction("timeout")
+            flush_events()
+            return rc, ("failed", "claude_compaction_timeout"), True
         if closing_deadline is not None and time.monotonic() >= closing_deadline:
             failure, stopped = settle_failure(state, control, keep_last_reply)
             break
@@ -233,7 +257,7 @@ def compact_only(backend, request, env):
         def spawn():
             return ClaudeProcess(
                 stream_argv(backend, ctx, request.session_id, instructions=system_prompt(request, remote_rules=rules),
-                            remote_files=remote_files),
+                            remote_files=remote_files, compact_debug=True),
                 ctx, child, cancel=request.inputs.cancel_event, observe=request.observers.process,
             )
         return compact_before_turn(request, env, spawn, lambda kind, data: None, lambda: None, _Uncounted())
@@ -271,6 +295,13 @@ def run_stream(backend, request, env):
         return False
 
     adapter = ClaudeEventAdapter(emit)
+
+    def compact_diagnostic(started, reason, meta):
+        since = round(started * 10**9)
+        save_compaction(request, "within-turn", reason, started, meta=meta, controls=adapter.compact_controls,
+                        timings=[sample for stamp, sample in tuple(getattr(process, "compact_timings", ())) if stamp >= since])
+        adapter.compact_controls.clear()
+
     tolerated = []  # Where the subagent's refusal let through was (core/model_policy.py policy_where).
 
     def on_policy(signal, let_through):
@@ -299,7 +330,7 @@ def run_stream(backend, request, env):
     def spawn():
         return ClaudeProcess(
             stream_argv(backend, ctx, session_id, instructions=system_prompt(request, remote_rules=remote_rules),
-                        remote_files=remote_files),
+                        remote_files=remote_files, compact_debug=True),
             ctx, child_env, cancel=request.inputs.cancel_event, observe=request.observers.process,
         )
 
@@ -339,7 +370,8 @@ def run_stream(backend, request, env):
         # configured one. Each root reply restarts a configured wait.
         waiting = CompletionBudget(process.deadline, ctx.options.get("completion_wait_seconds"),
                                    total_seconds=ctx.options.get("completion_total_seconds"), default_wait=None)
-        rc, failure, stopped = read_rows(process, state, control, adapter, waiting, flush_events, keep_last_reply)
+        rc, failure, stopped = read_rows(process, state, control, adapter, waiting, flush_events, keep_last_reply,
+                                         compact_diagnostic)
     except JobCancelled:
         keep_last_reply()
         failure = ("cancelled", "cancelled")
@@ -356,16 +388,25 @@ def run_stream(backend, request, env):
     finally:
         failure, cleanup, rc = close_stream(request, process, control, emit, flush_events, failure, rc)
         remote_stack.close()
+    if adapter.compact_started is not None:
+        adapter.end_compaction("interrupted")
+    if adapter.compact_finished is not None:
+        compact_diagnostic(*adapter.compact_finished)
+    compact_timed_out = failure is not None and failure[1] == "claude_compaction_timeout"
+    if compact_timed_out:
+        state.candidate = None
+        state.result = None
     result = state.finish(rc, cleanup=cleanup, failure=failure, stopped=stopped, session_untouched=not session_touched)
     if remote_error and result.is_error and not result.backend_said:
         result = dataclasses.replace(result, backend_said=remote_error)
-    if result.is_error and not result.backend_said and result.outcome is not None and result.outcome.status == "failed":
+    if (not compact_timed_out and result.is_error and not result.backend_said
+            and result.outcome is not None and result.outcome.status == "failed"):
         # No result row said why (a transport failure, an exit): the CLI's stderr or the transport's reason does (T872).
         said = said_of(said_words(process, transport_details, stage, rc))
         if said:
             result = dataclasses.replace(result, backend_said=said)
     save_transport_details(state, transport_details)
-    diagnosis = failure_event(result.outcome, transport_details, stage, process, rc,
+    diagnosis = failure_event(result.outcome, transport_details, stage, None if compact_timed_out else process, rc,
                               fallback_said=result.backend_said, env=child_env)
     if diagnosis is not None:
         emit("backend_failure", diagnosis)

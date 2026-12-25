@@ -615,6 +615,8 @@ python3 -B bin/covey_service.py set --state-dir "$STATE_DIR" \
 | `COVEY_EARLY_EXIT_RETRY` | `app/auto_retry.py`（`plan`） | `0`：设为 `1` 且开启长重试阶梯时，运行 `<=20s` 且零工具进展的 `process_exit` 允许做 1 次 5s 快速 `server_fault` 重试 | 否 |
 | `COVEY_EGRESS_QUOTA_FILE` | `app/digest.py`（`egress_quota_view`） | 空：晚间汇总不展示备线出口配额；设为 `scripts/egress_failover_proxy.py` 的 `--quota-file` 路径时，在晚间汇总展示本月备线用量与 60/80 GiB 预警/上限状态 | 否 |
 | `COVEY_AGY_TRIM_SKILLS` | `backends/agy/home.py`（`_skipped_skills`） | `0`：设为 `1` 时对非 Unity/PICO 工作区裁剪 `.agents/skills` 中无关的 Unity 与音视频生成类技能目录，压缩冷启耗时与首轮提示词 token | 否 |
+| `COVEY_CLAUDE_COMPACT_TIMEOUT_MINUTES` | `backends/claude/runtime.py` | `10` 分钟。轮内原生压缩从首条开始状态计时，重复状态不延长。范围 1–1440，超出范围或格式无效时用默认值。超时停止本轮，确认清理和会话归属后保留原会话，不自动重放 | 否 |
+| `COVEY_CLAUDE_COMPACT_DEBUG` | `backends/claude/argv.py` | 默认关。本机 Linux 设为 `1` 时，从 CLI 的 stderr 管道提取压缩期间的首包耗时、尝试号与 HTTP 错误码。开启后该进程的原始 stderr 不进入 Bridge 日志。其他执行端仍记录可用的结构化压缩事件 | 否 |
 | `COVEY_CLAUDE_STALL_MINUTES` | `backends/claude/runtime.py`（`_claude_stall_seconds`） | `0`（范围 `0`–`1440`）：Claude CLI 无活跃工具/命令运行且 stdout 静默超时分钟数，超时按 `server_fault` 中止并进入自动重试；`0` 关闭 | 否 |
 | `COVEY_CODEX_STALL_MINUTES` | `backends/codex/turn.py`（`_codex_stall_seconds`） | `0`（范围 `0`–`1440`）：Codex App Server 无活跃工具运行且无事件到达时的静默超时分钟数，超时中断本轮并按 `server_fault` 处理；`0` 关闭 | 否 |
 | `COVEY_CODEX_STREAM_TEXT` | `backends/codex/turn.py`（`_codex_stream_text_enabled`） | `0`：设为 `1` 时将 Codex `item/agentMessage/delta` 按 200ms 节流实时发射 `answer_snapshot`（终态仍以 `item/completed` 校验为准） | 否 |

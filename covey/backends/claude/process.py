@@ -9,6 +9,7 @@ import os
 import queue
 import re
 import selectors
+import shlex
 import signal
 import subprocess
 import threading
@@ -153,6 +154,18 @@ def save_transport_details(state, details):
         pass
 
 
+def compact_debug_sample(line):
+    """Recognize the observed Claude CLI timing lines, retaining integers only."""
+    timestamp = r"\d{4}-\d{2}-\d{2}T[0-9:.]+Z "
+    first = re.fullmatch(timestamp + r"\[DEBUG\] \[API:timing\] first byte after (\d{1,9})ms", line)
+    if first:
+        return {"first_byte_ms": int(first[1])}
+    error = re.match(timestamp + r"\[ERROR\] API error \(attempt (\d{1,3})/(\d{1,3})\): ([45]\d\d)\b", line)
+    if error:
+        return {"cli_attempt": int(error[1]), "http_status": int(error[3])}
+    return None
+
+
 class ClaudeProcess:
     device = False  # True for a process on a device (ctx.device), see __init__.
 
@@ -175,6 +188,9 @@ class ClaudeProcess:
             # Read by ``_drain_stderr`` into ``stderr_tail`` (what the failure log says); a device's has none.
             stderr=subprocess.DEVNULL if self.device else subprocess.PIPE,
         )
+        effective_argv = shlex.split(argv[-1]) if list(argv[:2]) == ["bash", "-ic"] else argv
+        self.compact_debug = list(effective_argv[-2:]) == ["--debug-file", "/dev/stderr"]
+        self.compact_timings = collections.deque(maxlen=64)
         self.stderr_tail = collections.deque(maxlen=STDERR_LINES)
         self.stderr_reader = None
         if not self.device:
@@ -195,8 +211,15 @@ class ClaudeProcess:
     def _drain_stderr(self, env):
         """Keep the CLI's last STDERR_LINES lines of stderr, credentials hidden, and never let its pipe fill."""
         try:
+            partial = False
             for line in iter(lambda: self.process.stderr.readline(4096), b""):
-                text = scrub(line.decode("utf-8", "replace").rstrip(), env)
+                text = line.decode("utf-8", "replace").rstrip()
+                if self.compact_debug:
+                    if not partial and (sample := compact_debug_sample(text)) is not None:
+                        self.compact_timings.append((time.monotonic_ns(), sample))
+                    partial = not line.endswith(b"\n")
+                    continue
+                text = scrub(text, env)
                 if text:
                     self.stderr_tail.append(text)
         except (OSError, ValueError):
