@@ -34,7 +34,9 @@ MAX_JOINED = 10  # Existing topics one direct start takes in.
 
 
 def topic_physical_note(state, topic) -> str:
-    """Concise physical context of ``topic`` (workspace name and managed worktree branch, if any), '' when none."""
+    """Concise physical context of ``topic`` (workspace name, managed worktree branch, and active review if any)."""
+    from covey.app import project_review
+
     data = read_object(topic_file(Path(state), topic))
     parts = []
     ws = str(data.get("workspace_name") or "").strip()
@@ -43,6 +45,8 @@ def topic_physical_note(state, topic) -> str:
     wt = data.get("worktree")
     if isinstance(wt, dict) and wt.get("branch"):
         parts.append(f"分支 {wt['branch']}")
+    if project_review.enabled() and project_review.has_active_review(state, topic):
+        parts.append("独立复核中")
     return "，".join(parts)
 
 

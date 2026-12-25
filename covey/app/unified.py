@@ -360,6 +360,17 @@ class UnifiedBridgeApp(CardRouting, JobDispatch):
             self.project_tidy.handed["board"] = self.proposal_decided
             # Wakes a project's lead when receipts wait and applies the guards (app/project_loop.py), COVEY_PROJECTS=1.
             self.project_loop = ProjectLoop(self.runtime, self.butler_env, stop_tasks)
+            # Wire model council callbacks into topic-side independent review without introducing an app import cycle.
+            from covey.app import model_council, project_review
+            from covey.app.launch_models import available_models
+            from covey.app.web_launch import base_app
+            project_review.attach(
+                self.butler_env,
+                ask_model=model_council.ask_council_model,
+                pick_models=model_council.pick_healthy_models,
+                model_family=model_council.model_family_of,
+                list_catalog=lambda env: available_models(env.topics, base_app(env)[1]),
+            )
             # What the butler would have told the owner, only recorded (app/patrol.py), COVEY_PATROL=shadow; the digest lists it.
             self.patrol = Patrol(self.runtime, self.butler_env)
             # The optional features: each says itself which worker threads (``threads()``: (name, target), each run as

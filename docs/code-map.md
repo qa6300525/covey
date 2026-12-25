@@ -118,6 +118,7 @@
 | `app/project_lead.py` | The lead's runs: what a project's lead topic (the 负责人) reads and how its session lives |
 | `app/project_loop.py` | Continuing runs and guards of a project |
 | `app/project_members.py` | 话题加入、移出和跨专项移动: an ordinary topic becomes a member of a project that is there (`join_topic`), a member moves … |
+| `app/project_review.py` | 话题侧两步法独立复核（COVEY_PROJECT_REVIEW=1，默认关）：成员交付带提交时，以话题侧 reviews/<id>.json 为唯一真源， 先在临时隔离 worktree … |
 | `app/project_sorter.py` | 整理专项's judging: what the small model reads and what it may say |
 | `app/project_tidy.py` | 整理专项: projects grow out of the topics by a mechanism, not by the one look the butler takes when it opens a … |
 | `app/project_tools.py` | The tools of a project's lead, handlers as app/butler_env.py describes them |
@@ -451,6 +452,7 @@
 | `core/web_profile.py` | 代答's Feishu web login (its browser profile) |
 | `core/web_sync.py` | 网页工作台同步的数据: the config, the four kinds of items pushed to the web page, and the ledger of the operations … |
 | `core/welcome.py` | The welcome card's record and a new deployment's first answer, as the Bridge and ./install read them |
+| `core/workspace_checks.py` | 仓库级验收命令配置（<state>/workspace-checks.json），按真实 Git 根路径匹配验收命令、超时与主干分支。 |
 | `core/workspaces.py` | Local allowlist and immutable topic workspace bindings |
 
 ### feishu

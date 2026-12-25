@@ -167,6 +167,7 @@ Bridge 自己停了、或者和飞书断了，它自己说不了话。所以由�
 │  └─ welcome.json                 欢迎卡：发了没有、发在哪、点过哪几句示例（新部署第一次启动时写 pending；那时已有任务、话题或私聊记录的部署写 skipped，永不发）
 ├─ 主人的设置
 │  ├─ workspace-config.json        工作区列表和默认工作区
+│  ├─ workspace-checks.json        仓库级验收命令（按真实 Git 根路径登记 `cmd`、`timeout`、`trunk`，`COVEY_PROJECT_REVIEW=1` 使用）
 │  ├─ groups/                      每个主人 @ 过机器人的群：是否外部群、是否对成员开放、免@
 │  ├─ principles.json、rules/      主人的原则（管家的工具写）；主人补充给管家和负责人的规则
 │  ├─ knowledge/                   知识条目（`COVEY_KNOWLEDGE=1` 才有）：`owner.jsonl`/`.md`、`workspaces/<工作区>.jsonl`/`.md`、`owner-brief.md`
@@ -364,7 +365,7 @@ Bridge 的 maintenance 后台线程每小时检查一次（`core/maintenance.py`
 
 维护不删除工作区目录或用户产物。
 
-**备份包含**话题（历史、Session 指针、收到的附件）、任务记录、排队任务、执行过程、检查点、问题、暂存的补充与投递记录、已验证结果和产物投递记录、启动卡和工作区管理卡状态、启动卡预选、`model-usage.json`、群记录、模型设置、后端观测，主人的原则 `principles.json`、知识条目 `knowledge/`、管家设置 `main-thread.json`、脱敏词表 `redaction/config.json`、专项 `projects/`（不含资料库复制的文件）、手上的事和话题看板的记录（`pinned-overview.json`、`pinned-topics.json`、`board-priority.json`、`topic-seen.json`、`status-cards/`）、`digest.json`、私聊顶层告警的记录 `top-notices.json`、欢迎卡的记录 `welcome.json`、网页工作台的操作记录 `web/`（不含妙搭部署的仓库镜像 `web/repo/`）、@模型 子 Agent 的卡片和对话 `subagents/`（不含 `runs/`）、`owner-chat.json`、`migrations.json`，以及 `workspace-config.json`、`session_index.jsonl`、`bot-identity.json`，还有代答的 `proxy/settings.json`、`proxy/contacts/`、`proxy/style.md`、`proxy/owner-context.md`（清单是 `core/backup.py` 的 `BACKUP_DIRS`、`BACKUP_FILES`）。
+**备份包含**话题（历史、Session 指针、收到的附件）、任务记录、排队任务、执行过程、检查点、问题、暂存的补充与投递记录、已验证结果和产物投递记录、启动卡和工作区管理卡状态、启动卡预选、`model-usage.json`、群记录、模型设置、后端观测，主人的原则 `principles.json`、知识条目 `knowledge/`、管家设置 `main-thread.json`、脱敏词表 `redaction/config.json`、专项 `projects/`（不含资料库复制的文件）、手上的事和话题看板的记录（`pinned-overview.json`、`pinned-topics.json`、`board-priority.json`、`topic-seen.json`、`status-cards/`）、`digest.json`、私聊顶层告警的记录 `top-notices.json`、欢迎卡的记录 `welcome.json`、网页工作台的操作记录 `web/`（不含妙搭部署的仓库镜像 `web/repo/`）、@模型 子 Agent 的卡片和对话 `subagents/`（不含 `runs/`）、`owner-chat.json`、`migrations.json`，以及 `workspace-config.json`、`workspace-checks.json`、`session_index.jsonl`、`bot-identity.json`，还有代答的 `proxy/settings.json`、`proxy/contacts/`、`proxy/style.md`、`proxy/owner-context.md`（清单是 `core/backup.py` 的 `BACKUP_DIRS`、`BACKUP_FILES`）。
 
 **备份不收**：任何 `.key`、`.pem` 文件（`CREDENTIALS`，网页的开放接口密钥 `web/web-openapi.key` 以前也进了包）；记录库的 SQLite 缓存 `jobs/`、`questions/` 下的 `.store.sqlite3` 和历史搜索的索引 `.search-fts.sqlite3`（`CACHE_DBS`：缓存只认原文件的 inode、修改时间和大小，恢复出的文件都对不上；索引从对话重建）；以及任何 SQLite 库的 `-wal`、`-shm`、`-journal`。备份按文件头识别 SQLite 库，用 SQLite 的备份接口读取已提交的内容，包含还在 WAL 中的数据。快照失败则本次备份失败，已有完整备份继续保留。保留份数与总预算见上表。
 

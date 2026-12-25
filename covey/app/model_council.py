@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import dataclasses
 import hashlib
@@ -44,6 +45,13 @@ CONTEXT_FILE_CHARS = store_mc.CONTEXT_FILE_CHARS
 AGY_LONG_INPUT_CHARS = 12000
 AGY_LONG_TIMEOUT = 210
 AGY_LAUNCH_STAGGER_SECS = 5.0
+CLAUDE_READ_ONLY_FLAGS = (
+    "--tools", "Read,Grep,Glob",
+    "--strict-mcp-config",
+    "--mcp-config", '{"mcpServers":{}}',
+    "--settings", '{"disableAllHooks":true}',
+    "--setting-sources", "user",
+)
 ENTRY_PROMPT_CHARS = 5000
 
 _LOCK = threading.Lock()
@@ -698,7 +706,7 @@ def _ask_council_once(env, state, harness, model, system, prompt, *, workdir, ti
             try:
                 proc = subprocess.run(
                     [exe, "-p", "--output-format", "json", "--no-session-persistence",
-                     "--permission-mode", "plan", "--model", model, "--append-system-prompt", system],
+                     *CLAUDE_READ_ONLY_FLAGS, "--model", model, "--append-system-prompt", system],
                     input=prompt,
                     cwd=str(cwd),
                     env=proc_env,
@@ -2941,17 +2949,29 @@ def _model_family(key: str, entry: dict[str, Any]) -> str:
     return str(harness_of(key, entry) or key.partition(":")[0] or "other").lower()
 
 
+def model_family_of(key: str, entry: dict[str, Any] | None = None) -> str:
+    """Public helper returning the normalized vendor family of a model catalog key/entry."""
+    return _model_family(str(key or ""), entry if isinstance(entry, dict) else {})
+
+
 def pick_healthy_models(
     state: Path,
     catalog: dict[str, dict[str, Any]],
     *,
     exclude_key: str = "",
+    exclude_families: Iterable[str] = (),
+    strict_family: bool = False,
     max_count: int = 3,
 ) -> list[str]:
-    """Pick up to ``max_count`` healthy, diverse models from ``catalog`` for council participation."""
+    """Pick up to ``max_count`` healthy, diverse models from ``catalog`` for council or independent review.
+
+    ``exclude_families`` filters out models from the named vendor families in Pass 1 (and in Pass 2 when
+    ``strict_family=True`` so callers can distinguish a true cross-vendor pick from a same-family degradation).
+    """
     if not catalog or max_count <= 0:
         return []
     limit = min(int(max_count), store_mc.MAX_PARTICIPANTS)
+    excluded_fams = {str(f).strip().lower() for f in (exclude_families or ()) if str(f).strip()}
     picked: list[str] = []
     seen_families: set[str] = set()
 
@@ -2960,26 +2980,31 @@ def pick_healthy_models(
         mid = str(ent.get("model") or k.partition(":")[2])
         return not model_health.is_cooling_down(state, h, mid)[0]
 
-    # Pass 1: healthy models from distinct families, avoiding duplicating the topic host when possible
+    # Pass 1: healthy models from distinct families, avoiding duplicating the topic host or excluded families
     for key, entry in catalog.items():
         if len(picked) >= limit:
             break
         if key == exclude_key or not _healthy(key, entry):
             continue
         fam = _model_family(key, entry)
-        if fam in seen_families:
+        if fam in excluded_fams or fam in seen_families:
             continue
         picked.append(key)
         seen_families.add(fam)
 
-    # Pass 2: fill up to limit with any other healthy models (including host or same family if needed)
+    # Pass 2: fill up to limit with any other healthy models (respecting strict_family if requested)
     if len(picked) < min(2, limit):
-        for key, entry in catalog.items():
-            if len(picked) >= limit:
-                break
-            if key in picked or not _healthy(key, entry):
-                continue
-            picked.append(key)
+        for allow_excluded_key in (False, True):
+            for key, entry in catalog.items():
+                if len(picked) >= limit:
+                    break
+                if key in picked or not _healthy(key, entry):
+                    continue
+                if not allow_excluded_key and key == exclude_key:
+                    continue
+                if strict_family and _model_family(key, entry) in excluded_fams:
+                    continue
+                picked.append(key)
 
     return picked
 

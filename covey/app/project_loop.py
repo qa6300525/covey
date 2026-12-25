@@ -51,7 +51,7 @@ import time
 from collections import namedtuple
 from pathlib import Path
 
-from covey.app import butler_harness, project_context, project_end, project_lead, revisits, steward, triage as triage_flow
+from covey.app import butler_harness, project_context, project_end, project_lead, project_review, revisits, steward, triage as triage_flow
 from covey.core import board_read, collab, collab_records, failure, lanes, look, projects, topic_first, triage, turn_source
 from covey.core import env as cenv
 from covey.core.checkpoint import SUMMARY_CHARS, read_checkpoint, turn_summary
@@ -222,6 +222,8 @@ def resting(state_dir, record, pending) -> bool:
     """Whether ``record``'s project has nothing the lead or the Bridge could move: nothing to do, or only the owner's answer
     awaited (``ProjectLoop.look`` folds such a one away after the idle days, ``rest``)."""
     if record.get(RETRY_HELD) or record.get(COUNCIL_HELD):
+        return False
+    if project_review.project_has_active_reviews(state_dir, record):
         return False
     topics = [str(record.get("lead_topic_id") or ""), *(record.get("threads") or ())]
     return not has_work(state_dir, record, pending) or not (running_turns(state_dir, topics) or movable(state_dir, topics, pending))
@@ -806,7 +808,14 @@ def after_runner(log, state_dir, job) -> None:
             why_hold = "its retry is to come" if held else "a quiet look" if quiet else "a multi-model council started"
             log(f"project receipt held job=#{record.get('job_id')}: {why_hold}")
         elif first and ended:
-            end_receipt(state_dir, found.id, topic, key, record)
+            rev = project_review.start_review(state_dir, found.id, topic, key, record, log=log)
+            if rev.started:
+                log(f"project review started job=#{record.get('job_id')} review={rev.review_id}")
+            elif rev.reason == "already_reviewed":
+                log(f"project receipt deduped job=#{record.get('job_id')}: already reviewed {rev.review_id}")
+            else:
+                note = "（本话题独立复核已达上限，跳过自动复核）" if rev.reason == "rework_cap" else ""
+                end_receipt(state_dir, found.id, topic, key, record, note=note)
         elif first and found.role == projects.MEMBER and status == "waiting_user" and topic_first.enabled() and not triage.enabled():
             asked_receipt(state_dir, found.id, topic, record)
         if not first and found.role == projects.MEMBER:
@@ -819,7 +828,7 @@ def after_runner(log, state_dir, job) -> None:
         log(f"project receipt after job #{job_field(job, 'job_id')} failed: {type(exc).__name__}")
 
 
-def end_receipt(state_dir, project_id, topic, key, record) -> dict:
+def end_receipt(state_dir, project_id, topic, key, record, *, note: str = "") -> dict:
     """The ``thread_end`` receipt of the member turn ``key`` (``record``, ended)."""
     status = str(record.get("status") or "")
     checkpoint = str(record.get("checkpoint_path") or "")
@@ -833,6 +842,8 @@ def end_receipt(state_dir, project_id, topic, key, record) -> dict:
         pass  # An unreadable progress file must not swallow the ordinary receipt.
     said = turn_summary(record, cp, max(40, min(SUMMARY_CHARS, project_lead.RECEIPT_CHARS - len(head) - 1)))
     detail = f"{stop_note}；{cut(said, 120)}" if stop_note and said else (stop_note or cut(said, 160))
+    if note:
+        detail = f"{detail}{note}" if detail else note
     owner_stop = status == "cancelled" and look.owner_stopped(record) is True
     with projects.lock_records(state_dir, project_id):
         if project_lead.has_lead_request(state_dir, project_id, key):
@@ -1130,7 +1141,9 @@ class ProjectLoop:
         self.waiting = {}
         self.last_sweep = 0.0
         self._steward_sweep = True
+        self._reviews_recovered = False
         triage_flow.attach(env)  # The 专项卡's 不对 click reaches the member topic through it (app/triage.py correct).
+        project_review.attach(env)  # Topic-side two-step review resolves model catalog through ButlerEnv.
 
     def threads(self):
         return ((self.name, self.run),) if projects.enabled() else ()
@@ -1146,6 +1159,12 @@ class ProjectLoop:
             return
         now = time.time() if now is None else now
         state = Path(self.env.state_dir)
+        if not self._reviews_recovered:
+            self._reviews_recovered = True
+            try:
+                project_review.recover_interrupted_reviews(state, log=self.runtime.log)
+            except Exception as exc:  # noqa: BLE001
+                self.runtime.log(f"project review startup recovery failed: {type(exc).__name__}")
         if now - self.last_sweep >= SWEEP_EVERY:
             self.last_sweep = now
             project_end.sweep(state, getattr(self.env, "topics", None), self.runtime.log)
@@ -1272,6 +1291,8 @@ class ProjectLoop:
             self.held_ends(record, state)
         if record.get(COUNCIL_HELD):
             release_council_ends(state, project_id=pid, log=self.runtime.log)
+        if project_review.enabled():
+            project_review.flush_pending_reviews(state, record, log=self.runtime.log)
         if record.get("lead_wakes_paused"):
             return
         if record.get("coordinating") and projects.autowake_enabled():
@@ -1378,7 +1399,7 @@ class ProjectLoop:
         and as long again with nothing moving the project is paused. A task running is movement; a project with nothing to do never stalls,
         nor one that only waits for the owner's answer (``movable``: the owner, not the lead, moves it)."""
         topics = [lead, *(record.get("threads") or ())]
-        if running_turns(state, topics):
+        if running_turns(state, topics) or project_review.project_has_active_reviews(state, record):
             return
         if not movable(state, topics, pending):
             return self.unstall(record, state)  # Only the owner's answer is awaited now: no stall, and none left over.
