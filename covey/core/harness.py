@@ -259,7 +259,7 @@ def turn_context_note(path) -> str:
     """The system-level line that names a session's turn context file: what the Bridge gives each turn besides the
     owner's words. A message that carries the rules itself (a fork's first one) is followed instead."""
     return (f"Covey 每轮的上下文文件：{path}\n"
-            "用户消息里只有主人这一轮发来的原话。每轮开始先读这个文件：里面有当前时间、最近的对话、本任务检查点文件、"
+            "消息以“[Covey 本轮上下文（已内联”开头时，直接用消息里的上下文，无需读文件。否则每轮开始先读这个文件：里面有当前时间、最近的对话、本任务检查点文件、"
             "上次任务状态、附件和引用，以及新给的或有变化的记忆、原则、专项记忆和知识条目，照着办。"
             "主人的原话以当前用户消息为准。当前用户消息自己带着 Covey 的规定和检查点文件时，以消息为准，不读这个文件。")
 
@@ -291,43 +291,18 @@ def _inline_turn_max_bytes() -> int:
 
 
 def slim_turn_context(prompt: str, user_message: str) -> str:
-    """Trim redundant sections from ``prompt`` before checking inline budget:
-    drops the duplicated latest-user-message echo and static memory-usage boilerplate."""
+    """Remove only an exact duplicate of the owner's words. Keep all rules and non-matching notes."""
     text = str(prompt or "").strip()
-    if not text:
-        return ""
-    lines = text.splitlines()
-    out: list[str] = []
-    skip_user_echo = False
-    skip_memory_guide = False
-    msg_norm = str(user_message or "").strip()
-    i = 0
-    while i < len(lines):
-        line = lines[i]
-        s = line.strip()
-        if s in ("用户最新的消息：", "用户最新的飞书消息："):
-            # Skip echoed user message block until blank line when user_message already carries it.
-            if msg_norm:
-                skip_user_echo = True
-                i += 1
-                continue
-        if skip_user_echo:
-            if not s:
-                skip_user_echo = False
-            i += 1
-            continue
-        if s.startswith("怎么用这些记忆："):
-            skip_memory_guide = True
-            i += 1
-            continue
-        if skip_memory_guide:
-            if not s:
-                skip_memory_guide = False
-            i += 1
-            continue
-        out.append(line)
-        i += 1
-    return "\n".join(out).strip()
+    words = str(user_message or "").strip()
+    if words:
+        for head in ("用户最新的飞书消息：", "用户最新的消息："):
+            echo = head + "\n" + words
+            start = text.rfind(echo)
+            end = start + len(echo)
+            if start >= 0 and (not start or text[start - 1] == "\n") and (
+                    end == len(text) or text.startswith("\n", end)):
+                return (text[:start].rstrip() + "\n\n" + text[end:].lstrip()).strip()
+    return text
 
 
 def split_turn(request: "RunRequest", context_file: str) -> tuple[str, str]:
@@ -342,6 +317,7 @@ def split_turn(request: "RunRequest", context_file: str) -> tuple[str, str]:
     path = request.context.session_path.parent / context_file
     topic_id = str(getattr(request.context, "topic_id", "") or "")
     user_msg = request.user_message
+    write_private_text(path, request.prompt)  # Even an older pinned read-file instruction sees this turn.
     if _inline_turn_enabled(topic_id) and not user_msg.lstrip().startswith("/"):
         slimmed = slim_turn_context(request.prompt, user_msg)
         if slimmed and len(slimmed.encode("utf-8")) <= _inline_turn_max_bytes():
@@ -351,7 +327,6 @@ def split_turn(request: "RunRequest", context_file: str) -> tuple[str, str]:
                 f"[主人本轮原话]\n{user_msg}"
             )
             return request.instructions + "\n\n" + turn_context_note(path), inlined
-    write_private_text(path, request.prompt)
     return request.instructions + "\n\n" + turn_context_note(path), user_msg
 
 

@@ -274,10 +274,29 @@ class InlineTurnContextAndSkillsTrimTests(unittest.TestCase):
             }, clear=False):
                 sys_on, msg_on = core_harness.split_turn(req, "agy-turn.md")
             self.assertEqual(sys_on, sys_off)  # Prompt cache prefix preserved byte-for-byte
-            self.assertFalse((Path(td) / "agy-turn.md").exists())
+            self.assertEqual((Path(td) / "agy-turn.md").read_text(), prompt)
             self.assertIn("无需再读 agy-turn.md", msg_on)
             self.assertIn("/tmp/cp.json", msg_on)
-            self.assertNotIn("怎么用这些记忆", msg_on)
+            self.assertIn("怎么用这些记忆", msg_on)
+
+    def test_inline_refreshes_old_file_keeps_guide_and_falls_back_by_bytes_or_command(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {
+                "COVEY_INLINE_TURN_CONTEXT": "1", "COVEY_INLINE_TURN_CONTEXT_TOPICS": "",
+                "COVEY_INLINE_TURN_MAX_BYTES": "512"}):
+            path = Path(td) / "codex-turn.md"
+            path.write_text("上轮内容")
+            ctx = types.SimpleNamespace(session_path=Path(td) / "session", topic_id="t")
+            req = types.SimpleNamespace(context=ctx, instructions="system", user_message="甲\n\n乙",
+                                        prompt="用户最新的消息：\n甲\n\n乙\n\n怎么用这些记忆：保留\n\n检查点")
+            _, msg = core_harness.split_turn(req, path.name)
+            self.assertEqual(path.read_text(), req.prompt)
+            self.assertIn("怎么用这些记忆：保留", msg)
+            self.assertEqual(msg.count("乙"), 1)
+            req.prompt = "甲" * 180
+            self.assertEqual(core_harness.split_turn(req, path.name)[1], req.user_message)
+            req.user_message, req.prompt = "/compact", "本轮信息"
+            self.assertEqual(core_harness.split_turn(req, path.name)[1], "/compact")
+            self.assertEqual(path.read_text(), req.prompt)
 
     def test_agy_home_trims_unity_and_media_skills_when_enabled(self):
         with tempfile.TemporaryDirectory() as td:
