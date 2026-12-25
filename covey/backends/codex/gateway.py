@@ -49,7 +49,7 @@ def provider_config(gateway, model, base_url):
         key + "name": gateway.display,
         key + "base_url": base_url + "/v1",
         key + "env_key": gateway.key_env,
-        key + "wire_api": "responses",
+        key + "wire_api": getattr(gateway, "codex_wire_api", "") or "responses",
         key + "supports_websockets": False,
         key + "requires_openai_auth": False,
         # Codex retries a 429 or a 5xx only under stream_max_retries (codex-cli 0.164.0); the relay
@@ -75,12 +75,15 @@ def check(ctx, gateway, account):
         if ULTRA not in efforts(account.get(model)):
             raise ValueError(f"此 {gateway.display} 模型不支持所选推理档位")
         effort = ULTRA_WIRE  # What the gateway receives.
-    connection.check_model(gateway, ctx.state_dir, connection.RESPONSES, model, effort)
+    return connection.check_model(gateway, ctx.state_dir, connection.RESPONSES, model, effort)
 
 
-def bind(ctx, gateway, env, base_url):
+def bind(ctx, gateway, env, base_url, *, models=None):
     """The task context and environment for a gateway model behind the relay at `base_url`."""
     model = ctx.model[len(gateway.prefix):]
+    effort = ctx.effort
+    if isinstance(models, dict) and model in models and not efforts(models[model]):
+        effort = ""
     config = provider_config(gateway, model, base_url)
     argv = [*ctx.backend_cmd]
     for key, value in config.items():
@@ -93,5 +96,6 @@ def bind(ctx, gateway, env, base_url):
     env = connection.child_env(gateway, env)
     # The relay is on loopback; a proxy must never see that hop.
     for name in ("NO_PROXY", "no_proxy"):
-        env[name] = ",".join(filter(None, [env.get(name, ""), "127.0.0.1"]))
-    return dataclasses.replace(ctx, model=model, backend_cmd=argv, options=options), env
+        existing = [h.strip() for h in env.get(name, "").split(",") if h.strip()]
+        env[name] = ",".join(dict.fromkeys([*existing, "127.0.0.1", "localhost", "::1"]))
+    return dataclasses.replace(ctx, model=model, effort=effort, backend_cmd=argv, options=options), env

@@ -25,7 +25,6 @@ import collections
 import contextlib
 import dataclasses
 import gzip
-import ipaddress
 import json
 import os
 import subprocess
@@ -39,7 +38,7 @@ from covey.core.harness import RunResult
 from covey.core.redaction import load_config, record_turn, topic_redaction
 from covey.core.redactor import Redactor
 from covey.core.result import ExecutionOutcome
-from covey.core.http_upstream import copy_headers, opener, pipe, send
+from covey.core.http_upstream import copy_headers, is_loopback, opener, pipe, send
 from covey.core.state import read_json, read_object, write_json
 from covey.core.logs import line_log
 
@@ -95,16 +94,6 @@ def checked_url(value):
             or parts.fragment or any(c.isspace() for c in value):
         return ""
     return value
-
-
-def is_loopback(url):
-    host = urllib.parse.urlsplit(url).hostname or ""
-    if host == "localhost":
-        return True
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
 
 
 def gateway_status(ctx, env):
@@ -334,7 +323,8 @@ def turn(ctx, env, *, run_id=""):
     # Replaces Claude Code's NO_PROXY whole (the wrapper's own included): the loopback names stay in it.
     hosts = [h.strip() for h in (env.get("NO_PROXY") or env.get("no_proxy") or "").split(",") if h.strip()]
     no_proxy = ",".join(dict.fromkeys(hosts + ["127.0.0.1", "localhost", "::1"]))
-    settings = {"ANTHROPIC_BASE_URL": relay.base_url, "NO_PROXY": no_proxy, "no_proxy": no_proxy,
+    existing_settings = dict(ctx.options.get(SETTINGS_ENV) or {})
+    settings = {**existing_settings, "ANTHROPIC_BASE_URL": relay.base_url, "NO_PROXY": no_proxy, "no_proxy": no_proxy,
                 GATEWAY_MODELS_ENV: "0"}
     with relay:
         try:

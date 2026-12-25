@@ -210,12 +210,16 @@ def client_gone(handler):
 
 class BusyRelay:
     def __init__(self, upstream, *, window=None, note_every=NOTE_EVERY, show_after=SHOW_AFTER, notify=None,
-                 log=None, name="gateway", display=DISPLAY):
+                 log=None, name="gateway", display=DISPLAY, inject_headers=None, drop_headers=()):
         self.name, self.display = name, display
         self.upstream, self.window, self.note_every, self.show_after = (upstream.rstrip("/"), window, note_every,
                                                                         show_after)
         self.notify = notify or (lambda busy: None)
         self.log = log or (lambda line: None)
+        self.inject_headers = dict(inject_headers or {})
+        self.drop_headers = frozenset(h.lower() for h in (drop_headers or ())) | {
+            k.lower() for k in self.inject_headers
+        }
         self.runs = {}  # Thread ("" for the main task) -> its current Run.
         self.totals = {}  # Thread -> (runs, retries, seconds) of its ended runs this turn.
         self.closed = threading.Event()
@@ -287,7 +291,9 @@ class BusyRelay:
             pass
 
     def forward(self, handler, body):
-        headers = {k: v for k, v in handler.headers.items() if k.lower() not in HOP}
+        drop = HOP | self.drop_headers
+        headers = {k: v for k, v in handler.headers.items() if k.lower() not in drop}
+        headers.update(self.inject_headers)
         child = handler.headers.get("thread-id", "") if handler.headers.get("x-openai-subagent") == SUBAGENT else ""
         while True:
             try:

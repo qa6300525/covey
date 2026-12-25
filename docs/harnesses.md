@@ -141,10 +141,11 @@ Antigravity 是 Google 的 Agent 开发平台，这里用它的命令行 `agy`�
 
 模型网关是“OpenAI Responses / Anthropic Messages 兼容”的上游，由配置描述，可以有多个；核心不带任何一家的地址。配置来自扩展 manifest 的 `GATEWAYS`（`core/extensions.py`）和 `harnesses.json` 顶层的 `gateways`（自己部署时配自己的网关，例子见[最小网关示例](#最小网关示例)）。每个网关一个名字，字段：扩展带的网关（名字、地址、密钥怎么拿）写在扩展自己的 README 里。
 
-- 必填 `base_url`（上游地址）、`key_env`（密钥所在的环境变量）。给 Codex 或 Pi 用的要有 `prefix`（模型 ID 前缀，如 `mygw/gpt-6`）；给 dsh 用的模型 ID 不带前缀，dsh 只用第一个声明它的网关。
-- `display` 是卡上的名字；`access` 是换配置卡上“登录或密钥在哪”的提示；`harnesses` 是哪些 Harness 用它（`codex`、`pi`、`dsh` 的子集，默认都用）；`quota_pattern` 是 403 响应里表示额度用完的正则；`busy_hint` 是繁忙失败卡的末句。`headers` 是请求时另带的头；可选 `base_url_env`、`key_file_env`、`header_envs`（头名到环境变量）覆盖地址、密钥文件和头的值。
+- 必填 `base_url`（上游地址）、`key_env`（密钥所在的环境变量）。给 Codex、Claude Code 或 Pi 用的要有 `prefix`（模型 ID 前缀，如 `mygw/gpt-6`、`ark/doubao-seed-2.1-pro`）；给 dsh 用的模型 ID 不带前缀，dsh 只用第一个声明它的网关。
+- `display` 是卡上的名字；`access` 是换配置卡上“登录或密钥在哪”的提示；`harnesses` 是哪些 Harness 用它（`codex`、`claude`、`pi`、`dsh` 的子集，省略时默认 `["codex", "pi", "dsh"]` 以保持旧配置兼容）；`quota_pattern` 是 403 响应里表示额度用完的正则；`busy_hint` 是繁忙失败卡的末句。`headers` 是请求时另带的头；可选 `base_url_env`、`key_file_env`、`header_envs`（头名到环境变量）覆盖地址、密钥文件和头的值；可选 `default_protocol`（`/v1/models` 行缺省 `protocol` 时的兜底协议，可设 `openai-responses`、`anthropic-messages` 或 `both`）、`codex_wire_api`（`responses` 或 `chat`）、`claude_auth_env`（`ANTHROPIC_AUTH_TOKEN` 或 `ANTHROPIC_API_KEY`）与 `models`（静态/兜底模型清单）。
 - 密钥先读 `key_env` 指的环境变量，再读 `key_file`（相对路径在 `$XDG_CONFIG_HOME` 或 `~/.config` 下，默认 `harness-bridge/<名字>-api-key`，必须本人所有、权限 `600`）。
-- 没有网关时 Codex 和 Pi 只剩各自账号的模型，dsh 没有模型；一个网关的密钥没配时只是它的模型不出现。目录缓存在状态目录的 `native-models/<名字>.json`，繁忙日志在 `<名字>/relay.log`。Codex、Pi 的网关请求经本地中继，429 时在中继里等一阵再试（`backends/gateway/relay.py`）。
+- 没有网关时 Codex、Claude Code 和 Pi 只剩各自账号的模型，dsh 没有模型；一个网关的密钥没配时只是它的模型不出现。目录缓存在状态目录的 `native-models/<名字>.json`，繁忙日志在 `<名字>/relay.log`。Codex、Claude Code、Pi 的网关请求均经本轮回环中继（429 自动等待重试，`backends/gateway/relay.py`；回环上游自动绕过环境代理），不修改宿主 `CODEX_HOME/config.toml` 或 `~/.claude/settings.json`，也不经 `options["mcp_config"]` 注入。
+- 独立 `ark/` Provider（默认关闭，详见 `core/ark.py` 与 `backends/claude/gateway.py`）：可直接在 `harnesses.json` 的 `gateways.ark` 中声明（`prefix: "ark/"`、`harnesses: ["codex", "claude"]`），或通过 `COVEY_ARK_ENABLED=1` 启用（默认指向 `http://127.0.0.1:18322`、读取 `ARK_API_KEY` 或权限 600 的 `~/.config/harness-bridge/ark-api-key`）；严禁复用已下线的 `doubao/` 前缀。
 
 ### 最小网关示例
 

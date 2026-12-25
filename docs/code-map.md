@@ -290,6 +290,7 @@
 | --- | --- |
 | `core/agy_home.py` | A HOME of its own for one Antigravity (`agy`) run that must leave nothing behind |
 | `core/app_manifest.py` | What the Feishu app behind a Bridge must have, and what its online version lacks |
+| `core/ark.py` | Optional standalone `ark/` model provider configuration (disabled by default) |
 | `core/ask_kinds.py` | 幕僚长审阅的五类风险与主人点名；题面、选项和背景只能提高风险等级。 |
 | `core/attachments.py` | Image attachments a Harness hands its model itself (Claude Code's stream-json input, pi's prompt) |
 | `core/avatars.py` | The avatars of the private chat's cards: which picture a speaker has, and the image keys Feishu gave them |
@@ -483,6 +484,7 @@
 | 文件 | 管什么 |
 | --- | --- |
 | `service/app_check.py` | The Feishu app check and the console run from a terminal, for the install and deploy scripts and by hand |
+| `service/ark_hosting.py` | Ark Connector 兼容承载层：在无 systemd 用户态的 Linux（如 Debian 12 + runit）或标准 systemd 宿主上统一管理 … |
 | `service/boot.py` | Small standalone boot watchdog |
 | `service/browser_setup.py` | ./install 准备无头浏览器的全部细节（service/installer.py 调用）：用机器上已有的 Chrome/Chromium，没有就下载 Playwright 的 … |
 | `service/device_check.py` | Check the devices of devices.json from the command line |
@@ -527,6 +529,7 @@
 | `backends/claude/control.py` | The control side of a running Claude CLI (ClaudeControl) |
 | `backends/claude/events.py` | Claude Code stream-json rows as public Harness events |
 | `backends/claude/export.py` | One turn's model requests and responses, from Claude Code's own session records (the 下载请求与结果 button) |
+| `backends/claude/gateway.py` | A model gateway's Anthropic Messages models inside the Claude Code Harness |
 | `backends/claude/handoff.py` | A handoff summary from a Claude Code session the topic is leaving |
 | `backends/claude/hooks.py` | The SDK hook callbacks a turn's Claude Code is started with (`TurnHooks`) |
 | `backends/claude/models.py` | Public model metadata from the Claude initialization response, never account data |

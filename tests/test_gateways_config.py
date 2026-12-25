@@ -44,10 +44,13 @@ class ConfiguredGatewayTest(unittest.TestCase):
 
     def test_bad_entries_are_refused(self):
         for fields in ({**OWN, "extra": 1}, {**OWN, "base_url": "gw.example"}, {**OWN, "key_env": ""},
-                       {**OWN, "prefix": ""}, {**OWN, "harnesses": ["claude"]}, {**OWN, "quota_pattern": "("},
+                       {**OWN, "prefix": ""}, {**OWN, "harnesses": ["claude"], "prefix": ""},
+                       {**OWN, "harnesses": ["agy"]}, {**OWN, "quota_pattern": "("},
                        {**OWN, "headers": {"a": 1}}):
             with self.subTest(fields=fields), self.assertRaises(ValueError):
                 gateways.parse("mygw", fields, "")
+        gw_claude = gateways.parse("mygw", {**OWN, "harnesses": ["claude"]}, "")
+        self.assertEqual(gw_claude.harnesses, ("claude",))
         with self.assertRaises(ValueError):
             gateways.parse("Bad Name", OWN, "")
         with self.assertRaises(ValueError):
