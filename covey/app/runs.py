@@ -319,16 +319,11 @@ class Runs:
         """Separate conditional instructions from the current gist, waiting helpers and owner updates."""
         if not getattr(job, "checkpoint_path", None):
             return "", ""
-        from covey.app import collab_flow
         gist = self._gist_note(ctx, job)
-        static = "\n\n" + TOPIC_GIST_RULE if gist else ""
-        dynamic = gist.removeprefix(static)
-        static += self._revisit_note(ctx, job) + self._ask_note(ctx, job)
-        collaboration = self._collab_note(ctx, job)
-        if collaboration.startswith("\n\n" + collab_flow.RULE):
-            static += "\n\n" + collab_flow.RULE
-            collaboration = collaboration[len("\n\n" + collab_flow.RULE):]
-        return static, dynamic + collaboration
+        heading = "\n\n" + TOPIC_GIST_RULE if gist else ""
+        # Only the owner can initiate a handoff or collaboration. Never pin that offer to the session.
+        dynamic = gist.removeprefix(heading) + self._ask_note(ctx, job) + self._collab_note(ctx, job)
+        return heading + self._revisit_note(ctx, job), dynamic
 
     def _prompt_delta(self, ctx, job, session_id, compacting):
         """Only a continuous, successful, uncompacted session can rely on the preceding prompt."""

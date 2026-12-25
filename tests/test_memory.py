@@ -386,6 +386,35 @@ class ResumeRulesTest(TurnCase):
         self.assertIn(MEMORY_HEAD, prompt)
         self.assertNotIn(RESUME_RULES_SAME, prompt)
 
+    def test_direct_and_revisit_turns_keep_one_prefix_and_only_offer_owner_tools_on_direct_turns(self):
+        from covey.app import butler_asks, collab_flow
+        from covey.core import revisits
+
+        pinned = None
+        participant = mock.Mock(role=collab_flow.collab.TOPIC)
+        with (mock.patch.object(butler_asks, "enabled", return_value=True),
+              mock.patch.object(collab_flow, "enabled", return_value=True),
+              mock.patch.object(collab_flow.checks, "participant", return_value=participant),
+              mock.patch.object(type(self.runs.runtime.access), "agent_chat", return_value=True),
+              mock.patch.object(butler_asks, "topic_ok", return_value=True),
+              mock.patch.object(collab_flow, "waiting_note", return_value=""),
+              mock.patch.object(butler_asks, "rule_for", return_value="ONLY_OWNER_ASK")):
+            for n, msg in enumerate(("om_direct", revisits.PREFIX + "1", "om_again", "answer-auto", "om_last"), 1):
+                job = self.job(job_id=n, topic=TOPIC, session_id="s1", message_id=msg,
+                               checkpoint_path=str(self.state / f"cp{n}.json"))
+                write_job(self.state, msg, job_id=n, topic_id=TOPIC, chat_id=DM, status="done", session_id="s1")
+                static, dynamic = self.runs._turn_extras(self.ctx, job)
+                fixed = self.runs.fixed_rules(self.ctx, job, extra=static)
+                pinned = pinned or fixed
+                self.assertEqual(fixed, pinned)
+                turn = self.runs._with_rules(self.ctx, job, "MSG", pinned, fresh=n == 1, rules_session=True,
+                                             updated_fixed=fixed if pinned != fixed else "")
+                turn += self.runs._checkpoint_note(self.ctx, job, dynamic=dynamic)
+                self.assertNotIn(MEMORY_RULES[0], turn)
+                for rule in ("ONLY_OWNER_ASK", collab_flow.RULE):
+                    self.assertNotIn(rule, pinned)
+                    self.assertEqual(rule in turn, msg.startswith("om_"), (msg, rule[:16], dynamic[:35]))
+
     def test_system_rules_pin_memory_guide_and_send_changes_only_even_at_refresh(self):
         self.env(**{runs_module.RESUME_RULES_ENV: "1"})
         fixed = self.runs.fixed_rules(self.ctx, self.job(job_id=1, topic=TOPIC))
