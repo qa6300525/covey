@@ -20,11 +20,16 @@ from covey.core.state import read_json, write_json
 from covey.core.paths import component_dir, expand_user
 from covey.core.topics import bind_topic, context_for_topic, proxy_topic, read_topic, workspace_locked
 
-__all__ = ["LOCK", "RUN_MODES", "add_topic_worktree", "add_workspace", "bind_topic", "config_path", "default_context",
-           "directory_status", "inspect_managed_worktrees", "load_config", "main", "missing_workspaces",
+__all__ = ["LOCK", "RUN_MODES", "WorktreeConflictError", "add_topic_worktree", "add_workspace", "bind_topic", "config_path",
+           "default_context", "directory_status", "inspect_managed_worktrees", "load_config", "main", "missing_workspaces",
            "plan_topic_worktree", "proxy_topic", "read_topic", "remove_topic_worktree", "remove_workspaces",
            "resolve_binding", "resolve_selection", "resolve_worktree_base", "set_default_workspace", "topic_context",
-           "topic_lock", "touch_workspace", "visible_workspaces", "workspace", "workspace_locked", "worktree_root"]
+           "topic_lock", "touch_workspace", "visible_workspaces", "workspace", "workspace_locked",
+           "worktree_branch_exists", "worktree_root"]
+
+
+class WorktreeConflictError(ValueError):
+    """Raised when a target worktree path or branch already exists before creation; callers must never delete it."""
 RUN_MODES = {"direct": "原目录", "worktree": "独立 worktree"}
 AUTO_WORKTREE_BASE_ENV = "COVEY_AUTO_WORKTREE_BASE"
 AUTO_WORKTREE_TRUNK_CANDIDATES = ("origin/HEAD", "origin/main", "main", "master", "HEAD")
@@ -119,42 +124,75 @@ def plan_topic_worktree(directory: Path, topic_id: str, root: Path | None = None
     return plan
 
 
+def worktree_branch_exists(top: str | Path, branch: str, *, timeout: int = 15) -> bool:
+    """Whether ``refs/heads/<branch>`` already exists in ``top``; raises ValueError if git cannot verify."""
+    name = str(branch or "").strip()
+    if not name:
+        return False
+    try:
+        proc = subprocess.run(
+            ["git", "--no-optional-locks", "show-ref", "--verify", "--quiet", f"refs/heads/{name}"],
+            cwd=top, capture_output=True, text=True, timeout=timeout, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ValueError(f"检查分支状态失败（{type(exc).__name__}）") from None
+    if proc.returncode == 0:
+        return True
+    if proc.returncode == 1:
+        return False
+    detail = (proc.stderr or proc.stdout).strip()
+    raise ValueError(detail.splitlines()[-1][:300] if detail else f"git show-ref 退出码 {proc.returncode}")
+
+
 def add_topic_worktree(plan: dict, *, timeout: int = 300) -> tuple[Path, str]:
     """Check out a new branch at ``plan['base_commit']`` (or HEAD) in its own worktree; the selected subdirectory maps
     into it. Uncommitted changes in the source checkout are not carried over. The NAS is latency-bound per file, so the
     checkout writes files in parallel.
+
+    Refuses with ``WorktreeConflictError`` (never touching disk or git refs) if ``dest`` or ``branch`` already exists.
     """
     dest = Path(plan["dest"])
-    dest.parent.mkdir(parents=True, exist_ok=True)
+    branch = str(plan["branch"])
+    top = Path(plan["top"])
+    if dest.exists() or dest.is_symlink():
+        raise WorktreeConflictError(f"目标 worktree 目录已存在：{dest}")
+    if worktree_branch_exists(top, branch, timeout=min(timeout, 15)):
+        raise WorktreeConflictError(f"目标 worktree 分支已存在：{branch}")
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise ValueError(f"创建 worktree 父目录失败：{exc}") from None
     start_point = str(plan.get("base_commit") or "").strip() or "HEAD"
     try:
-        _git("-c", "checkout.workers=8", "worktree", "add", "-b", plan["branch"], str(dest), start_point,
-             cwd=plan["top"], timeout=timeout)
+        _git("-c", "checkout.workers=8", "worktree", "add", "-b", branch, str(dest), start_point,
+             cwd=top, timeout=timeout)
     except ValueError as exc:
         raise ValueError(f"创建 worktree 失败：{exc}") from None
-    return dest / plan["subdir"], plan["branch"]
+    return dest / plan["subdir"], branch
 
 
 def remove_topic_worktree(top: str | Path, dest: str | Path, branch: str = "", *, force: bool = False,
-                          timeout: int = 60) -> None:
+                          remove_dest: bool = True, remove_branch: bool = True, timeout: int = 60) -> None:
     """Best-effort cleanup of a failed or aborted topic worktree and its branch; never raises.
 
-    Uses ``--force --force`` when ``force=True`` so a worktree left in ``locked initializing`` after a SIGKILL timeout
-    is unlocked and removed cleanly alongside its branch."""
+    Only deletes what the caller explicitly owns (``remove_dest`` / ``remove_branch``). Uses ``--force --force`` when
+    ``force=True`` so a worktree left in ``locked initializing`` after a SIGKILL timeout is unlocked and removed
+    cleanly alongside its branch."""
     import shutil
     top_path = Path(str(top))
     dest_path = Path(str(dest))
-    try:
-        args = ["worktree", "remove", *(["--force", "--force"] if force else []), str(dest_path)]
-        _git(*args, cwd=top_path, timeout=timeout)
-    except (ValueError, OSError):
-        if force and dest_path.exists():
-            shutil.rmtree(dest_path, ignore_errors=True)
+    if remove_dest:
         try:
-            _git("worktree", "prune", cwd=top_path, timeout=min(timeout, 30))
+            args = ["worktree", "remove", *(["--force", "--force"] if force else []), str(dest_path)]
+            _git(*args, cwd=top_path, timeout=timeout)
         except (ValueError, OSError):
-            pass
-    if branch:
+            if force and dest_path.exists():
+                shutil.rmtree(dest_path, ignore_errors=True)
+            try:
+                _git("worktree", "prune", cwd=top_path, timeout=min(timeout, 30))
+            except (ValueError, OSError):
+                pass
+    if remove_branch and branch:
         try:
             _git("branch", "-D", str(branch), cwd=top_path, timeout=min(timeout, 30))
         except (ValueError, OSError):

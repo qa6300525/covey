@@ -152,7 +152,7 @@ def active_checkout_writers(state_dir, checkout_top: str, *, exclude_topic: str 
     target = str(Path(checkout_top).resolve())
     statuses = frozenset(set(RUNNING) | {WAITING_USER})
     found, seen = [], set()
-    for record in select_job_records(state, None, readonly=True, status=statuses)[:SEEN * 2]:
+    for record in select_job_records(state, None, readonly=True, status=statuses):
         other = record.get("topic_id")
         if not other or other in seen:
             continue
@@ -177,7 +177,7 @@ def active_managed_worktrees(state_dir, repo_git_dir: str, *, exclude_topic: str
     target_repo = str(Path(repo_git_dir).resolve())
     statuses = frozenset(set(RUNNING) | {WAITING_USER})
     found, seen_tops = [], set()
-    for record in select_job_records(state, None, readonly=True, status=statuses)[:SEEN * 2]:
+    for record in select_job_records(state, None, readonly=True, status=statuses):
         other = record.get("topic_id")
         if not other:
             continue

@@ -127,8 +127,9 @@ class Applier:
                 failed_here: list[str] = []
                 for topic in list(gone.get("threads") or ()):
                     owner = projects.topic_project(state, topic)
-                    if owner is None or owner.id != other:
-                        # Stale dangling member no longer belonging to the source project: drop it without blocking merge.
+                    if owner is None or owner.id not in (other, kept):
+                        # Stale dangling member (unassigned or moved to a third project): drop without blocking merge.
+                        # Note: when owner.id == kept, a previous move_topic interrupted mid-way; resume via move_topic.
                         projects.remove_member(state, other, topic)
                         continue
                     try:

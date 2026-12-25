@@ -59,8 +59,9 @@ from covey.core.history_storage import append_history
 from covey.core.steer import SteerRefused, SteerUncertain
 from covey.core.topics import (claim_area_root, load_topic, message_topic, read_topic, remember_topic_message,
                                topic_label, retired_topic, topic_file, topic_files, topic_title, workspace_locked)
-from covey.core.workspaces import (RUN_MODES, add_topic_worktree, load_config, plan_topic_worktree,
-                                   remove_topic_worktree, resolve_worktree_base, topic_context, touch_workspace)
+from covey.core.workspaces import (RUN_MODES, WorktreeConflictError, add_topic_worktree, load_config,
+                                   plan_topic_worktree, remove_topic_worktree, resolve_worktree_base, topic_context,
+                                   touch_workspace, worktree_branch_exists)
 
 NO_CHAT = "还不知道主人和机器人的私聊（主人还没在私聊里发过消息），没有执行。"
 AUTO_WORKTREE_ENV = "COVEY_AUTO_WORKTREE"
@@ -110,13 +111,12 @@ def _auto_worktree_matches(config: dict, repo_git_dir: str) -> bool:
     return False
 
 
-def _prepare_auto_worktree(env, request, path, record, config, args) -> tuple[bool, str]:
+def _prepare_auto_worktree(env, request, path, record, plan, config, args) -> tuple[bool, str]:
     """Synchronously create a managed worktree when another active write task occupies the same checkout.
 
-    Runs in ``self.opening`` (serialized, outside ``LOCK``, under ``track_intent``). Returns ``(True, '')`` when no
-    worktree is needed or one was created and persisted into ``record['plan']``; returns ``(False, refusal_text)``
-    when the active cap is exceeded or git checkout fails (never falling back to an occupied checkout)."""
-    plan = record["plan"]
+    Runs in ``self.opening`` (serialized, outside ``LOCK``, under ``track_intent``) *before* ``record['plan']`` is
+    persisted, so any crash or OSError during isolation never leaves a runnable direct ``plan`` on disk for replay.
+    Pre-existing target directories or branches are never deleted on conflict or failure."""
     if (plan.get("worktree") or plan.get("run_mode") != "direct" or plan.get("device")
             or plan.get("worktree_wanted") or not plan.get("start")
             or args.get("readonly") is True or plan.get("read_only") is True):
@@ -148,22 +148,50 @@ def _prepare_auto_worktree(env, request, path, record, config, args) -> tuple[bo
     try:
         base_commit, resolved_ref, dirty_source = resolve_worktree_base(
             Path(top), base_ref, timeout=min(30, AUTO_WORKTREE_GIT_TIMEOUT))
-        wt_plan = plan_topic_worktree(
-            Path(workdir), request_token(request), base_commit=base_commit, suffix=secrets.token_hex(2))
     except ValueError as exc:
         return False, f"工作区「{plan['workspace']}」原目录正被占用，自动创建独立 worktree 准备失败（不会回退原目录）：{exc}"
 
+    wt_plan = None
+    conflict_detail = ""
+    for _ in range(3):
+        try:
+            candidate = plan_topic_worktree(
+                Path(workdir), request_token(request), base_commit=base_commit, suffix=secrets.token_hex(2))
+            cand_dest = Path(candidate["dest"])
+            if cand_dest.exists() or cand_dest.is_symlink():
+                conflict_detail = f"目标 worktree 目录已存在：{cand_dest}"
+                continue
+            if worktree_branch_exists(Path(candidate["top"]), candidate["branch"], timeout=min(15, AUTO_WORKTREE_GIT_TIMEOUT)):
+                conflict_detail = f"目标 worktree 分支已存在：{candidate['branch']}"
+                continue
+            wt_plan = candidate
+            break
+        except ValueError as exc:
+            return False, f"工作区「{plan['workspace']}」原目录正被占用，自动创建独立 worktree 准备失败（不会回退原目录）：{exc}"
+    if wt_plan is None:
+        return False, (f"工作区「{plan['workspace']}」原目录正被占用，自动创建独立 worktree 冲突"
+                       f"（已保留既有现场，不会覆盖或回退原目录）：{conflict_detail}")
+
+    # Persist worktree_planned WITHOUT persisting runnable record['plan'] so crashes are tracked as orphans
+    # while replays can never fall back to the occupied direct workdir.
     record["worktree_planned"] = wt_plan
     save(path, record)
+    dest_path = Path(wt_plan["dest"])
     try:
         wt_dir, wt_branch = add_topic_worktree(wt_plan, timeout=AUTO_WORKTREE_GIT_TIMEOUT)
-    except ValueError as exc:
+    except WorktreeConflictError as exc:
+        # Target path or branch pre-existed: never delete it and never register it as our orphan.
+        record.pop("worktree_planned", None)
+        save(path, record)
+        return False, (f"工作区「{plan['workspace']}」原目录正被占用，自动创建独立 worktree 冲突"
+                       f"（已保留既有现场，不会覆盖或回退原目录）：{exc}")
+    except (ValueError, OSError) as exc:
+        # Only remove dest/branch confirmed absent right before add_topic_worktree started.
         remove_topic_worktree(wt_plan["top"], wt_plan["dest"], wt_plan["branch"], force=True,
-                              timeout=AUTO_WORKTREE_GIT_TIMEOUT)
-        left = Path(wt_plan["dest"]).exists()
+                              remove_dest=True, remove_branch=True, timeout=AUTO_WORKTREE_GIT_TIMEOUT)
+        left = dest_path.exists() or dest_path.is_symlink()
         if not left:  # Else keep worktree_planned so daily inventory lists the leftover directory as an orphan.
             record.pop("worktree_planned", None)
-        record.pop("plan", None)
         save(path, record)
         cleaned = f"残留目录 {wt_plan['dest']} 未清干净" if left else "已清理残留"
         return False, f"工作区「{plan['workspace']}」原目录正被占用，自动创建独立 worktree 失败（{cleaned}，不会回退原目录）：{exc}"
@@ -183,7 +211,6 @@ def _prepare_auto_worktree(env, request, path, record, config, args) -> tuple[bo
     }
     if dirty_source:
         plan["dirty_source"] = True
-    save(path, record)
     return True, ""
 
 
@@ -650,20 +677,36 @@ def topic_start(env, request):
                 # runs in 原目录 only: with 独立 worktree in the settings the owner's click on the launch card starts it there.
                 plan["start"] = plan["run_mode"] == "direct" and not plan.get("worktree_wanted")
                 # No read-only first turn any more (T956); a plan saved with ``read_only`` by an older release keeps it.
-                record = {"request": request.id, "job_key": request.job_key, "chat_id": chat, "title": title,
-                          "why": why, "plan": plan, "at": time.time(), "sequence": 0}
-                save(path, record)
+                record = {**record, "request": request.id, "job_key": request.job_key, "chat_id": chat, "title": title,
+                          "why": why, "at": record.get("at") or time.time(), "sequence": record.get("sequence") or 0}
                 if _auto_worktree_raw():
                     app_for_cfg = env.topics.apps.get(plan["harness"])
                     fallback_dir = (getattr(getattr(getattr(app_for_cfg, "harness", None), "context", None),
                                             "default_workdir", None) or Path(env.state_dir))
                     ws_cfg = load_config(Path(env.state_dir), fallback_dir)
-                    wt_ok, wt_err = _prepare_auto_worktree(env, request, path, record, ws_cfg, args)
+                    wt_ok, wt_err = _prepare_auto_worktree(env, request, path, record, plan, ws_cfg, args)
                     if not wt_ok:
-                        record.pop("plan", None)
-                        save(path, record)
                         start_intent.abort()
                         return reply(False, wt_err)
+                # Persist runnable plan only after isolation preparation succeeds (or is confirmed unnecessary).
+                record["plan"] = plan
+                save(path, record)
+            elif (not record.get("root_message_id") and not record.get("topic_id")
+                  and _auto_worktree_raw() and isinstance(record.get("plan"), dict)
+                  and record["plan"].get("run_mode") == "direct" and record["plan"].get("start")):
+                # Defense-in-depth for any legacy/incomplete pre-card record replayed before opening.
+                plan = record["plan"]
+                app_for_cfg = env.topics.apps.get(plan["harness"])
+                fallback_dir = (getattr(getattr(getattr(app_for_cfg, "harness", None), "context", None),
+                                        "default_workdir", None) or Path(env.state_dir))
+                ws_cfg = load_config(Path(env.state_dir), fallback_dir)
+                wt_ok, wt_err = _prepare_auto_worktree(env, request, path, record, plan, ws_cfg, args)
+                if not wt_ok:
+                    record.pop("plan", None)
+                    save(path, record)
+                    start_intent.abort()
+                    return reply(False, wt_err)
+                save(path, record)
             answer = _open(env, request, path, record, chat, prompt, args, intent=start_intent)
             if not start_intent.settled:
                 start_intent.commit()

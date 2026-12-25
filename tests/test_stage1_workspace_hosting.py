@@ -940,6 +940,152 @@ class T520BlockerAndBlindspotRegressionTest(_Stage1UnifiedCase):
         self.assertEqual(gone_after["state"], projects.CANCELLED)
         self.assertEqual(gone_after["threads"], [])
 
+    def test_t159_b1_preexisting_dest_and_branch_are_never_deleted_on_conflict(self):
+        from covey.core.workspaces import WorktreeConflictError, worktree_branch_exists
+
+        # Pre-create both a user directory with valuable data and a local branch with the colliding name.
+        existing_dest = self.wt_root / "preexisting-dir"
+        existing_dest.mkdir(parents=True, exist_ok=True)
+        precious = existing_dest / "precious.txt"
+        precious.write_text("DO NOT DELETE\n", encoding="utf-8")
+        existing_branch = "bridge/preexisting-branch"
+        _git(self.repo, "branch", existing_branch, self.main_sha)
+
+        colliding_plan = {
+            "top": str(self.repo), "dest": str(existing_dest),
+            "branch": existing_branch, "subdir": ".", "base_commit": self.main_sha,
+        }
+        with self.assertRaises(WorktreeConflictError):
+            add_topic_worktree(colliding_plan, timeout=30)
+        self.assertTrue(precious.exists() and precious.read_text(encoding="utf-8") == "DO NOT DELETE\n")
+        self.assertTrue(worktree_branch_exists(self.repo, existing_branch))
+
+        os.environ["COVEY_AUTO_WORKTREE"] = "1"
+        busy_tid = "a" * 31 + "1"
+        write_json(topic_file(self.state, busy_tid), {"topic_id": busy_tid, "chat_id": CHAT, "workdir": str(self.repo)})
+        upsert_job_record(self.state, "job-busy-b1", job_id=601, topic_id=busy_tid, chat_id=CHAT,
+                          status="running", workdir=str(self.repo), kind="chat")
+
+        req = SimpleNamespace(id="req-b1-conflict", job_key="jk-b1", args={
+            "title": "撞名不误删", "prompt": "改代码", "workspace": "repo", "why": "test",
+        })
+        default_app = self.app.topics.apps[self.app.topics.default]
+        with mock.patch("covey.app.butler_topics.plan_topic_worktree", return_value=colliding_plan), \
+             mock.patch.object(default_app.submission, "enqueue_chat_job") as spy:
+            ans = butler_topics.topic_start(self.env, req)
+        self.assertFalse(ans["ok"])
+        self.assertTrue(precious.exists() and precious.read_text(encoding="utf-8") == "DO NOT DELETE\n")
+        self.assertTrue(worktree_branch_exists(self.repo, existing_branch))
+        spy.assert_not_called()
+
+    def test_t159_b2_mkdir_oserror_and_replay_never_fall_back_to_occupied_direct_dir(self):
+        os.environ["COVEY_AUTO_WORKTREE"] = "1"
+        busy_tid = "a" * 31 + "2"
+        write_json(topic_file(self.state, busy_tid), {"topic_id": busy_tid, "chat_id": CHAT, "workdir": str(self.repo)})
+        upsert_job_record(self.state, "job-busy-b2", job_id=602, topic_id=busy_tid, chat_id=CHAT,
+                          status="running", workdir=str(self.repo), kind="chat")
+
+        # Make worktree_root a regular file so dest.parent.mkdir(...) genuinely raises FileExistsError (OSError).
+        bad_root = self.base / "not-a-directory"
+        bad_root.write_text("file blocking mkdir\n", encoding="utf-8")
+
+        req = SimpleNamespace(id="req-b2-replay", job_key="jk-b2", args={
+            "title": "mkdir失败重放", "prompt": "改代码", "workspace": "repo", "why": "test",
+        })
+        default_app = self.app.topics.apps[self.app.topics.default]
+        with mock.patch("covey.core.workspaces.worktree_root", return_value=bad_root), \
+             mock.patch.object(default_app.submission, "enqueue_chat_job") as spy:
+            first = butler_topics.topic_start(self.env, req)
+            self.assertFalse(first["ok"])
+            self.assertIn("不会回退原目录", first["text"])
+            # Replay the exact same request: MUST NOT bypass isolation and start in the occupied direct checkout.
+            replay = butler_topics.topic_start(self.env, req)
+            self.assertFalse(replay["ok"])
+            self.assertIn("不会回退原目录", replay["text"])
+            spy.assert_not_called()
+
+    def test_t159_b3_merge_resumes_half_moved_member_into_kept_without_losing_membership(self):
+        from covey.app import project_loop
+
+        kept = projects.new_record(chat_id=CHAT, name="保留目标", goal="目标1", workspace="repo")
+        kept, _ = projects.create(self.state, kept)
+        gone = projects.new_record(chat_id=CHAT, name="半途中断源专项", goal="目标2", workspace="repo")
+        gone, _ = projects.create(self.state, gone)
+        tid = "a" * 31 + "3"
+        write_json(topic_file(self.state, tid), {"topic_id": tid, "chat_id": CHAT, "workspace_name": "repo"})
+        set_topic_project(self.state, tid, gone["id"], projects.MEMBER)
+        projects.add_member(self.state, gone["id"], tid)
+        projects.update(self.state, gone["id"], lambda d: d.update({
+            project_loop.COUNCIL_HELD: [{"topic": tid, "key": "job-mc-b3", "council_id": "mc-b3"}],
+        }))
+
+        applier = Applier(self.env.runtime, self.env.messenger, self.env.voice, self.env)
+        ctx = SimpleNamespace(state_dir=self.state, profile=self.env.profile)
+        proposal = {"id": "p-merge-b3", "kind": "merge", "project": kept["id"], "projects": [kept["id"], gone["id"]]}
+
+        # Interrupt the first merge right after topic.json switches to kept, before kept.threads is written.
+        real_add = projects.add_member
+        calls = {"n": 0}
+
+        def fail_once(state_dir, pid, topic, **kw):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise OSError("simulated crash mid-merge")
+            return real_add(state_dir, pid, topic, **kw)
+
+        with mock.patch("covey.core.projects.add_member", side_effect=fail_once):
+            with self.assertRaises(OSError):
+                applier.apply(ctx, CHAT, proposal)
+
+        # Confirm half-moved state: topic.json points to kept, but neither kept.threads nor gone.threads finished.
+        self.assertEqual(projects.topic_project(self.state, tid).id, kept["id"])
+        self.assertNotIn(tid, projects.read_record(self.state, kept["id"])["threads"])
+        self.assertIn(tid, projects.read_record(self.state, gone["id"])["threads"])
+
+        # Retrying merge must resume via move_topic instead of dropping tid as stale.
+        ok, words = applier.apply(ctx, CHAT, proposal)
+        self.assertTrue(ok, words)
+        kept_after = projects.read_record(self.state, kept["id"])
+        gone_after = projects.read_record(self.state, gone["id"])
+        self.assertIn(tid, kept_after["threads"])
+        self.assertEqual([r["key"] for r in kept_after.get(project_loop.COUNCIL_HELD) or ()], ["job-mc-b3"])
+        self.assertEqual(gone_after["threads"], [])
+        self.assertEqual(gone_after["state"], projects.CANCELLED)
+
+    def test_t159_b4_active_writers_and_managed_worktrees_not_masked_by_100_waiting_records(self):
+        other_repo, _ = _init_repo(self.base / "other-noise-repo", branch="main")
+        wt_plan = plan_topic_worktree(self.repo, "b" * 16, root=self.wt_root, base_commit=self.main_sha, suffix="b4wt")
+        wt_dir, wt_branch = add_topic_worktree(wt_plan, timeout=30)
+
+        # Target repo has an older running write task on main checkout and one on a managed worktree.
+        main_tid = "b" * 31 + "1"
+        wt_tid = "b" * 31 + "2"
+        write_json(topic_file(self.state, main_tid), {"topic_id": main_tid, "chat_id": CHAT, "workdir": str(self.repo)})
+        write_json(topic_file(self.state, wt_tid), {
+            "topic_id": wt_tid, "chat_id": CHAT, "workdir": str(wt_dir),
+            "worktree": {"managed": True, "top": str(self.repo), "dest": wt_plan["dest"], "branch": wt_branch},
+        })
+        now = time.time()
+        old_iso = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(now - 600))
+        new_iso = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(now - 5))
+        upsert_job_record(self.state, "job-target-main", job_id=10, topic_id=main_tid, chat_id=CHAT,
+                          status="running", workdir=str(self.repo), kind="chat", updated_at=old_iso)
+        upsert_job_record(self.state, "job-target-wt", job_id=11, topic_id=wt_tid, chat_id=CHAT,
+                          status="running", workdir=str(wt_dir), kind="chat", updated_at=old_iso)
+
+        # Flood another directory with 110 newer waiting_user records (> old [:SEEN * 2] = 100 cutoff).
+        for idx in range(110):
+            ntid = f"c{idx:031x}"
+            write_json(topic_file(self.state, ntid), {"topic_id": ntid, "chat_id": CHAT, "workdir": str(other_repo)})
+            upsert_job_record(self.state, f"job-noise-{idx:03d}", job_id=1000 + idx, topic_id=ntid, chat_id=CHAT,
+                              status="waiting_user", workdir=str(other_repo), kind="chat", updated_at=new_iso)
+
+        repo_git, main_top = repo_peers.repo_location(self.repo)
+        writers = repo_peers.active_checkout_writers(self.state, main_top, now=now)
+        managed = repo_peers.active_managed_worktrees(self.state, repo_git, now=now)
+        self.assertEqual([w["topic_id"] for w in writers], [main_tid])
+        self.assertEqual([m["topic_id"] for m in managed], [wt_tid])
+
 
 if __name__ == "__main__":
     unittest.main()
