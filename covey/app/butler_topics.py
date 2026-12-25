@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import dataclasses
 import re
+import secrets
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -42,7 +43,7 @@ from covey.app.butler_model_choice import resolve
 from covey.app.launch_models import available_models
 from covey.cards.topic_card import topic_card
 from covey.app.relay_targets import butler_job_owner_message
-from covey.core import criteria, devices, butler, butler_settings, dispatch_records, lead_only, model_health, placement, projects, topic_first
+from covey.core import criteria, devices, env as cenv, butler, butler_settings, dispatch_records, lead_only, model_health, placement, projects, topic_first
 from covey.core.attachments import attachment_block
 from covey.feishu.transport import is_ambiguous_failure, last_failure, set_failure
 from covey.core.card_sequence import file_card, reserve
@@ -58,9 +59,130 @@ from covey.core.history_storage import append_history
 from covey.core.steer import SteerRefused, SteerUncertain
 from covey.core.topics import (claim_area_root, load_topic, message_topic, read_topic, remember_topic_message,
                                topic_label, retired_topic, topic_file, topic_files, topic_title, workspace_locked)
-from covey.core.workspaces import RUN_MODES, load_config, topic_context, touch_workspace
+from covey.core.workspaces import (RUN_MODES, add_topic_worktree, load_config, plan_topic_worktree,
+                                   remove_topic_worktree, resolve_worktree_base, topic_context, touch_workspace)
 
 NO_CHAT = "还不知道主人和机器人的私聊（主人还没在私聊里发过消息），没有执行。"
+AUTO_WORKTREE_ENV = "COVEY_AUTO_WORKTREE"
+AUTO_WORKTREE_MAX_ENV = "COVEY_AUTO_WORKTREE_MAX"
+AUTO_WORKTREE_DEFAULT_MAX = 8
+AUTO_WORKTREE_GIT_TIMEOUT = 60
+
+
+def _auto_worktree_raw() -> str:
+    return str(cenv.get(AUTO_WORKTREE_ENV, "") or "").strip()
+
+
+def _auto_worktree_max() -> int:
+    raw = str(cenv.get(AUTO_WORKTREE_MAX_ENV, "") or "").strip()
+    if not raw:
+        return AUTO_WORKTREE_DEFAULT_MAX
+    try:
+        value = int(raw)
+        return value if value > 0 else AUTO_WORKTREE_DEFAULT_MAX
+    except ValueError:
+        return AUTO_WORKTREE_DEFAULT_MAX
+
+
+def _auto_worktree_matches(config: dict, repo_git_dir: str) -> bool:
+    """Whether ``COVEY_AUTO_WORKTREE`` enables automatic worktrees for ``repo_git_dir`` (matched by real Git root)."""
+    raw = _auto_worktree_raw()
+    if not raw or raw.lower() in ("0", "off", "false", "no"):
+        return False
+    if raw.lower() in ("1", "true", "on", "all", "*"):
+        return True
+    target = str(Path(repo_git_dir).resolve())
+    workspaces = config.get("workspaces") if isinstance(config, dict) else {}
+    for token in re.split(r"[\s,，;；]+", raw):
+        item = token.strip()
+        if not item:
+            continue
+        candidate = workspaces.get(item, item) if isinstance(workspaces, dict) else item
+        if devices.is_device_value(candidate):
+            continue
+        try:
+            resolved = str(Path(candidate).expanduser().resolve())
+        except OSError:
+            continue
+        item_repo, _ = repo_peers.repo_location(resolved)
+        if item_repo and str(Path(item_repo).resolve()) == target:
+            return True
+    return False
+
+
+def _prepare_auto_worktree(env, request, path, record, config, args) -> tuple[bool, str]:
+    """Synchronously create a managed worktree when another active write task occupies the same checkout.
+
+    Runs in ``self.opening`` (serialized, outside ``LOCK``, under ``track_intent``). Returns ``(True, '')`` when no
+    worktree is needed or one was created and persisted into ``record['plan']``; returns ``(False, refusal_text)``
+    when the active cap is exceeded or git checkout fails (never falling back to an occupied checkout)."""
+    plan = record["plan"]
+    if (plan.get("worktree") or plan.get("run_mode") != "direct" or plan.get("device")
+            or plan.get("worktree_wanted") or not plan.get("start")
+            or args.get("readonly") is True or plan.get("read_only") is True):
+        return True, ""
+    if not _auto_worktree_raw():
+        return True, ""
+    workdir = str(plan.get("workdir") or "")
+    from covey.app.launch import check_execution_target
+    try:
+        check_execution_target(workdir, plan["harness"], "worktree")
+    except ValueError:
+        return True, ""
+    repo, top = repo_peers.repo_location(workdir)
+    if not repo or not top or not _auto_worktree_matches(config, repo):
+        return True, ""
+    writers = repo_peers.active_checkout_writers(env.state_dir, top)
+    if not writers:
+        return True, ""
+
+    max_active = _auto_worktree_max()
+    active_wts = repo_peers.active_managed_worktrees(env.state_dir, repo)
+    if len(active_wts) >= max_active:
+        busy_names = "、".join(item["named"] for item in writers[:3])
+        return False, (f"工作区「{plan['workspace']}」的原目录正被 {busy_names} 占用，"
+                       f"且同仓库已有 {len(active_wts)} 个活跃托管 worktree（上限 {max_active}），"
+                       f"已拒绝开新话题（不会回退到被占用的原目录）。请等现有话题收尾后再开。")
+
+    base_ref = arg_text(args.get("base_ref"), 120)
+    try:
+        base_commit, resolved_ref, dirty_source = resolve_worktree_base(
+            Path(top), base_ref, timeout=min(30, AUTO_WORKTREE_GIT_TIMEOUT))
+        wt_plan = plan_topic_worktree(
+            Path(workdir), request_token(request), base_commit=base_commit, suffix=secrets.token_hex(2))
+    except ValueError as exc:
+        return False, f"工作区「{plan['workspace']}」原目录正被占用，自动创建独立 worktree 准备失败（不会回退原目录）：{exc}"
+
+    record["worktree_planned"] = wt_plan
+    save(path, record)
+    try:
+        wt_dir, wt_branch = add_topic_worktree(wt_plan, timeout=AUTO_WORKTREE_GIT_TIMEOUT)
+    except ValueError as exc:
+        remove_topic_worktree(wt_plan["top"], wt_plan["dest"], wt_plan["branch"], force=True,
+                              timeout=AUTO_WORKTREE_GIT_TIMEOUT)
+        record.pop("worktree_planned", None)
+        record.pop("plan", None)
+        save(path, record)
+        return False, f"工作区「{plan['workspace']}」原目录正被占用，自动创建独立 worktree 失败（已清理残留，不会回退原目录）：{exc}"
+
+    plan["workdir"] = str(wt_dir)
+    plan["run_mode"] = "worktree"
+    plan["start"] = True
+    plan["auto_worktree"] = True
+    plan["worktree"] = {
+        "managed": True,
+        "top": wt_plan["top"],
+        "dest": wt_plan["dest"],
+        "branch": wt_branch,
+        "base_commit": base_commit,
+        "base_ref": resolved_ref,
+        "created_at": round(time.time(), 3),
+    }
+    if dirty_source:
+        plan["dirty_source"] = True
+    record.pop("worktree_planned", None)
+    save(path, record)
+    return True, ""
 
 
 def lead_of(env, request):
@@ -408,9 +530,10 @@ def plan_start(env, args, settings, *, ask=False, probe=None):
     config = load_config(Path(env.state_dir), base.default_workdir)
     scheduled = args.get("_scheduled") is True
     # Ignore a stale topic_defaults.workspace that was later removed from workspace-config.json.
+    # Priority: explicit arg (or inherited project workspace) > global topic_defaults.workspace > config default.
     default_ws = defaults.workspace if defaults.workspace in config["workspaces"] else ""
-    workspace = (arg_text(args.get("workspace")) or default_ws) if scheduled else (
-        default_ws or arg_text(args.get("workspace")))
+    explicit_ws = arg_text(args.get("workspace"))
+    workspace = explicit_ws or default_ws or config["default"]
     if workspace not in config["workspaces"]:
         return f"没有登记工作区「{workspace}」，可选：{'、'.join(config['workspaces'])}。"
     value, binding, device = config["workspaces"][workspace], None, None
@@ -528,6 +651,17 @@ def topic_start(env, request):
                 record = {"request": request.id, "job_key": request.job_key, "chat_id": chat, "title": title,
                           "why": why, "plan": plan, "at": time.time(), "sequence": 0}
                 save(path, record)
+                if _auto_worktree_raw():
+                    app_for_cfg = env.topics.apps.get(plan["harness"])
+                    fallback_dir = (getattr(getattr(getattr(app_for_cfg, "harness", None), "context", None),
+                                            "default_workdir", None) or Path(env.state_dir))
+                    ws_cfg = load_config(Path(env.state_dir), fallback_dir)
+                    wt_ok, wt_err = _prepare_auto_worktree(env, request, path, record, ws_cfg, args)
+                    if not wt_ok:
+                        record.pop("plan", None)
+                        save(path, record)
+                        start_intent.abort()
+                        return reply(False, wt_err)
             answer = _open(env, request, path, record, chat, prompt, args, intent=start_intent)
             if not start_intent.settled:
                 start_intent.commit()
@@ -675,6 +809,13 @@ def _open(env, request, path, record, chat, prompt, args, *, intent=None):
             + ("（设备上的工作区只能用原目录运行，设置里的独立 worktree 用不了，启动卡预选了原目录）"
                if plan.get("worktree_wanted") else "")
             + ("（确认启动后将自动拉起多模型讨论室）" if council_deferred else ""))
+    if plan.get("auto_worktree") and isinstance(plan.get("worktree"), dict):
+        wt = plan["worktree"]
+        short_base = str(wt.get("base_commit") or "")[:8]
+        ref_label = wt.get("base_ref") or short_base or "主干"
+        text += f"（同目录有并发写任务，已自动建独立 worktree：分支 {wt.get('branch')}，基于 {ref_label}）"
+        if plan.get("dirty_source"):
+            text += "。注意：源目录存在未提交改动，未带入该 worktree"
     text += f"。可能重复：{'、'.join(twins)} 也在同一个仓库做相近的事（照开，没拦）" if twins else ""
     fb = plan.get("fallback_from")
     if isinstance(fb, dict) and fb.get("model"):
@@ -767,6 +908,8 @@ def bind_topic(env, app, request, path, record, args, event, config, kind="main"
                     data["work_mode"] = plan["work_mode"]
                 if plan["redaction"]:
                     data[REDACTION_KEY] = True
+                if isinstance(plan.get("worktree"), dict):
+                    data["worktree"] = dict(plan["worktree"])
             else:
                 data["origin"]["launch"] = launch_draft(plan)
             write_json(target.history_path.parent / "topic.json", data, ensure_ascii=False, indent=2)
@@ -792,7 +935,14 @@ def _enqueue(env, app, request, record, chat, prompt, event, token, label) -> bo
     owner, items = handed(env, request, ctx)
     content = butler_handoff.shown(owner, prompt, items)
     read_only = record["plan"].get("read_only") is True
-    sent = butler_handoff.handoff_prompt(butler_handoff.START, label=label, title=record["title"], task=prompt, owner=owner,
+    task_prompt = prompt
+    if record["plan"].get("dirty_source") and isinstance(record["plan"].get("worktree"), dict):
+        wt = record["plan"]["worktree"]
+        short_base = str(wt.get("base_commit") or "")[:8]
+        ref_label = wt.get("base_ref") or short_base or "主干"
+        task_prompt = (f"注：源目录存在未提交改动；本话题运行在自动创建的独立 worktree（分支 {wt.get('branch')}，"
+                       f"基于 {ref_label} {short_base}），未带入源目录未提交改动。\n\n{prompt}")
+    sent = butler_handoff.handoff_prompt(butler_handoff.START, label=label, title=record["title"], task=task_prompt, owner=owner,
                                        items=items, read_only=read_only)
     append_history(ctx.history_path, "user", content, {"message_id": mid})
     return app.submission.enqueue_chat_job(ctx, content, chat, mid, prompt_content=sent, title=record["title"],

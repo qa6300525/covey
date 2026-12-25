@@ -100,7 +100,7 @@ def record_path(state_dir, project_id) -> Path:
     return keyed_json_path(state_dir, FOLDER, project_id)
 
 
-def new_record(*, chat_id, name, goal="", project_id=None, origin=None, now=None, lane="") -> dict:
+def new_record(*, chat_id, name, goal="", project_id=None, origin=None, now=None, lane="", workspace="") -> dict:
     """A fresh active record of a project in ``chat_id``. ``origin`` says how it began (a mapping, e.g. the dispatch card
     it grew from); ``steps`` is for the upgrade to tick off what it has done (idempotence), ``card`` for the project's
     card (sequence continues across writes, core/card_sequence.py)."""
@@ -122,7 +122,46 @@ def new_record(*, chat_id, name, goal="", project_id=None, origin=None, now=None
     norm_lane = lanes.normalize(lane)
     if norm_lane:
         record["lane"] = norm_lane
+    norm_ws = " ".join(str(workspace or "").split())[:80]
+    if norm_ws:
+        record["workspace"] = norm_ws
     return record
+
+
+def default_workspace(state_dir, record) -> str:
+    """Default workspace name for ``record``: explicit ``record['workspace']`` > origin topic's ``workspace_name`` >
+    ``origin['workspace']``; '' when none is set."""
+    if not isinstance(record, dict):
+        return ""
+    explicit = str(record.get("workspace") or "").strip()
+    if explicit:
+        return explicit
+    origin = record.get("origin") if isinstance(record.get("origin"), dict) else {}
+    topic_id = str(origin.get("topic_id") or "").strip()
+    if topic_id and TOPIC_RE.fullmatch(topic_id):
+        source = read_object(Path(state_dir) / "topics" / topic_id / "topic.json")
+        source_ws = str(source.get("workspace_name") or "").strip()
+        if source_ws:
+            return source_ws
+    return str(origin.get("workspace") or "").strip()
+
+
+def member_workspaces(state_dir, record) -> list[str]:
+    """Distinct workspace names used by ``record``'s member topics (live from ``topic.json``, ordered by frequency desc)."""
+    if not isinstance(record, dict):
+        return []
+    counts: dict[str, int] = {}
+    order: list[str] = []
+    for topic_id in record.get("threads") or ():
+        if not isinstance(topic_id, str) or not TOPIC_RE.fullmatch(topic_id):
+            continue
+        ws = str(read_object(Path(state_dir) / "topics" / topic_id / "topic.json").get("workspace_name") or "").strip()
+        if not ws:
+            continue
+        if ws not in counts:
+            order.append(ws)
+        counts[ws] = counts.get(ws, 0) + 1
+    return sorted(order, key=lambda name: (-counts[name], order.index(name)))
 
 
 def state_of(record) -> str:

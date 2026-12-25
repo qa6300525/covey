@@ -21,7 +21,7 @@ from covey.core.jobs import (FINISHED_UNREAD_FIELDS, job_file, read_job_record, 
 from covey.core.locks import LOCK, remove_unused_lock, shared_file_lock
 from covey.core.maintenance_report import mib, stale_lines, tree_bytes
 from covey.core.process import open_paths_under
-from covey.core import project_library, project_memory
+from covey.core import env as cenv, project_library, project_memory, workspaces
 from covey.core.projects import CANCELLED, DONE, valid_id
 from covey.core.proxy import BATCH_TRANSITIONS
 from covey.core.run_dir import ACKS, DONE as RUN_DONE, EXIT, HANDOFF, INBOX, LOG, REPLIES, REQUESTS, RUNNER, RUNS, WAKE, read_exit, runner_alive, runner_info
@@ -814,16 +814,57 @@ class Stale(Rule):
         return lines
 
 
+WORKTREE_PRUNE_ENV = "COVEY_WORKTREE_PRUNE"
+WORKTREE_IDLE_DAYS = 7
+
+
+def worktree_prune_mode() -> str:
+    """Mode of managed worktree maintenance (default ``dry-run``; Stage 1 strictly lists without deleting)."""
+    return str(cenv.get(WORKTREE_PRUNE_ENV, "dry-run") or "dry-run").strip().lower()
+
+
+class Worktrees(Rule):
+    """Read-only inventory of Bridge-managed worktrees (``managed: true``) that satisfy all 6 reclaim conditions,
+    plus orphan planned directories. Stage 1 strictly reports without deleting files or branches; runs outside LOCK."""
+    keys = ("reclaimable_worktrees", "orphan_worktrees")
+    days = WORKTREE_IDLE_DAYS
+
+    def select(self, run):
+        if worktree_prune_mode() in ("0", "off", "false"):
+            return [], []
+        found = workspaces.inspect_managed_worktrees(run.state, idle_days=self.days, now=run.now)
+        return found["reclaimable"], found["orphans"]
+
+    def apply(self, run, plan):
+        # Stage 1 intentionally performs read-only listing only; disk deletion is not enabled yet.
+        return True
+
+    def report(self, out, plan):
+        mode = worktree_prune_mode()
+        reclaimable = plan.get("reclaimable_worktrees") or []
+        orphans = plan.get("orphan_worktrees") or []
+        if mode in ("0", "off", "false"):
+            return ["托管 worktree 巡检：已关闭（COVEY_WORKTREE_PRUNE=off）"]
+        lines = [f"托管 worktree 可回收清单（当前模式 {mode}，阶段 1 仅列清单不删盘，静默满 {self.days} 天且已合入主干、工作区干净）："
+                 f"可回收 {len(reclaimable)} 个，孤儿目录 {len(orphans)} 个"]
+        for item in reclaimable:
+            lines.append(f"  [可回收] {item.get('dest')}（分支 {item.get('branch') or '无'}；{item.get('reason') or ''}）")
+        for item in orphans:
+            lines.append(f"  [孤儿] {item.get('dest')}（记录 {item.get('record') or ''}；{item.get('reason') or ''}）")
+        return lines
+
+
 HISTORY, CHECKPOINTS, TRACES, SLIM_RECORDS = History(), Checkpoints(), Traces(), SlimRecords()
 TEMPORARY, RUNS_DIRS, PROXY_BATCHES, JOURNALS = Temporary(), Runs(), ProxyBatches(), Journals()
 LOCKS, DIFFS, BACKUPS, STALE = Locks(), Diffs(), Backups(), Stale()
 TRACK_SESSIONS, PROJECT_RECORDS, PATROL_RECORDS = TrackSessions(), ProjectRecords(), PatrolRecords()
 PROJECT_LIBRARIES, PROJECT_MEMORIES = ProjectLibraries(), ProjectMemories()
+WORKTREES = Worktrees()
 
 
 # Every rule, in the order of the plan's keys (then "backup", the run's own, named by maintain).
 RULES = (HISTORY, CHECKPOINTS, TRACES, SLIM_RECORDS, TEMPORARY, RUNS_DIRS, PROXY_BATCHES, LOCKS, DIFFS, BACKUPS, STALE,
-         JOURNALS, TRACK_SESSIONS, PROJECT_RECORDS, PROJECT_LIBRARIES, PROJECT_MEMORIES, PATROL_RECORDS)
+         JOURNALS, TRACK_SESSIONS, PROJECT_RECORDS, PROJECT_LIBRARIES, PROJECT_MEMORIES, PATROL_RECORDS, WORKTREES)
 
 
 class _NoJob(Rule):
@@ -836,7 +877,7 @@ class _NoJob(Rule):
 # The order the cleanup carries them out in. The steps under LOCK first; after _NoJob, outside LOCK: nothing a
 # job that starts now uses, and each item is checked again. Old backups go in maintain, stale records in close_stale.
 CLEANUP = (HISTORY, CHECKPOINTS, _NoJob(), TRACK_SESSIONS, TEMPORARY, RUNS_DIRS, PROXY_BATCHES, PROJECT_LIBRARIES, PROJECT_MEMORIES, PROJECT_RECORDS, PATROL_RECORDS, TRACES,
-           SLIM_RECORDS, JOURNALS, LOCKS, DIFFS)
+           SLIM_RECORDS, JOURNALS, LOCKS, DIFFS, WORKTREES)
 
 
 # The plan's keys of what a cleanup removed, in RULES' order: maintenance_loop logs how many of each.
@@ -844,4 +885,4 @@ REMOVALS = tuple(key for rule in RULES for key in rule.keys if key.startswith("r
 # The order --dry-run lists them in.
 DRY_RUN = (BACKUPS, HISTORY, CHECKPOINTS, TRACES, SLIM_RECORDS, TEMPORARY, TRACK_SESSIONS, PROXY_BATCHES, PROJECT_LIBRARIES,
            PROJECT_MEMORIES, PROJECT_RECORDS, PATROL_RECORDS,
-           RUNS_DIRS, LOCKS, DIFFS, STALE)
+           RUNS_DIRS, LOCKS, DIFFS, WORKTREES, STALE)

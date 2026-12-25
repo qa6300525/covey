@@ -573,6 +573,9 @@ python3 -B bin/covey_service.py set --state-dir "$STATE_DIR" \
 | `COVEY_WEB_SELFHOST_BIND` | `service/web_selfhost.py`（`bind_of`） | `0.0.0.0`：公网 HTTPS 监听的地址（IP；只在 IPv6 上听写 `::`；写不成 IP 按默认） | 否 |
 | `COVEY_WEB_SELFHOST_TLS_CERT`、`COVEY_WEB_SELFHOST_TLS_KEY` | `service/web_selfhost.py`（`own_tls`、`spec`） | 空：用网页进程生成的自签证书（`<数据根>/web/tls/`）。两个都写绝对路径（PEM 证书链和私钥）才用自己的证书，只给一个按没给；私钥权限要 600，体检只看权限、不读内容 | 否 |
 | `COVEY_PROJECT_TIDY` | `core/project_proposals.py`、`app/project_tidy.py`、`app/runs.py`、`core/butler.py`、`core/butler_tool_specs.py`、`app/web_sync.py`、`app/butler_panel.py` | 空或 `off`：关。`suggest`：只提议（能归进已有专项的直接归，新建要主人点）；`auto`：新建也直接做。`./install` 新装的服务写 `suggest`。见[整理专项](#整理专项) | 否 |
+| `COVEY_AUTO_WORKTREE` | `app/butler_topics.py`（`_auto_worktree_raw`、`_auto_worktree_matches`、`_prepare_auto_worktree`） | 空或 `0`/`off`：关，不自动建 worktree，保持原目录运行。`1`/`*` 对所有本机 Git 仓库开启，或填逗号分隔的工作区名/路径（按真实 Git 根匹配）：同物理检出目录已有活跃写任务时，开新写话题会在锁外同步创建托管独立 worktree 并直接开工，失败或超限时明确拒开、不回退被占用原目录 | 否 |
+| `COVEY_AUTO_WORKTREE_MAX` | `app/butler_topics.py`（`_auto_worktree_max`） | `8`：同一 Git 仓库下允许同时活跃的托管 worktree 上限（正整数，非法值按 8；只统计仍有活跃写任务的托管 worktree），达到上限且原目录被占用时拒开新话题 | 否 |
+| `COVEY_WORKTREE_PRUNE` | `core/maintenance_rules.py`（`worktree_prune_mode`、`Worktrees`，巡检逻辑在 `core/workspaces.py` `inspect_managed_worktrees`） | `dry-run`（默认）：每日维护与 `--dry-run` 在 `LOCK` 外只读巡检 `managed: true` 托管 worktree 与孤儿建树目录并输出可回收清单（阶段 1 仅列清单，不自动删盘）；`0`/`off` 关闭该项巡检 | 否 |
 | `COVEY_PROJECT_TIDY_MODEL` | `core/project_proposals.py`（`model`）、`app/project_sorter.py`（`ask`） | `sonnet`：补话题要点和整理判断用的 Claude Code 模型别名或 id；写错按默认 | 否 |
 | `COVEY_PROJECT_TIDY_DAYS` | `core/project_proposals.py`（`number`） | 7：整理看最近几天有过一轮的话题（专项里的话题不论多久都看） | 否 |
 | `COVEY_PROJECT_TIDY_AGE_DAYS` | `core/project_proposals.py`（`number`） | 3：话题开了这么多天后又有一轮结束，算一次实时时机（每个话题一次） | 否 |

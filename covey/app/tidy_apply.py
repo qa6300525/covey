@@ -29,20 +29,22 @@ class Applier:
 
     # Doing -------------------------------------------------------------------------------------------------------------
 
-    def create(self, ctx, chat, record, *, owner_named, name="", goal="") -> str:
+    def create(self, ctx, chat, record, *, owner_named, name="", goal="", from_project="") -> str:
         projects_ = getattr(self.env, "projects", None)
         if projects_ is None:
             return ""
         kwargs = dict(chat=chat, name=name or record.get("name"), goal=goal or record.get("goal") or "",
                       topics=record.get("topics") or (), key=record["id"], why=record.get("why") or "",
                       owner_named=owner_named)
-        if card_lanes.is_collecting():
-            try:
-                params = inspect.signature(projects_.gather).parameters
-                if "defer_card" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
-                    kwargs["defer_card"] = True
-            except (TypeError, ValueError):
-                pass
+        try:
+            params = inspect.signature(projects_.gather).parameters
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            if from_project and ("from_project" in params or has_var_kw):
+                kwargs["from_project"] = from_project
+            if card_lanes.is_collecting() and ("defer_card" in params or has_var_kw):
+                kwargs["defer_card"] = True
+        except (TypeError, ValueError):
+            pass
         return projects_.gather(**kwargs)
 
     def join(self, ctx, made, chat, *, by="tidy") -> bool:
@@ -78,7 +80,7 @@ class Applier:
 
     def apply(self, ctx, chat, record) -> tuple:
         """Do an accepted proposal: (ok, the line said)."""
-        from covey.app.project_members import join_topic, leave_topic
+        from covey.app.project_members import move_topic
 
         state, kind, pid = Path(ctx.state_dir), record["kind"], record.get("project") or ""
         current = projects.read_record(state, pid) if pid else {}
@@ -122,10 +124,10 @@ class Applier:
                 if not gone or gone.get("state") not in (projects.ACTIVE, projects.PAUSED):
                     continue
                 for topic in list(gone.get("threads") or ()):
-                    leave_topic(state, other, topic, went=into)
                     try:
-                        join_topic(state, kept, topic, why="从合并的专项转来")
-                    except ValueError:
+                        move_topic(state, other, kept, topic, why="从合并的专项转来", by="tidy",
+                                   log=self.runtime.log, went=into)
+                    except (ValueError, KeyError):
                         pass
                 project_end.end(state, other, projects.CANCELLED, projects.MERGED,
                                 topics=getattr(self.env, "topics", None), log=self.runtime.log)
@@ -141,14 +143,8 @@ class Applier:
             if not project_loop.make_room(state, self.runtime.log).ok:
                 return False, f"已经有 {projects.MAX_ACTIVE} 个专项在做，都还有事在做，没拆"
             name = str(record.get("name") or "")
-            moved = [topic for topic in movable if leave_topic(state, pid, topic, went=f"拆去了新专项「{name[:30]}」")]
-            made = self.create(ctx, chat, {**record, "topics": movable}, owner_named=False)
+            made = self.create(ctx, chat, {**record, "topics": movable}, owner_named=False, from_project=pid)
             if not made:
-                for topic in moved:
-                    try:
-                        join_topic(state, pid, topic, by="tidy", log=self.runtime.log)
-                    except (ValueError, KeyError, OSError):
-                        pass
                 return False, "没拆成"
             from covey.core import project_memory
             try:

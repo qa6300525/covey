@@ -331,8 +331,8 @@ class Projects:
         if (chosen["harness_id"], chosen["model"]) != (root.get("harness_id"), root.get("model")):
             data.pop("work_mode", None)  # The butler's model's own mode, if any: not the lead's model's.
         data.update(harness_id=chosen["harness_id"], model=chosen["model"], effort=chosen["effort"])
-        name = source.get("workspace_name") or origin.get("workspace") or root.get("workspace_name") or ""
-        workdir = source.get("workdir") or origin.get("workdir") or root.get("workdir") or ""
+        name = record.get("workspace") or source.get("workspace_name") or origin.get("workspace") or root.get("workspace_name") or ""
+        workdir = (origin.get("workdir") if record.get("workspace") else "") or source.get("workdir") or origin.get("workdir") or root.get("workdir") or ""
         if devices.is_device_value(workdir):
             # A workspace on a device is the project's topics' (project_lead.py device_workspace): the lead stays in the
             # butler's, where its tools are (core/harness.py DEVICE_OFF: bridge_tools).
@@ -468,12 +468,32 @@ class Projects:
         return True
 
     def step_members(self, record) -> bool:
-        """整理专项's 建专项 and a direct start with ``topics``: each topic it gathers is a member (``join_topic`` without its
-        receipt: the start receipt names them). Its topic.json and the record's threads only: a running turn goes on and a
-        question waiting for the owner stays his (app/triage.py routes a question when it is shown, not afterwards)."""
+        """整理专项's 建专项, branch splits and a direct start with ``topics``: each topic it gathers becomes a member.
+        When ``origin.from_project`` is set and a topic is still in that source project, moves it atomically via
+        ``move_topic(..., emit_joined=False)`` so a split never leaves a topic unassigned and never drops in-flight
+        receipts. Its topic.json and the record's threads only: a running turn goes on and a question waiting for the
+        owner stays his."""
+        from covey.app.project_members import move_topic
+
         state, pid = Path(self.env.state_dir), record["id"]
-        for topic in (record.get("origin") or {}).get("topics") or ():
+        origin = record.get("origin") or {}
+        from_pid = str(origin.get("from_project") or "")
+        kind = str(origin.get("kind") or "")
+        move_by = "lead" if kind == "branch" else "tidy"
+        move_why = str(origin.get("why") or f"拆去新专项「{cut(record.get('name'), 30)}」")
+        move_went = (f"分去新专项「{cut(record.get('name'), 30)}」" if kind == "branch"
+                     else f"拆去了新专项「{cut(record.get('name'), 30)}」")
+        for topic in origin.get("topics") or ():
             found = projects.topic_project(state, topic)
+            if found is not None and found.id == pid:
+                continue
+            if found is not None and from_pid and found.id == from_pid and from_pid != pid:
+                try:
+                    move_topic(state, from_pid, pid, topic, why=move_why, by=move_by,
+                               log=self.env.runtime.log, emit_joined=False, went=move_went)
+                except ValueError:
+                    pass
+                continue
             if found is not None and found.id != pid:
                 continue  # Another project's since it was proposed: left there.
             with topic_lock(topic_ctx(state, topic)):
@@ -481,7 +501,7 @@ class Projects:
             revisits.drop_for_project(state, topic, self.env.runtime.log)
             logged = projects.add_member(state, pid, topic).get("joins") or ()
             if not any(isinstance(item, dict) and item.get("topic") == topic for item in logged):
-                direct = (record.get("origin") or {}).get("kind") == "direct"
+                direct = kind == "direct"
                 projects.log_join(state, pid, topic, "start" if direct else "tidy", "主人建专项时说要收进来" if direct else "")
                 tidy = getattr(self.env, "tidy", None)
                 if direct and tidy is not None:
@@ -541,8 +561,8 @@ class Projects:
     def branch(self, request, source_pid: str, source_record: dict, args: dict) -> dict:
         """Split/branch an independent matter out of ``source_pid`` into a new project with seed memory."""
         from covey.app import butler_topics
-        from covey.app.project_members import leave_topic
         from covey.core import project_checklist, project_memory
+        from covey.core.workspaces import load_config
 
         env, state = self.env, Path(self.env.state_dir)
         chat = env.chat()
@@ -577,6 +597,25 @@ class Projects:
             if tid not in movable:
                 movable.append(tid)
 
+        src_origin = source_record.get("origin") if isinstance(source_record.get("origin"), dict) else {}
+        asked_ws = arg_text(args.get("workspace"), 80)
+        default_app = env.topics.apps.get(env.topics.default) if getattr(env, "topics", None) else None
+        fallback_dir = default_app.harness.context.default_workdir if default_app is not None else state
+        ws_config = load_config(state, fallback_dir)
+        if asked_ws:
+            if asked_ws not in ws_config["workspaces"]:
+                return reply(False, f"没有登记工作区「{asked_ws}」，可选：{'、'.join(ws_config['workspaces'])}。")
+            ws = asked_ws
+            raw_val = ws_config["workspaces"][ws]
+            wdir = raw_val if devices.is_device_value(raw_val) else str(Path(raw_val).expanduser().resolve())
+        else:
+            ws = projects.default_workspace(state, source_record)
+            if ws and ws in ws_config["workspaces"]:
+                raw_val = ws_config["workspaces"][ws]
+                wdir = raw_val if devices.is_device_value(raw_val) else str(Path(raw_val).expanduser().resolve())
+            else:
+                wdir = str(src_origin.get("workdir") or "")
+
         pid = project_id("branch", butler_opened.request_token(request))
         record = projects.read_record(state, pid)
         room = project_loop.Room(True, "", "")
@@ -585,16 +624,12 @@ class Projects:
             room = project_loop.make_room(state, env.runtime.log)
             if not room.ok:
                 return reply(False, room.words + "。这次没开出新专项。")
-            src_origin = source_record.get("origin") if isinstance(source_record.get("origin"), dict) else {}
-            ws = arg_text(args.get("workspace"), 80) or str(src_origin.get("workspace") or "")
-            wdir = str(src_origin.get("workdir") or "")
-            for tid in movable:
-                leave_topic(state, source_pid, tid, went=f"分去新专项「{title[:30]}」")
             made = projects.new_record(
                 chat_id=chat,
                 name=title,
                 goal=goal,
                 project_id=pid,
+                workspace=ws,
                 origin={
                     "kind": "branch",
                     "request": request.id,
@@ -677,11 +712,12 @@ class Projects:
             with _busy_lock:
                 _busy.discard(pid)
 
-    def gather(self, *, chat, name, goal, topics, key, why="", owner_named=False, defer_card=False) -> str:
-        """整理专项's 建专项: a project of the existing ``topics`` (GATHER_STEPS), named ``name``; its id, '' when MAX_ACTIVE
-        projects are on and none could be folded away for it (app/project_loop.py make_room). ``key`` (the proposal's id)
-        makes the id: the same click twice finds the same project. ``defer_card=True`` persists the project and its
-        local steps (lead, members, receipt) immediately and defers Feishu card creation via card_lanes.after_ack."""
+    def gather(self, *, chat, name, goal, topics, key, why="", owner_named=False, defer_card=False,
+               from_project="", workspace="") -> str:
+        """整理专项's 建专项 (and 拆专项 when ``from_project`` is set): a project of the existing ``topics`` (GATHER_STEPS),
+        named ``name``; its id, '' when MAX_ACTIVE projects are on and none could be folded away for it. ``key`` (the
+        proposal's id) makes the id: the same click twice finds the same project. ``defer_card=True`` persists the
+        project and its local steps (lead, members, receipt) immediately and defers Feishu card creation."""
         state = Path(self.env.state_dir)
         topics = [topic for topic in dict.fromkeys(topics) if isinstance(topic, str) and projects.TOPIC_RE.fullmatch(topic)]
         if not topics:
@@ -692,11 +728,15 @@ class Projects:
                 self.env.runtime.log(f"project gather skipped: {projects.MAX_ACTIVE} projects are on")
                 return ""
             source = read_object(topic_file(state, topics[0]))
+            ws_name = str(workspace or source.get("workspace_name") or "").strip()
+            origin = {"kind": "tidy", "proposal": key, "topic_id": topics[0],
+                      "topics": topics, "why": cut(why, 200),
+                      "workspace": ws_name,
+                      "workdir": source.get("workdir") or ""}
+            if from_project:
+                origin["from_project"] = str(from_project)
             made = projects.new_record(chat_id=chat, name=name or topic_title(state, topics[0]) or "专项", goal=goal,
-                                       project_id=pid, origin={"kind": "tidy", "proposal": key, "topic_id": topics[0],
-                                                               "topics": topics, "why": cut(why, 200),
-                                                               "workspace": source.get("workspace_name") or "",
-                                                               "workdir": source.get("workdir") or ""})
+                                       project_id=pid, workspace=ws_name, origin=origin)
             made["steps"] = {"record": round(time.time(), 3)}
             if owner_named:
                 made["name_by"] = "owner"  # 改个名再建: 整理专项 never renames it (core/project_proposals.py owner_named).
@@ -772,6 +812,7 @@ class Projects:
                     requested_lane = lanes.normalize(args.get("lane")) or (lanes.SIDE if lanes.enabled() else "")
                     made = projects.new_record(
                         chat_id=chat, name=title, goal=prompt, project_id=pid, lane=requested_lane,
+                        workspace=plan["workspace"],
                         origin={"kind": "direct", "request": request.id, "job_key": request.job_key, "workspace": plan["workspace"],
                                 "workdir": plan["workdir"], "why": arg_text(args.get("why"), 200), "text": words or prompt,
                                 **({"lead": lead} if lead else {})})
@@ -793,6 +834,7 @@ class Projects:
                 requested_lane = lanes.normalize(args.get("lane")) or (lanes.SIDE if lanes.enabled() else "")
                 made = projects.new_record(
                     chat_id=chat, name=title, goal=prompt, project_id=pid, lane=requested_lane,
+                    workspace=plan["workspace"],
                     origin={"kind": "direct", "request": request.id, "job_key": request.job_key, "workspace": plan["workspace"],
                             "workdir": plan["workdir"], "why": arg_text(args.get("why"), 200), "text": words or prompt,
                             **({"topics": joins} if joins else {}), **({"refused": refused} if refused else {}),

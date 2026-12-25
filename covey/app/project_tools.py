@@ -360,10 +360,17 @@ def project_topic_start(env, request):
     if req_err:
         return reply(False, req_err)
     args = {**request.args, "user_requested": request.args.get("user_requested") is True}
+    if not str(args.get("workspace") or "").strip():
+        inherited_ws = projects.default_workspace(state, record)
+        if inherited_ws:
+            args["workspace"] = inherited_ws
     answer = butler_topics.topic_start(env, dataclasses.replace(request, args=args))
     topic = answer.get("data", {}).get("topic_id")
     if topic:
-        projects.add_member(env.state_dir, pid, topic)  # Again for a request that ran before: once only.
+        # Guard against duplicate membership when a replayed request belongs to a topic that has since moved elsewhere.
+        current_owner = projects.topic_project(state, topic)
+        if current_owner is None or current_owner.id == pid:
+            projects.add_member(env.state_dir, pid, topic)  # Again for a request that ran before: once only.
         acted(env, pid, request, "start")
         if chosen_req is not None:
             project_lead.record_lead_request_dispatch(

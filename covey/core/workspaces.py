@@ -19,10 +19,12 @@ from covey.core.paths import component_dir, expand_user
 from covey.core.topics import bind_topic, context_for_topic, proxy_topic, read_topic, workspace_locked
 
 __all__ = ["LOCK", "RUN_MODES", "add_topic_worktree", "add_workspace", "bind_topic", "config_path", "default_context",
-           "directory_status", "load_config", "main", "missing_workspaces", "plan_topic_worktree", "proxy_topic", "read_topic",
-           "remove_workspaces", "resolve_binding", "resolve_selection", "set_default_workspace", "topic_context", "topic_lock",
-           "touch_workspace", "visible_workspaces", "workspace", "workspace_locked", "worktree_root"]
+           "directory_status", "inspect_managed_worktrees", "load_config", "main", "missing_workspaces",
+           "plan_topic_worktree", "proxy_topic", "read_topic", "remove_topic_worktree", "remove_workspaces",
+           "resolve_binding", "resolve_selection", "resolve_worktree_base", "set_default_workspace", "topic_context",
+           "topic_lock", "touch_workspace", "visible_workspaces", "workspace", "workspace_locked", "worktree_root"]
 RUN_MODES = {"direct": "原目录", "worktree": "独立 worktree"}
+AUTO_WORKTREE_TRUNK_CANDIDATES = ("origin/cmy/main", "origin/main", "main", "master", "HEAD")
 
 
 def worktree_root() -> Path:
@@ -40,7 +42,39 @@ def _git(*args, cwd, timeout=300):
     return proc.stdout.strip()
 
 
-def plan_topic_worktree(directory: Path, topic_id: str, root: Path | None = None) -> dict:
+def resolve_worktree_base(repo_dir: Path, base_ref: str = "", *, timeout: int = 30) -> tuple[str, str, bool]:
+    """Resolve ``(base_commit, resolved_ref, dirty_source)`` for creating a topic worktree.
+
+    When ``base_ref`` is given, resolves it strictly; otherwise tries trunk refs before falling back to ``HEAD``.
+    ``dirty_source`` is True when ``repo_dir`` has uncommitted tracked or untracked changes.
+    """
+    ref = str(base_ref or "").strip()
+    if ref:
+        try:
+            commit = _git("rev-parse", "--verify", f"{ref}^{{commit}}", cwd=repo_dir, timeout=timeout)
+            resolved_ref = ref
+        except ValueError as exc:
+            raise ValueError(f"找不到指定的建树起点「{ref}」：{exc}") from None
+    else:
+        commit, resolved_ref = "", ""
+        for candidate in AUTO_WORKTREE_TRUNK_CANDIDATES:
+            try:
+                commit = _git("rev-parse", "--verify", f"{candidate}^{{commit}}", cwd=repo_dir, timeout=timeout)
+                resolved_ref = candidate
+                break
+            except ValueError:
+                continue
+        if not commit:
+            raise ValueError("无法解析仓库建树起点提交")
+    try:
+        dirty = bool(_git("status", "--porcelain", cwd=repo_dir, timeout=min(timeout, 15)))
+    except ValueError:
+        dirty = False
+    return commit, resolved_ref, dirty
+
+
+def plan_topic_worktree(directory: Path, topic_id: str, root: Path | None = None, *,
+                        base_commit: str = "", suffix: str = "") -> dict:
     """Name a topic worktree without creating it; refuses a directory outside a git repository.
 
     Fast (one rev-parse), so a card callback can call it before the slow checkout.
@@ -50,24 +84,241 @@ def plan_topic_worktree(directory: Path, topic_id: str, root: Path | None = None
     except ValueError:
         raise ValueError("所选目录不在 git 仓库中，只能用原目录运行") from None
     stamp = time.strftime("%Y%m%d-%H%M%S")
-    return {"top": str(top), "branch": f"bridge/{stamp}-{topic_id[:8]}",
-            "dest": str((root or worktree_root()) / f"{top.name}-{stamp}-{topic_id[:8]}"),
+    tag = f"{stamp}-{topic_id[:8]}" + (f"-{suffix}" if suffix else "")
+    plan = {"top": str(top), "branch": f"bridge/{tag}",
+            "dest": str((root or worktree_root()) / f"{top.name}-{tag}"),
             "subdir": str(directory.resolve().relative_to(top))}
+    if base_commit:
+        plan["base_commit"] = str(base_commit).strip()
+    return plan
 
 
-def add_topic_worktree(plan: dict) -> tuple[Path, str]:
-    """Check out a new branch at HEAD in its own worktree; the selected subdirectory maps into it.
-
-    Uncommitted changes in the source checkout are not carried over. The NAS is
-    latency-bound per file, so the checkout writes files in parallel.
+def add_topic_worktree(plan: dict, *, timeout: int = 300) -> tuple[Path, str]:
+    """Check out a new branch at ``plan['base_commit']`` (or HEAD) in its own worktree; the selected subdirectory maps
+    into it. Uncommitted changes in the source checkout are not carried over. The NAS is latency-bound per file, so the
+    checkout writes files in parallel.
     """
     dest = Path(plan["dest"])
     dest.parent.mkdir(parents=True, exist_ok=True)
+    start_point = str(plan.get("base_commit") or "").strip() or "HEAD"
     try:
-        _git("-c", "checkout.workers=8", "worktree", "add", "-b", plan["branch"], str(dest), "HEAD", cwd=plan["top"])
+        _git("-c", "checkout.workers=8", "worktree", "add", "-b", plan["branch"], str(dest), start_point,
+             cwd=plan["top"], timeout=timeout)
     except ValueError as exc:
         raise ValueError(f"创建 worktree 失败：{exc}") from None
     return dest / plan["subdir"], plan["branch"]
+
+
+def remove_topic_worktree(top: str | Path, dest: str | Path, branch: str = "", *, force: bool = False,
+                          timeout: int = 60) -> None:
+    """Best-effort cleanup of a failed or aborted topic worktree and its branch; never raises."""
+    import shutil
+    top_path = Path(str(top))
+    dest_path = Path(str(dest))
+    try:
+        args = ["worktree", "remove", *(["--force"] if force else []), str(dest_path)]
+        _git(*args, cwd=top_path, timeout=timeout)
+    except (ValueError, OSError):
+        if force and dest_path.exists():
+            shutil.rmtree(dest_path, ignore_errors=True)
+        try:
+            _git("worktree", "prune", cwd=top_path, timeout=min(timeout, 30))
+        except (ValueError, OSError):
+            pass
+    if branch:
+        try:
+            _git("branch", "-D", str(branch), cwd=top_path, timeout=min(timeout, 30))
+        except (ValueError, OSError):
+            pass
+
+
+def _is_under_path(candidate: str, root: Path) -> bool:
+    if not candidate or not str(candidate).startswith("/"):
+        return False
+    try:
+        Path(candidate).resolve().relative_to(root)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _worktree_trunk_ref(top: Path, timeout: int = 15) -> str:
+    for candidate in AUTO_WORKTREE_TRUNK_CANDIDATES:
+        try:
+            _git("rev-parse", "--verify", f"{candidate}^{{commit}}", cwd=top, timeout=timeout)
+            return candidate
+        except ValueError:
+            continue
+    return "HEAD"
+
+
+def _branch_merged(top: Path, branch: str, timeout: int = 20) -> tuple[bool, str]:
+    """Whether every commit on ``branch`` is already in the repo's trunk (via ``git cherry``, squash/rebase safe)."""
+    if not branch:
+        return False, "缺少分支名"
+    try:
+        _git("rev-parse", "--verify", f"refs/heads/{branch}", cwd=top, timeout=timeout)
+    except ValueError:
+        return True, "分支已删除"
+    trunk = _worktree_trunk_ref(top, timeout=min(timeout, 15))
+    try:
+        out = _git("cherry", trunk, branch, cwd=top, timeout=timeout)
+    except ValueError as exc:
+        return False, f"合并检查失败（{exc}）"
+    unmerged = [line for line in out.splitlines() if line.startswith("+ ")]
+    if unmerged:
+        return False, f"仍有 {len(unmerged)} 个提交未合入 {trunk}"
+    return True, f"已合入 {trunk}"
+
+
+def inspect_managed_worktrees(state_dir: Path, *, idle_days: int = 7, now: float | None = None) -> dict:
+    """Read-only inventory of Bridge-managed worktrees (``topic.json['worktree']['managed'] == True``) and orphan
+    planned directories. Never deletes anything on disk and never takes ``LOCK``.
+
+    A managed worktree is listed as reclaimable only when all 6 safety conditions hold:
+    1. Recorded as ``managed: true`` by Bridge (manual worktrees are never touched).
+    2. No topic bound to ``dest`` (including forks) has a ``RUNNING`` or ``waiting_user`` job.
+    3. Every bound topic has been idle for at least ``idle_days`` days.
+    4. Its branch commits are all merged into trunk (``git cherry`` has no ``+ `` lines).
+    5. ``git status --porcelain --ignored`` inside ``dest`` is completely empty.
+    6. No active (non-purged) project library ``path`` entry points into ``dest``.
+    """
+    from covey.core.jobs import select_job_records
+    from covey.core.state import DAY, epoch_seconds, read_object
+    from covey.core.statuses import RUNNING
+
+    state = Path(state_dir)
+    now = time.time() if now is None else now
+    cutoff = now - max(0, int(idle_days)) * DAY
+
+    topics_dir = state / "topics"
+    all_topics: dict[str, dict] = {}
+    managed_by_dest: dict[Path, dict] = {}
+    if topics_dir.is_dir():
+        for entry in sorted(topics_dir.iterdir()):
+            if not entry.is_dir():
+                continue
+            data = read_object(entry / "topic.json")
+            if not data:
+                continue
+            tid = str(data.get("topic_id") or entry.name)
+            all_topics[tid] = data
+            wt = data.get("worktree")
+            if isinstance(wt, dict) and wt.get("managed") is True and wt.get("dest"):
+                try:
+                    dest_path = Path(str(wt["dest"])).resolve()
+                except OSError:
+                    continue
+                if dest_path not in managed_by_dest:
+                    managed_by_dest[dest_path] = {
+                        "dest": str(dest_path),
+                        "top": str(wt.get("top") or ""),
+                        "branch": str(wt.get("branch") or ""),
+                        "base_commit": str(wt.get("base_commit") or ""),
+                        "created_at": float(wt.get("created_at") or 0),
+                    }
+
+    # Orphan directories planned in main-thread/opened/ that never bound a topic and have no live intent.
+    from covey.core import butler_opened
+    orphans: list[dict] = []
+    opened_dir = butler_opened.folder(state)
+    if opened_dir.is_dir():
+        for rec_file in sorted(opened_dir.glob("*.json")):
+            rec = read_object(rec_file)
+            planned = rec.get("worktree_planned")
+            if not isinstance(planned, dict) or not planned.get("dest") or rec.get("topic_id"):
+                continue
+            try:
+                dest_path = Path(str(planned["dest"])).resolve()
+            except OSError:
+                continue
+            if dest_path in managed_by_dest or not dest_path.exists():
+                continue
+            at = float(rec.get("at") or 0)
+            if at and now - at < 3600:
+                continue
+            orphans.append({
+                "dest": str(dest_path),
+                "top": str(planned.get("top") or ""),
+                "branch": str(planned.get("branch") or ""),
+                "record": rec_file.name,
+                "reason": "未绑定话题的孤儿建树目录",
+            })
+
+    if not managed_by_dest:
+        return {"reclaimable": [], "kept": [], "orphans": orphans}
+
+    # Active jobs (RUNNING or waiting_user) and latest job activity per topic.
+    active_statuses = frozenset(set(RUNNING) | {"waiting_user"})
+    active_topics = {
+        str(rec.get("topic_id") or "")
+        for rec in select_job_records(state, None, readonly=True, status=active_statuses)
+        if rec.get("topic_id")
+    }
+    latest_activity: dict[str, float] = {}
+    for rec in select_job_records(state, None, readonly=True):
+        tid = str(rec.get("topic_id") or "")
+        if not tid:
+            continue
+        ts = epoch_seconds(str(rec.get("updated_at") or rec.get("created_at") or ""))
+        if ts is not None and ts > latest_activity.get(tid, 0.0):
+            latest_activity[tid] = ts
+
+    # Project library non-purged path references.
+    library_paths: list[str] = []
+    proj_dir = state / "projects"
+    if proj_dir.is_dir():
+        for lib_file in proj_dir.glob("*/library.json"):
+            lib = read_object(lib_file)
+            for row in lib.get("entries") or ():
+                if isinstance(row, dict) and row.get("kind") == "path" and not row.get("purged") and row.get("ref"):
+                    library_paths.append(str(row["ref"]))
+
+    reclaimable: list[dict] = []
+    kept: list[dict] = []
+    for dest_path, info in sorted(managed_by_dest.items(), key=lambda kv: str(kv[0])):
+        bound = [tid for tid, tdata in all_topics.items() if _is_under_path(str(tdata.get("workdir") or ""), dest_path)]
+        entry = {**info, "topics": bound}
+        if not dest_path.exists():
+            kept.append({**entry, "reason": "目录已不存在"})
+            continue
+        busy = [tid for tid in bound if tid in active_topics]
+        if busy:
+            kept.append({**entry, "reason": f"有活跃任务（{len(busy)} 个话题）"})
+            continue
+        last_active = max(
+            [info["created_at"]]
+            + [latest_activity.get(tid, 0.0) for tid in bound]
+            + [float((all_topics[tid].get("origin") or {}).get("at") or 0) for tid in bound],
+            default=0.0,
+        )
+        if last_active > cutoff:
+            days_ago = max(0.0, (now - last_active) / DAY)
+            kept.append({**entry, "reason": f"静默不足 {idle_days} 天（已静默 {days_ago:.1f} 天）"})
+            continue
+        ref_hit = next((ref for ref in library_paths if _is_under_path(ref, dest_path)), "")
+        if ref_hit:
+            kept.append({**entry, "reason": f"专项资料库引用了目录内路径（{ref_hit}）"})
+            continue
+        top_path = Path(info["top"]) if info["top"] else dest_path
+        if not top_path.is_dir():
+            kept.append({**entry, "reason": "主仓库目录不存在"})
+            continue
+        merged, merge_note = _branch_merged(top_path, info["branch"])
+        if not merged:
+            kept.append({**entry, "reason": merge_note})
+            continue
+        try:
+            dirty_out = _git("status", "--porcelain", "--ignored", cwd=dest_path, timeout=20)
+        except ValueError as exc:
+            kept.append({**entry, "reason": f"工作区状态检查失败（{exc}）"})
+            continue
+        if dirty_out:
+            kept.append({**entry, "reason": "工作区存在未提交改动或忽略文件"})
+            continue
+        reclaimable.append({**entry, "reason": f"已满足全部 6 项回收条件（{merge_note}）"})
+
+    return {"reclaimable": reclaimable, "kept": kept, "orphans": orphans}
 
 
 def config_path(state: Path) -> Path:

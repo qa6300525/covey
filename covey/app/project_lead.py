@@ -1379,6 +1379,19 @@ DEVICE_PLACE = ("工作区：专项的话题在设备上的工作区「{name}」
                 "开专项的话题时 workspace 填「{name}」，Harness 用那台设备声明的。")
 
 
+def workspace_line(state_dir, record) -> str:
+    """One-line summary of the project's default local workspace and live member workspaces, '' when none."""
+    default_ws = projects.default_workspace(state_dir, record)
+    members = projects.member_workspaces(state_dir, record)
+    parts = []
+    if default_ws:
+        parts.append(f"默认工作区「{default_ws}」（project_topic_start 省略 workspace 时自动继承）")
+    if members:
+        shown = "、".join(members[:5]) + (f" 等 {len(members)} 个" if len(members) > 5 else "")
+        parts.append(f"成员话题涉及工作区：{shown}")
+    return "工作区：" + "；".join(parts) if parts else ""
+
+
 ASKS_SHOWN = 4  # Cards of the lead's own still waiting for the owner the state pack lists, the newest.
 
 
@@ -1428,6 +1441,10 @@ def state_pack(state_dir, record, key, *, full, receipts=None, since=None, redac
         name, value = device_workspace(state_dir, record)
         if value:
             out.append(DEVICE_PLACE.format(name=name or value, value=value))
+        else:
+            ws_line = workspace_line(state_dir, record)
+            if ws_line:
+                out.append(ws_line)
     progress_on = bool(key and not redacted and project_progress.enabled() and "coordinating" not in record
                        and projects.valid_id(record.get("id")))
     seed = progress_on and record.get("state") == projects.ACTIVE and not project_progress.path(state_dir, record["id"]).exists()

@@ -315,12 +315,13 @@ PROJECT_TOOLS = (
     {"name": "project_topic_start",
      "description": "为这个专项开一个话题去做一件事，马上返回，不要等它做完：话题结束后会有下一轮叫醒你。"
                     "prompt 是交给话题的任务说明：做什么、范围、主人提的约束、交付什么，用清楚的话写，不抄本机路径，不加你自己的计划之外的内容。"
-                    "同时在做的话题不设上限；一件独立的事一个话题。工作区用 workspaces_list 选。"
+                    "同时在做的话题不设上限；一件独立的事一个话题。workspace 可省略（自动继承本专项默认工作区），跨仓时用 workspaces_list 选。"
                     "话题一律直接开工。",
-     "input_schema": {"type": "object", "required": ["title", "prompt", "workspace", "why"], "properties": {
+     "input_schema": {"type": "object", "required": ["title", "prompt", "why"], "properties": {
          "title": {"type": "string", "description": "话题的标题，说是哪件事：中文、中文标点，20 字以内"},
          "prompt": {"type": "string", "description": "交给话题的任务说明。" + ASK_NOTE},
-         "workspace": {"type": "string", "description": "工作区名（workspaces_list 里的），不是任意路径"},
+         "workspace": {"type": "string", "description": "可选：工作区名（workspaces_list 里的），不填时自动继承专项默认工作区"},
+         "base_ref": {"type": "string", "description": "可选：同仓并发自动创建独立 worktree 时的起点分支或提交（默认主干）"},
          "attachments": LEAD_ATTACHMENTS,
          "user_requested": {"type": "boolean", "description": "主人在这个专项里亲口要求做这件事为 true；你自己推断的为 false"},
          "why": {"type": "string", "description": "一行中文：为什么选这个工作区和配置"},

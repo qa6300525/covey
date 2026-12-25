@@ -25,18 +25,34 @@ from covey.app.butler_env import arg_text
 from covey.app.project_clicks import topic_ctx
 from covey.core import project_checklist, projects
 from covey.core.locks import topic_lock
+from covey.core.state import read_object
 from covey.core.text import cut
-from covey.core.topics import set_topic_lane, set_topic_project, topic_label, topic_lane, topic_title
+from covey.core.topics import set_topic_lane, set_topic_project, topic_file, topic_label, topic_lane, topic_title
 
 
 MAX_JOINED = 10  # Existing topics one direct start takes in.
+
+
+def topic_physical_note(state, topic) -> str:
+    """Concise physical context of ``topic`` (workspace name and managed worktree branch, if any), '' when none."""
+    data = read_object(topic_file(Path(state), topic))
+    parts = []
+    ws = str(data.get("workspace_name") or "").strip()
+    if ws:
+        parts.append(f"工作区 {ws}")
+    wt = data.get("worktree")
+    if isinstance(wt, dict) and wt.get("branch"):
+        parts.append(f"分支 {wt['branch']}")
+    return "，".join(parts)
 
 
 def topic_line(state, topic) -> str:
     """T31「title」：where its newest job stands, for the lead's start receipt."""
     job = project_facts.newest_job(state, topic) or {}
     now = " ".join(part for part in (str(job.get("status") or ""), str(job.get("status_message") or "")) if part)
-    return f"{topic_label(state, topic) or topic[:6]}「{cut(topic_title(state, topic), 30)}」" + (f"：{cut(now, 60)}" if now else "")
+    phys = topic_physical_note(state, topic)
+    extra = f"（{phys}）" if phys else ""
+    return f"{topic_label(state, topic) or topic[:6]}「{cut(topic_title(state, topic), 30)}」{extra}" + (f"：{cut(now, 60)}" if now else "")
 
 
 def wanted_topics(env, chat, raw):
@@ -167,14 +183,16 @@ def leave_topic(state, pid, topic, *, why="", went="") -> bool:
 MoveResult = namedtuple("MoveResult", "from_record to_record affected_checklist")
 
 
-def move_topic(state, from_pid, to_pid, topic, *, why="", by="owner", log=None) -> MoveResult:
+def move_topic(state, from_pid, to_pid, topic, *, why="", by="owner", log=None,
+               emit_joined: bool = True, went: str = "") -> MoveResult:
     """Atomically move member ``topic`` from project ``from_pid`` to project ``to_pid`` under the topic's lock.
 
     - Never leaves ``topic.json['project']`` unassigned and never sets 整理专项's ``never_auto`` flag.
     - Both source and destination projects must be open (ACTIVE or PAUSED); folded destination reopens.
     - Syncs ``topic.json['lane']`` with destination project's lane (preventing stale main/side leakage).
     - Removes stale ``retry_held`` / ``council_held`` entries for ``topic`` on the source project; does not auto-fold source.
-    - Updates both projects' ``joins`` (归入记录) with clear provenance and writes ``left`` / ``joined`` receipts to both leads;
+    - Updates both projects' ``joins`` (归入记录) with clear provenance and writes ``left`` / ``joined`` receipts to both leads
+      (``emit_joined=False`` suppresses per-topic ``joined`` during batch splits where the destination's start receipt lists them);
       if the source project has unmet checklist items delivered by ``topic``, they are named in the source's ``left`` receipt
       (with ``checklist_affected`` so the source lead is notified) and returned in ``MoveResult.affected_checklist``."""
     from covey.app import project_loop
@@ -254,13 +272,17 @@ def move_topic(state, from_pid, to_pid, topic, *, why="", by="owner", log=None) 
     named = f"「{title}」" if title else ""
     who = BY_WORDS.get(by, BY_WORDS["owner"])
     reason = f"：{cut(why, 120)}" if why else ""
-    left_words = f"{who}把话题{named}从本专项移去了专项「{to_name}」，不再归这个专项{reason}"
+    left_words = (f"话题{named}{went}，不再归这个专项" if went
+                  else f"{who}把话题{named}从本专项移去了专项「{to_name}」，不再归这个专项{reason}")
     left_extra = {}
     if affected:
         names = "、".join(f"{it['id']}「{it['title']}」" if it["title"] else it["id"] for it in affected)
         left_words += f"；注意：它原本交付的目标检查表条目 {names} 还没满足，请及时改派其他话题或与主人确认调整检查表"
         left_extra["checklist_affected"] = [it["id"] for it in affected]
     project_lead.add_receipt(state, from_pid, LEFT, left_words, thread=topic, **left_extra)
-    joined_words = f"{who}把话题{named}从专项「{from_name}」移进了这个专项{reason}"
-    project_lead.add_receipt(state, to_pid, JOINED, joined_words, thread=topic)
+    if emit_joined:
+        phys = topic_physical_note(state, topic)
+        phys_part = f"（{phys}）" if phys else ""
+        joined_words = f"{who}把话题{named}从专项「{from_name}」移进了这个专项{phys_part}{reason}"
+        project_lead.add_receipt(state, to_pid, JOINED, joined_words, thread=topic)
     return MoveResult(src, dst, affected)

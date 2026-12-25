@@ -517,6 +517,7 @@ def finish_worktree_launch(app, ctx, path):
             ) as wt_intent:
                 if wt_intent is None:
                     app.runtime.log(f'launch worktree finish deferred by restart gate form={path.stem[:12]}')
+                    abandon_worktree_launch(app, ctx, path, '服务正在自动重启恢复，请几秒后重试', created)
                     return
                 with resource_lock(LAUNCH_FORM_LOCK, path), topic_lock(ctx):
                     record = read_json(path)
@@ -525,7 +526,15 @@ def finish_worktree_launch(app, ctx, path):
                         return
                     _start_topic(app, ctx, path, record, plan, directory, branch, intent=wt_intent)
         except run_dir.UncertainIntentError:
-            app.runtime.log(f'launch worktree finish uncertain form={path.stem[:12]}; skipped without resending card')
+            app.runtime.log(f'launch worktree finish uncertain form={path.stem[:12]}; clearing creating_worktree without resending card')
+            with resource_lock(LAUNCH_FORM_LOCK, path):
+                with LOCK:
+                    record = read_json(path)
+                    if record.get('status') == WORKTREE_STATUS:
+                        record['status'] = 'worktree_failed'
+                        save_record(path, record)
+                    if read_topic(ctx).get('launching') == path.stem:
+                        _mark_launching(ctx, '')
             return
     except Exception as exc:  # noqa: BLE001 - every failure must give the card back
         app.runtime.log(f'launch worktree failed: {type(exc).__name__} elapsed_ms={(time.monotonic() - started) * 1000:.0f}')
