@@ -396,6 +396,62 @@ def cleanup_group(identity):
             continue
 
 
+def cleanup_group_confirmed(identity, timeout=2.0) -> bool:
+    """Kill the original private group and verify no live member remains."""
+    try:
+        if not identity or not identity.get("boot_id") or identity["boot_id"] != procfs.boot_id():
+            return False
+        pgid = identity["pid"]
+        started = int(identity["start_ticks"])
+        if type(pgid) is not int or pgid <= 1 or started <= 0:
+            return False
+        deadline = time.monotonic() + timeout
+        if not os.path.isdir("/proc/self"):
+            # On POSIX without procfs, only the kernel's absence check confirms cleanup.
+            cleanup_group(identity)
+        while time.monotonic() < deadline:
+            try:
+                os.killpg(pgid, 0)
+            except ProcessLookupError:
+                return True
+            if os.path.isdir("/proc/self"):
+                matched = live = False
+                for entry in Path("/proc").iterdir():
+                    if time.monotonic() >= deadline:
+                        return False
+                    if not entry.name.isdigit():
+                        continue
+                    pid = int(entry.name)
+                    row = procfs.stat(pid)
+                    if row is None:
+                        try:
+                            if os.getpgid(pid) == pgid:
+                                return False
+                        except ProcessLookupError:
+                            pass
+                        continue
+                    if row.pgrp != pgid:
+                        continue
+                    if (row.session != pgid or row.start_ticks < started
+                            or (pid == pgid and row.start_ticks != started)
+                            or procfs.pid_uid(pid) != os.getuid()):
+                        # An unrelated or unverified group must never be signalled.
+                        return False
+                    matched = True
+                    live |= row.state not in {"Z", "X"}
+                if matched and not live:
+                    return True
+                if live:
+                    try:
+                        os.killpg(pgid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        return True
+            time.sleep(0.02)
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    return False
+
+
 def descendant(pid, ancestor):
     for _ in range(16):
         if pid == ancestor:

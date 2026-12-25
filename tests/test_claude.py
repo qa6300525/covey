@@ -1327,6 +1327,67 @@ class ClaudeCompactionTests(unittest.TestCase):
         self.assertEqual(answer.outcome.reply_fingerprint, "")
         self.assertEqual(self.steps()[-1]["status"], "failed")
 
+    def run_stubborn_compaction(self, *, lose_identity=False):
+        import signal
+        from covey.backends.claude import runtime
+        from covey.core.process import process_identity
+
+        child = None
+        original_accept = runtime.accept_row
+
+        def accept(row, state, control, adapter, waiting, process, replied, deadline):
+            nonlocal child
+            if row.get("status") == "compacting":
+                child_pid = int((self.root / "compact-child.pid").read_text())
+                child = process_identity(child_pid)
+                if lose_identity:
+                    process.identity = None
+            return original_accept(row, state, control, adapter, waiting, process, replied, deadline)
+
+        ctx = dataclasses.replace(codex_context(self.root, "stream-json"), timeout=10,
+                                  options={"transport": "stream-json"},
+                                  backend_cmd=[sys.executable, str(CLAUDE_JSONL), "compact-stubborn-child"])
+        try:
+            with mock.patch.object(runtime, "accept_row", side_effect=accept), \
+                    mock.patch.object(runtime, "_compact_timeout_seconds", return_value=0.2):
+                answer = ClaudeBackend().run(RunRequest(ctx, "prompt", SID,
+                                                       inputs=RunInputs(threading.Event(), run_id=RUN)))
+            self.assertIsNotNone(child)
+            return answer, process_identity(child["pid"]) == child
+        finally:
+            if child and process_identity(child["pid"]) == child:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(child["pid"], signal.SIGKILL)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux process identities")
+    def test_native_compaction_timeout_reaps_same_group_child(self):
+        answer, child_alive = self.run_stubborn_compaction()
+        self.assertEqual(answer.outcome.error_code, "claude_compaction_timeout")
+        self.assertTrue(answer.outcome.cleanup_confirmed)
+        self.assertEqual(answer.session_id, SID)
+        self.assertFalse(child_alive)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux process identities")
+    def test_native_compaction_timeout_without_identity_is_unconfirmed(self):
+        answer, _ = self.run_stubborn_compaction(lose_identity=True)
+        self.assertFalse(answer.outcome.cleanup_confirmed)
+        self.assertIsNone(answer.public_reply)
+
+    def test_native_compaction_device_close_requires_confirmed_reap(self):
+        from covey.backends.claude.process import ClaudeProcess
+
+        for reaped in (False, True):
+            with self.subTest(reaped=reaped):
+                process = mock.Mock()
+                process.reap.return_value = reaped
+                process.close.return_value = True
+                process.poll.return_value = 0
+                reader = mock.Mock()
+                reader.is_alive.return_value = False
+                transport = SimpleNamespace(process=process, reader=reader, require_group_cleanup=True, policy_stop=False)
+                self.assertIs(ClaudeProcess._close_device(transport), reaped)
+                process.reap.assert_called_once()
+
     def test_native_compaction_boundary_clears_timer(self):
         adapter = ClaudeEventAdapter(lambda *_: None)
         adapter.accept({"type": "system", "subtype": "status", "status": "compacting"})

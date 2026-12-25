@@ -114,6 +114,15 @@ class WorkerKeepsTests(unittest.TestCase):
         self.assertIn("原会话已保留", record["final_text"])
         self.assertNotIn("PRIVATE_PARTIAL", record["final_text"])
 
+    def test_native_compaction_timeout_with_unconfirmed_cleanup_blocks_session(self):
+        def script(request, job):
+            request.callbacks.session(OLD)
+            outcome = ExecutionOutcome("failed", "claude_compaction_timeout", True, False, True)
+            return RunResult("PRIVATE_PARTIAL", OLD, True, outcome=outcome)
+
+        ctx, app, _, record = self.turn(script, by="")
+        self.assert_blocked(ctx, app, OLD, record)
+
     def test_an_owner_stop_without_a_reply_keeps_the_session(self):
         ctx, app, job, record = self.turn(self.stopped(OLD))
         self.assertEqual(record["status"], "cancelled")

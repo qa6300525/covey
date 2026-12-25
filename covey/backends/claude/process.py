@@ -17,7 +17,7 @@ import time
 import uuid
 
 from covey.core.harness import JobCancelled
-from covey.core.process import cleanup_group, device_of, process_identity, spawn_process, stop_group
+from covey.core.process import cleanup_group, cleanup_group_confirmed, device_of, process_identity, spawn_process, stop_group
 
 
 STDERR_LINES = 40  # The CLI's last lines of stderr kept for the failure log (``ClaudeProcess.stderr_tail``).
@@ -167,6 +167,7 @@ def compact_debug_sample(line):
 
 
 class ClaudeProcess:
+    require_group_cleanup = False
     device = False  # True for a process on a device (ctx.device), see __init__.
 
     def __init__(self, argv, ctx, env, *, cancel=None, observe=None):
@@ -358,6 +359,7 @@ class ClaudeProcess:
         stop_group(self.process, 3)
         if self.device:
             return self._close_device()
+        group_confirmed = not self.require_group_cleanup or cleanup_group_confirmed(self.identity)
         if self.policy_stop:
             # The CLI can exit on TERM while a child ignores it with stdout closed.
             # Match the original private session/group and start ticks before killing it.
@@ -367,7 +369,7 @@ class ClaudeProcess:
             self.stderr_reader.join(timeout=1)  # Its last lines are the failure log's (``failure_event``).
         # A descendant may still hold stdout. Never block on the buffered
         # reader's lock while trying to close it from a different thread.
-        if self.reader.is_alive():
+        if self.reader.is_alive() and not self.require_group_cleanup:
             try:
                 os.killpg(self.process.pid, signal.SIGKILL)
             except ProcessLookupError:
@@ -375,14 +377,20 @@ class ClaudeProcess:
             self.reader.join(timeout=2)
         if not self.reader.is_alive():
             self.process.stdout.close()
-        return self.process.poll() is not None and not self.reader.is_alive()
+        return group_confirmed and self.process.poll() is not None and not self.reader.is_alive()
 
     def _close_device(self):
         """close() for a process on a device: the group was stopped through the device; there is no group of ours
         to sweep. After an official refusal the device's task is reaped, not trusted to have exited."""
-        if self.policy_stop:
+        reaped = True
+        if self.require_group_cleanup:
+            try:
+                reaped = self.process.reap(grace=2.0) is True
+            except (OSError, subprocess.TimeoutExpired):
+                reaped = False
+        elif self.policy_stop:
             self.process.reap()
         self.reader.join(timeout=2)
         confirmed = self.process.close()
         self.reader.join(timeout=2)
-        return confirmed and self.process.poll() is not None and not self.reader.is_alive()
+        return reaped and confirmed and self.process.poll() is not None and not self.reader.is_alive()

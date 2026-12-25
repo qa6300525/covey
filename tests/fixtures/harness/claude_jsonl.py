@@ -200,6 +200,18 @@ for line in sys.stdin:
                           "parent_tool_use_id": "child-policy-2"})
                 finish("THIS LATER SUCCESS MUST NOT BE DELIVERED")
                 time.sleep(30)  # The bridge must stop the process rather than wait for a result/timeout.
+        elif scenario == "compact-stubborn-child":
+            child = subprocess.Popen(
+                [sys.executable, "-c", "import os,signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                 "print('ready', flush=True); os.close(1); os.close(2); time.sleep(20)"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+            )
+            assert child.stdout.readline().strip() == "ready"
+            child.stdout.close()
+            with open("compact-child.pid", "w", encoding="ascii") as handle:
+                handle.write(str(child.pid))
+            emit({"type": "system", "subtype": "status", "status": "compacting", "session_id": SID})
+            time.sleep(20)
         elif scenario in {"cancel", "timeout"}:
             assistant("working", "progress")
             time.sleep(30)

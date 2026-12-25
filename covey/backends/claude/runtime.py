@@ -207,6 +207,8 @@ def close_stream(request, process, control, emit, flush_events, failure, rc):
             failure = failure or ("failed", "storage_failed")
     if process is not None:
         try:
+            if failure == ("failed", "claude_compaction_timeout"):
+                process.require_group_cleanup = True
             cleanup = process.close()
             rc = process.process.poll() if rc is None else rc
         except (OSError, subprocess.TimeoutExpired):
