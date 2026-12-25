@@ -225,6 +225,13 @@ def _add_rich(bucket: dict, full_counts: dict | None, cost: float | None, perf: 
         bucket["cost_usd"] += cost
 
 
+def input_columns(row):
+    """Input includes cache reads. Cache writes count once at full weight. This is not currency."""
+    read = min(row["input"], row["cache"])
+    miss = row["input"] - read
+    return {"uncached_input": miss, "cache_read": read, "equivalent_input": round(miss + read / 10, 1)}
+
+
 def _finalize_rich(bucket: dict, *, custom_rates: dict | None = None, with_rate: bool = False) -> dict:
     tps = round(bucket["measured_tokens"] / bucket["measured_seconds"], 1) if bucket["measured_seconds"] > 0 else None
     ttft_s = round(bucket["ttft_sum"] / bucket["ttft_count"], 1) if bucket["ttft_count"] > 0 else None
@@ -237,6 +244,7 @@ def _finalize_rich(bucket: dict, *, custom_rates: dict | None = None, with_rate:
         "input": bucket["input"],
         "cache": bucket["cache"],
         "cache_write": bucket["cache_write"],
+        **input_columns(bucket),
         "output": bucket["output"],
         "untracked": bucket["untracked"],
         "cost_usd": round(bucket["cost_usd"], 4),
@@ -275,6 +283,9 @@ def summarize(records, now, titles, questions=0, state_dir=None):
         name = harness_of(record)
         h_title = (titles or {}).get(name, name)
         harnesses[name]["tasks"] += 1
+        subs = record.get("subtask_usage")
+        if isinstance(subs, dict) and type(subs.get("unreported")) is int and subs["unreported"] > 0:
+            harnesses[name]["unreported_subtasks"] = harnesses[name].get("unreported_subtasks", 0) + subs["unreported"]
         day = daily.setdefault(day_of(created_at(record)), {"day": day_of(created_at(record)), "tasks": 0, "tokens": 0})
         day["tasks"] += 1
         full_counts = job_full_tokens(record)
@@ -301,7 +312,7 @@ def summarize(records, now, titles, questions=0, state_dir=None):
         harnesses[name]["tokens"] += total_tokens(full_counts)
         harnesses[name]["input"] += full_counts["input_tokens"]
         harnesses[name]["cache"] += full_counts["cache_read_tokens"]
-    rows = sorted(({"title": titles.get(name, name), **row} for name, row in harnesses.items()),
+    rows = sorted(({"title": titles.get(name, name), **row, **input_columns(row)} for name, row in harnesses.items()),
                   key=lambda row: (-row["tasks"], -row["tokens"], row["title"]))
     finished = collections.Counter(ended(r) for r in tasks)
     model_rows = _sort_rich_rows([_finalize_rich(b, custom_rates=custom_rates, with_rate=True) for b in models_acc.values()])
@@ -427,7 +438,7 @@ def _finalize_span_state(st: dict, titles: dict | None, custom_rates: dict) -> d
     row = st["row"]
     row["topics"] = len(row["topics"])
     row["harnesses"] = sorted(
-        ({"title": (titles or {}).get(name, name), **h_row} for name, h_row in row["harnesses"].items()),
+        ({"title": (titles or {}).get(name, name), **h_row, **input_columns(h_row)} for name, h_row in row["harnesses"].items()),
         key=lambda h_row: (-h_row["tasks"], -h_row["tokens"], h_row["title"]),
     )
     rich_summary = _finalize_rich(st["rich"])

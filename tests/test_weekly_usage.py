@@ -96,11 +96,22 @@ class SummaryTests(unittest.TestCase):
         # A Harness's tokens count the cache hits in (the owner, 2026-11-06): Claude 11500 + 250, Codex 3000 + 100;
         # its input and cache hits are kept for the cache column.
         self.assertEqual(summary["harnesses"], [
-            {"title": "Codex", "tasks": 3, "tokens": 3100, "input": 3000, "cache": 1000, "untracked": 2},
-            {"title": "Claude", "tasks": 1, "tokens": 11750, "input": 11500, "cache": 9800, "untracked": 0}])
+            {"title": "Codex", "tasks": 3, "tokens": 3100, "input": 3000, "cache": 1000, "untracked": 2,
+             "uncached_input": 2000, "cache_read": 1000, "equivalent_input": 2100},
+            {"title": "Claude", "tasks": 1, "tokens": 11750, "input": 11500, "cache": 9800, "untracked": 0,
+             "uncached_input": 1700, "cache_read": 9800, "equivalent_input": 2680}])
         self.assertEqual(total_tokens(summary["tokens"]), 14500 + 350)
         # The cache hits are in the input already: nothing is taken off or added for them.
         self.assertEqual(total_tokens({"input_tokens": 5, "cache_read_tokens": 9, "output_tokens": 1}), 6)
+
+    def test_input_columns_include_writes_once_and_exclude_missing_children(self):
+        data = summarize([job("claude", input_tokens=100, cache_read_tokens=73, cache_write_tokens=20,
+                              output_tokens=11, subtask_usage={"count": 0, "unreported": 2}),
+                          job("codex", input_tokens=45, cache_read_tokens=10, output_tokens=1)], NOW, TITLES)
+        rows = {r["title"]: r for r in data["harnesses"]}
+        self.assertEqual(rows["Claude"]["unreported_subtasks"], 2)
+        self.assertEqual([(r["uncached_input"], r["cache_read"], r["equivalent_input"])
+                          for r in (rows["Claude"], rows["Codex"])], [(27, 73, 34.3), (35, 10, 36)])
 
     def test_harnesses_by_tasks_then_tokens_and_removed_ones_left_out(self):
         # A removed Harness's tasks, and any other ID the titles lack, are neither counted nor shown: the jobs of
@@ -258,8 +269,10 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual([(s["days"], s["since"], s["tasks"], s["topics"], s["tokens"], s["untracked"]) for s in found["spans"]],
                          [(7, "2026-10-28", 4, 3, 118, 1), (30, "2026-10-05", 5, 4, 120, 1), (90, "2026-08-06", 6, 5, 122, 1)])
         self.assertEqual(found["spans"][0]["harnesses"], [
-            {"title": "Claude", "tasks": 3, "tokens": 118, "input": 111, "cache": 80, "output": 7, "untracked": 0},
-            {"title": "Codex", "tasks": 1, "tokens": 0, "input": 0, "cache": 0, "output": 0, "untracked": 1}])
+            {"title": "Claude", "tasks": 3, "tokens": 118, "input": 111, "cache": 80, "output": 7, "untracked": 0,
+             "uncached_input": 31, "cache_read": 80, "equivalent_input": 39},
+            {"title": "Codex", "tasks": 1, "tokens": 0, "input": 0, "cache": 0, "output": 0, "untracked": 1,
+             "uncached_input": 0, "cache_read": 0, "equivalent_input": 0}])
         # A range is its days summed: the bars and the total agree.
         for span in found["spans"]:
             self.assertEqual(span["tokens"], sum(row["tokens"] for row in found["days"][-span["days"]:]))
