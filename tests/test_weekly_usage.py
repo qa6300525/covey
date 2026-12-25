@@ -124,6 +124,49 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual([(row["title"], row["tasks"], row["input"], row["cache"]) for row in summary["harnesses"]],
                          [("Claude", 1, 5, 0), ("Codex", 1, 1, 0)])
 
+    def test_tidy_and_council_metering_has_no_prompt_or_answer_and_stays_out_of_job_totals(self):
+        from types import SimpleNamespace
+        from covey.app import project_sorter, model_council
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            ctx = SimpleNamespace(state_dir=state)
+            raw = json.dumps({"result": "private_answer", "usage": {
+                "input_tokens": 3, "cache_read_input_tokens": 40, "cache_creation_input_tokens": 7, "output_tokens": 2}})
+            with mock.patch.object(project_sorter.track_judge, "ask", return_value=raw):
+                self.assertEqual(project_sorter.metered_ask(state, None, "private_system", "private_question", None, ctx, 4), raw)
+            path = state / "background-usage.jsonl"
+            self.assertTrue(path.is_file())
+            with mock.patch.object(model_council.gateways, "for_model", return_value=object()), mock.patch.object(
+                    model_council, "_call_gateway", return_value=(False, "", "timeout")), mock.patch.object(
+                    model_council.model_health, "observe"):
+                self.assertFalse(model_council.ask_council_model(None, state, "codex", "fake", "sys", "usr")[0])
+            self.assertNotIn("private_", path.read_text())
+            self.assertEqual(path.stat().st_mode & 0o077, 0)
+            first, second = map(json.loads, path.read_text().splitlines())
+            self.assertEqual((first["caller"], first["input_tokens"], first["cache_read_tokens"]), ("project_tidy", 50, 40))
+            self.assertEqual((second["caller"], second["unreported"], second["status"]), ("model_council", True, "failed"))
+            summary = summarize([], time.time()+1, TITLES, state_dir=state)
+            self.assertEqual(summary["tokens"]["input_tokens"], 0)
+            self.assertEqual(summary["background"][1]["equivalent_input"], 14)
+            self.assertEqual(summary["background"][0]["unreported"], 1)
+
+    def test_background_calls_isolate_concurrent_wire_buckets(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from covey.core import background_usage
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            def capture(i):
+                with background_usage.call(state, "model_council", "codex", str(i)) as meter:
+                    background_usage.observe_rows([{"type": "turn.completed", "usage": {
+                        "input_tokens": 100 + i, "cached_input_tokens": i, "output_tokens": 2}}], "codex", str(i))
+                    meter.row["status"] = "returned"
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                list(pool.map(capture, range(12)))
+            rows = list(background_usage.entries(state, 0, time.time()+1))
+            self.assertEqual(len(rows), 12)
+            self.assertTrue(all(r["input_tokens"] == 100 + int(r["model"]) and
+                                r["cache_read_tokens"] == int(r["model"]) for r in rows))
+
     def test_created_at(self):
         self.assertEqual(created_at({"created_at": iso(NOW)}), NOW)
         self.assertEqual(created_at({"created_at": "2026-11-03T00:00:00+08:00"}), NOW)

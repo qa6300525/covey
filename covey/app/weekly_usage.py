@@ -29,7 +29,7 @@ from pathlib import Path
 
 from covey.app.menu_panel import MenuPanel
 from covey.cards.weekly_usage import folded_card, total_tokens, usage_card, usage_text
-from covey.core import look, model_pricing, triage
+from covey.core import background_usage, look, model_pricing, triage
 from covey.core.jobs import jobs_dir, never_started, select_job_records
 from covey.core.state import epoch_seconds
 from covey.core.statuses import ENDED, NOT_ENDED
@@ -266,6 +266,24 @@ def _sort_rich_rows(rows: list[dict]) -> list[dict]:
     return sorted(rows, key=lambda r: (-r["cost_usd"], -r["tokens"], -r["tasks"], r["title"]))
 
 
+def background_rows(state_dir, since, now):
+    """Separate ledger. A council synthesis that runs as a job is already in the ordinary totals."""
+    buckets = {}
+    for event in background_usage.entries(state_dir, since, now):
+        caller, backend = event["caller"], event["backend"]
+        row = buckets.setdefault((caller, backend), dict(caller=caller, backend=backend, calls=0,
+                                 unreported=0, input=0, cache=0, output=0))
+        row["calls"] += 1
+        inp, read, out = (event.get(k) for k in TOKEN_FIELDS)
+        if any(type(v) is not int or v < 0 for v in (inp, read, out)) or read > inp:
+            row["unreported"] += 1
+            continue
+        row["input"] += inp
+        row["cache"] += read
+        row["output"] += out
+    return [{**row, **input_columns(row)} for _, row in sorted(buckets.items())]
+
+
 def summarize(records, now, titles, questions=0, state_dir=None):
     """The card's figures from the job records ``records``, for the WINDOW_DAYS before ``now``. ``titles``
     names the routed Harnesses by ID; a job of any other is left out. ``questions``: 本周找你's 问题 (``asked``)."""
@@ -322,6 +340,7 @@ def summarize(records, now, titles, questions=0, state_dir=None):
             "outcomes": collections.Counter(outcome(r.get("status")) for r in tasks),
             "ended": finished, "daily": list(daily.values()),
             "harnesses": rows, "tokens": tokens, "untracked": untracked,
+            "background": background_rows(state_dir, since, now),
             "cache_write": span_acc["cache_write"],
             "cost_usd": round(span_acc["cost_usd"], 4),
             "unpriced": span_acc["unpriced"],

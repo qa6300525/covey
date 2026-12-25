@@ -296,6 +296,7 @@
 | `core/attachments.py` | Image attachments a Harness hands its model itself (Claude Code's stream-json input, pi's prompt) |
 | `core/avatars.py` | The avatars of the private chat's cards: which picture a speaker has, and the image keys Feishu gave them |
 | `core/background.py` | The work a task runner finishes before it exits |
+| `core/background_usage.py` | Private counts for project sorting and council calls that have no ordinary job record |
 | `core/backup.py` | The daily backup of a state directory |
 | `core/board_read.py` | What the owner's private chat's topics are doing, as the records say it |
 | `core/browser_env.py` | Where the headless browser lives and how it starts |

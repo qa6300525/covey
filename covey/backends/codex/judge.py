@@ -26,6 +26,7 @@ from covey.backends.codex.consult import FLAGS as CONSULT_FLAGS, LEFT_OUT, Consu
 from covey.core import env as cenv
 from covey.core.harness import AskFailed
 from covey.core.model_settings import model_catalog
+from covey.core import background_usage
 from covey.core.one_shot import run_lines
 from covey.core.process_env import child_process_env
 from covey.core.state import ensure_private_dir
@@ -107,4 +108,5 @@ def ask_once(ctx, system: str, data: str, *, heavy: bool = False, limit: float, 
     with JudgeHome(ctx.state_dir, env) as home_env:
         rows = run_lines(argv(ctx, system, model, effort), data, env=home_env, cwd=str(folder), limit=limit,
                          done=lambda row: row.get("type") in ("turn.completed", "turn.failed", "error"))
+    background_usage.observe_rows(rows, "codex", model)
     return answer_of(rows)

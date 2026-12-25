@@ -29,6 +29,7 @@ from covey.core.harness import AskFailed, READ, RunCallbacks, RunInputs, RunRequ
 from covey.core.history_storage import append_history, history_lines
 from covey.core.jobs import find_job_record, job_field, job_key
 from covey.core.menu_choice import harness_of
+from covey.core import background_usage
 from covey.core.one_shot import run_lines
 from covey.core.process_env import child_process_env
 from covey.core.state import ensure_private_dir, read_object
@@ -503,6 +504,7 @@ def _extract_gateway_text(body: str) -> str:
         return ""
     if not isinstance(data, dict):
         return ""
+    background_usage.observe(data, "claude" if isinstance(data.get("content"), list) else "codex")
     direct = data.get("output_text")
     if isinstance(direct, str) and direct.strip():
         return direct.strip()
@@ -617,6 +619,14 @@ def ask_council_model(
     """Run one read-only ephemeral turn on ``(harness, model)`` and return ``(ok, text, error_code)``."""
     if stop_event is not None and stop_event.is_set():
         return False, "", "stopped"
+    with background_usage.call(state, "model_council", harness, model) as meter:
+        result = _ask_council_once(env, state, harness, model, system, prompt, workdir=workdir, timeout=timeout,
+                                   stop_event=stop_event, gateway_timeout=gateway_timeout)
+        meter.row["status"] = "returned" if result[0] else "failed"
+        return result
+
+
+def _ask_council_once(env, state, harness, model, system, prompt, *, workdir, timeout, stop_event, gateway_timeout):
     harness = str(harness or "").strip().lower()
     model = str(model or "").strip()
     ok, text, code = False, "", "root_failed"
@@ -659,6 +669,7 @@ def ask_council_model(
                             run_cwd = empty_cwd
                         rows = run_lines(cmd, line, env={**proc_env, "HOME": str(home)}, cwd=str(run_cwd),
                                          limit=eff_timeout, done=lambda row: row.get("event") == "result", skip=("oauth2",))
+                    background_usage.observe_rows(rows, "agy", eff_model)
                     text = agy_judge.answer_of(rows)
                     ok, code = True, ""
                 except AskFailed as exc:
@@ -674,6 +685,7 @@ def ask_council_model(
                 with codex_judge.JudgeHome(state, proc_env) as home_env:
                     rows = run_lines(cmd, prompt, env=home_env, cwd=str(cwd), limit=timeout,
                                      done=lambda row: row.get("type") in ("turn.completed", "turn.failed", "error"))
+                background_usage.observe_rows(rows, "codex", model)
                 text = codex_judge.answer_of(rows)
                 ok, code = True, ""
             except AskFailed as exc:
@@ -684,7 +696,7 @@ def ask_council_model(
         elif harness == "claude":
             try:
                 proc = subprocess.run(
-                    [exe, "-p", "--output-format", "text", "--no-session-persistence",
+                    [exe, "-p", "--output-format", "json", "--no-session-persistence",
                      "--permission-mode", "plan", "--model", model, "--append-system-prompt", system],
                     input=prompt,
                     cwd=str(cwd),
@@ -695,6 +707,13 @@ def ask_council_model(
                     check=False,
                 )
                 out = str(proc.stdout or "").strip()
+                try:
+                    envelope = json.loads(out)
+                except ValueError:
+                    envelope = None
+                if isinstance(envelope, dict) and envelope.get("type") == "result":
+                    background_usage.observe(envelope, "claude")
+                    out = "" if envelope.get("is_error") else str(envelope.get("result") or "").strip()
                 if proc.returncode == 0 and out:
                     ok, text, code = True, out, ""
                 else:
@@ -1133,6 +1152,9 @@ def run_council_guest_turn(
                     pass
 
         def _on_event(kind: str, data: dict[str, Any], control: Any = None) -> None:
+            if kind == "token_usage":
+                meter.report(data)  # Harness events are cumulative and already include cache reads.
+                return
             if kind in ("question", "user_question"):
                 req_id = data.get("request_id")
                 c = control or ctrl_ref[0]
@@ -1150,19 +1172,21 @@ def run_council_guest_turn(
         ro_system = system + (_COUNCIL_RO_SYSTEM_NOTE if harness == "agy" else _COUNCIL_BASE_RO_SYSTEM_NOTE)
         if harness == "agy" and not _wait_agy_launch_slot(stop_ev):
             return False, "", "stopped", seen_sid[0]
-        res = normalize_run_result(
-            backend.run(
-                RunRequest(
-                    context=sub_ctx,
-                    prompt=usr_prompt,
-                    session_id=sid_in or None,
-                    on_progress=None,
-                    callbacks=RunCallbacks(event=_on_event, session=_on_session, control=_on_control),
-                    inputs=RunInputs(cancel_event=stop_ev, run_id=str(uuid.uuid4())),
-                    instructions=ro_system,
+        with background_usage.call(state, "model_council", harness, model_id) as meter:
+            res = normalize_run_result(
+                backend.run(
+                    RunRequest(
+                        context=sub_ctx,
+                        prompt=usr_prompt,
+                        session_id=sid_in or None,
+                        on_progress=None,
+                        callbacks=RunCallbacks(event=_on_event, session=_on_session, control=_on_control),
+                        inputs=RunInputs(cancel_event=stop_ev, run_id=str(uuid.uuid4())),
+                        instructions=ro_system,
+                    )
                 )
             )
-        )
+            meter.row["status"] = "failed" if res.is_error else "returned"
         if res.session_id:
             seen_sid[0] = str(res.session_id).strip()
         outcome = res.outcome
@@ -1722,7 +1746,10 @@ def _judge_council_convergence(
             lbl = participants.get(k, k)
             lines.append(f"### {lbl}\n{str(body or '').strip()[:1500]}")
         cwd = workdir if (workdir is not None and workdir.is_dir()) else Path.cwd()
-        raw = track_judge.ask(_CONVERGENCE_SYSTEM, "\n\n".join(lines), backend=backend, ctx=ctx, limit=18.0, cwd=cwd)
+        with background_usage.call(ctx.state_dir, "model_council", "claude", track_judge.MODEL) as meter:
+            raw = track_judge.ask(_CONVERGENCE_SYSTEM, "\n\n".join(lines), backend=backend, ctx=ctx, limit=18.0, cwd=cwd)
+            meter.envelope(raw)
+            meter.row["status"] = "returned"
         obj = json.loads(track_judge.answer_text(raw, "claude"))
         if not isinstance(obj, dict):
             return None

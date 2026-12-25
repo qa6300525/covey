@@ -23,7 +23,7 @@ from pathlib import Path
 
 from covey.app.track_standby import Failed
 from covey.core import env as cenv
-from covey.core import gateways, http_upstream
+from covey.core import background_usage, gateways, http_upstream
 from covey.core.state import read_json
 
 SWITCH = "COVEY_JUDGE_GATEWAY"
@@ -105,6 +105,7 @@ def ask(system, data, limit, *, state_dir=None, environ=None, opener=None) -> st
     if not key:
         raise Failed("no_key")
     wire = protocol(gateway, model, state_dir)
+    background_usage.observe(None, wire, backend="gateway", model=model)
     url, body, headers = request(gateway, model, wire, system, data, key)
     started = time.monotonic()
     try:
@@ -125,5 +126,6 @@ def ask(system, data, limit, *, state_dir=None, environ=None, opener=None) -> st
         payload = json.loads(raw)
     except ValueError:
         raise Failed("bad_output") from None
+    background_usage.observe(payload, "claude" if wire == MESSAGES else "codex")
     return json.dumps({"type": "result", "is_error": False, "result": answer(wire, payload), "via": "gateway"},
                       ensure_ascii=False)

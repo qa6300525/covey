@@ -23,6 +23,7 @@ from pathlib import Path
 from covey.core import env as cenv
 from covey.core.agy_home import ScratchHome, signed_in
 from covey.core.harness import AskFailed
+from covey.core import background_usage
 from covey.core.one_shot import run_lines
 from covey.core.process_env import child_process_env
 from covey.core.state import ensure_private_dir
@@ -82,4 +83,5 @@ def ask_once(backend, ctx, system: str, data: str, *, heavy: bool = False, limit
     with ScratchHome(Path(ctx.state_dir) / "tmp", env) as home:
         rows = run_lines(argv(ctx, model, effort, settings), line, env={**env, "HOME": str(home)}, cwd=str(folder),
                          limit=limit, done=lambda row: row.get("event") == "result", skip=("oauth2",))
+    background_usage.observe_rows(rows, "agy", model)
     return answer_of(rows)

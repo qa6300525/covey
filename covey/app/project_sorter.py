@@ -30,7 +30,7 @@ from covey.app import track_judge
 from covey.app.track_standby import Failed
 from covey.cards.review import answer_lead
 from covey.core import project_proposals as proposals
-from covey.core import projects, redaction, topic_gist
+from covey.core import background_usage, projects, redaction, topic_gist
 from covey.core.jobs import topic_job_records
 from covey.core.state import epoch_seconds, read_object
 from covey.core.text import cut as _cut
@@ -157,6 +157,14 @@ def ask(system, data, backend, ctx, limit) -> str:
     return track_judge.ask(system, data, backend=backend, ctx=ctx, limit=limit, cwd=cwd, model=proposals.model())
 
 
+def metered_ask(state, call, system, data, backend, ctx, limit):
+    with background_usage.call(state, "project_tidy", "claude", proposals.model()) as meter:
+        raw = (call or ask)(system, data, backend, ctx, limit)
+        meter.envelope(raw)
+        meter.row["status"] = "returned"
+        return raw
+
+
 def first_object(text, key):
     decoder, at = json.JSONDecoder(), str(text or "").find("{")
     while at >= 0:
@@ -189,7 +197,7 @@ def backfill(state, chat, topic, *, backend, ctx, log=print, now=None, call=None
     data = json.dumps({"title": found.title, "owner": found.owner,
                        "conclusions": [first_paragraph(text) for text in found.conclusions]}, ensure_ascii=False)
     try:
-        raw = (call or ask)(GIST_SYSTEM, data, backend, ctx, proposals.number("read_seconds"))
+        raw = metered_ask(state, call, GIST_SYSTEM, data, backend, ctx, proposals.number("read_seconds"))
         gist = topic_gist.parse(first_object(answer(raw), "essence") or {})
         if not gist:
             raise Failed("bad_output")
@@ -383,7 +391,7 @@ def judge(state, records, items, *, backend, ctx, focus=None, scope="", lessons=
         for attempt in range(2):
             data = json.dumps(payload(state, records, items, focus=focus, scope=scope, lessons=lessons, full=full),
                               ensure_ascii=False)
-            text = answer((call or ask)(JUDGE_SYSTEM, data, backend, ctx, limit))
+            text = answer(metered_ask(state, call, JUDGE_SYSTEM, data, backend, ctx, limit))
             wanted = first_object(text, "read")
             if attempt == 0 and wanted is not None and first_object(text, "suggestions") is None:
                 chosen = [items[i - 1] for i in _indexes(wanted.get("read"), len(items))][:READ_MAX]
