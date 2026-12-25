@@ -677,12 +677,13 @@ def heard(state_dir, topic_id, text) -> None:
         label = topic_label(Path(state_dir), topic_id) or topic_id[:8]
         project_lead.add_receipt(state_dir, found.id, "owner_said", f"主人在 {label} 里说：{cut(text, SAID)}", thread=topic_id)
         def change(data):
+            wakes = wakes_of(data)
             data["owner_at"] = time.time()
             data.pop("lead_wakes_paused", None)
             unfinish(data)  # A project its lead finished: his word opens it again.
             if projects.folded(data):
                 reopen(data)  # A project folded away for being idle: his word opens it again.
-            data["wakes"] = {**wakes_of(data), "streak": 0, "recent": []}
+            data["wakes"] = {**wakes, "streak": 0}
         projects.update(state_dir, found.id, change)
     except (KeyError, ValueError, OSError):
         return

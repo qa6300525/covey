@@ -861,6 +861,17 @@ class ReceiptTest(Case):
         self.assertIn("先别动 orders 表", item["text"])
         self.assertEqual(self.reload()["wakes"]["streak"], 0)
 
+    def test_owner_word_resets_streak_but_does_not_buy_another_hour_of_wakes(self):
+        self.thread(THREAD, "迁移", 41)
+        recent = [NOW - i for i in range(projects.MAX_WAKES_HOUR)]
+        self.update_wakes(streak=9, recent=recent)
+        project_loop.heard(self.state, THREAD, "照常做")
+        record = self.reload()
+        self.assertEqual(record["wakes"]["streak"], 0)
+        self.assertEqual(record["wakes"]["recent"], recent)
+        self.assertEqual(project_loop.hold(record, NOW), "wakes")
+        self.assertEqual(project_loop.hold(record, NOW + HOUR), "")
+
     def test_the_owner_speaking_elsewhere_is_no_receipt(self):
         write_topic(self.state, topic_id="c" * 32, chat_id=CHAT, harness_id="claude")
         project_loop.heard(self.state, "c" * 32, "你好")
