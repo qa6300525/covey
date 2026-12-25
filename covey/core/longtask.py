@@ -400,7 +400,13 @@ class TaskMonitor:
         waiting = cp.get("requires_user") is True and bool(question)
         retry_stalled = bool(retry) and quiet >= 120
         found = self.progress(wall, quiet, elapsed, waiting or (bool(retry) and not retry_stalled), alive)
+        trace = self.job.tool_trace
+        inputs = [getattr(trace, "input_tokens", None)]
+        sub = getattr(trace, "subtask_usage", None)
+        if isinstance(sub, dict):
+            inputs.extend(level.get("input_tokens") for level in sub.get("levels") or () if isinstance(level, dict))
         return Facts(
+            input_tokens=sum(n for n in inputs if type(n) is int and n > 0),
             elapsed=elapsed, quiet=quiet, alive=alive, finished=alive is False and returncode == 0,
             phase=self.phase, last_event=self.last_event,
             checked=dt.datetime.now().astimezone().strftime('%m-%d %H:%M:%S'),

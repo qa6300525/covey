@@ -451,6 +451,17 @@ class StatusTextTest(unittest.TestCase):
                     long_mode=False, frame=0)
         return Facts(**{**seen, **changes})
 
+    def test_red_warning_is_strict_and_reuses_existing_status_rows(self):
+        from covey.cards.task_status import status_elements
+        self.assertNotIn("🔴", status_text(self.facts(elapsed=2700)))
+        self.assertIn("🔴", status_text(self.facts(elapsed=2701)))
+        self.assertNotIn("🔴", status_text(self.facts(input_tokens=30_000_000)))
+        warning = status_text(self.facts(input_tokens=30_000_001, elapsed=2701))
+        for rows, slim in [(True, False), (False, False), (True, True)]:
+            view = status_elements(warning, rows=rows, slim=slim, io=True)
+            self.assertEqual(len(view), len(status_elements("在做", rows=rows, slim=slim, io=True)))
+            self.assertIn("🔴 本轮运行超过 45 分钟，输入超过 3000 万 token", str(view))
+
     def test_a_short_task_without_a_trace_shows_its_last_event_or_an_ellipsis(self):
         self.assertEqual(status_text(self.facts()), "正在处理本轮消息 ·")
         self.assertEqual(status_text(self.facts(frame=4)), "正在处理本轮消息 · ·")

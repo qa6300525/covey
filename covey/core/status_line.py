@@ -136,6 +136,7 @@ class Facts(NamedTuple):
     # The background tasks that keep the turn open after its reply (core/progress.py background_tasks): their descriptions,
     # '' for one without; the line under 现在： says what the turn still waits for.
     background: tuple = ()
+    input_tokens: int = 0
 
 
 def quiet_note(facts):
@@ -242,7 +243,26 @@ def retry_summary(retry, elapsed, epoch):
             f"本次模型请求尚未成功，{suffix}。\n{reason}可使用停止按钮结束等待。")
 
 
+def usage_warning(facts):
+    """An advisory only. It cannot stop work, change the stuck state or send another message."""
+    reasons = []
+    if facts.elapsed > 45 * 60:
+        reasons.append("运行超过 45 分钟")
+    if facts.input_tokens > 30_000_000:
+        reasons.append("输入超过 3000 万 token")
+    return "🔴 本轮" + "，".join(reasons) if reasons else ""
+
+
 def status_summary(facts):
+    text = _status_summary(facts)
+    warning = usage_warning(facts)
+    if not warning:
+        return text
+    head, sep, rest = text.partition("\n")
+    return head + " · " + warning + sep + rest
+
+
+def _status_summary(facts):
     """The status line in full (the record's ``long_task_summary``): the device's link when it is down, else the
     turn's own (``_summary``) and, for a device's checkpoint past what is mirrored, the line that says so."""
     if facts.device:
@@ -272,7 +292,7 @@ def _summary(facts):
 def status_text(facts):
     """The status line a tick writes to the card (TaskMonitor.update): the summary, or, for a short task
     without a trace, its last checkpoint event or a moving ellipsis."""
-    if (facts.retry or facts.long_mode or facts.waiting or facts.traced
+    if (usage_warning(facts) or facts.retry or facts.long_mode or facts.waiting or facts.traced
             or (facts.device and (turn_words.device_status(facts.device) or turn_words.device_over(facts.device)))):
         return status_summary(facts)
     if facts.last_event != "尚无阶段进展":
