@@ -424,9 +424,21 @@ class TurnTest(Case):
                 self.assertEqual(project_lead.held(self.context(**options)).options[TOOL_LIMIT], HELD)
 
     def test_a_resumed_lead_gets_the_changing_parts_only(self):
-        _, message = self.run_turn(session_id="sid")
+        key = job_key("lead-1", 1)
+        self.lead_job(key, status="running")
+        self.run_turn()
+        from covey.core.jobs import upsert_job_record
+        upsert_job_record(self.state, key, status="done", session_id="sid")
+        job = self.job()
+        job.job_id, job.message_id = 2, "lead-2"
+        def resume(sid, compacting=False):
+            return session.butler_turn(self.context(), job, "叫醒", sid,
+                                       mock.Mock(will_compact=lambda *_: compacting), self.logs.append)[1]
+        message = resume("sid")
         self.assertNotIn("把账单迁到新库", message)
-        self.assertIn("话题（还没有）", message)
+        self.assertNotIn("话题（还没有）", message)
+        self.assertIn("把账单迁到新库", resume("other"))
+        self.assertIn("把账单迁到新库", resume("sid", True))
 
     def test_a_lead_whose_record_is_gone_goes_on_unchanged_and_says_so(self):
         projects.record_path(self.state, PID).unlink()

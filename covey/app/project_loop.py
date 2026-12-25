@@ -94,8 +94,7 @@ CHOICE_CHECKLIST = ("目标检查表里没满足的条目标 dropped，gap 写�
 BATCH_ENV = "COVEY_PROJECT_BATCH_SECONDS"  # 协作 on: how long ordinary receipts are gathered before they wake the lead.
 BATCH_SECONDS = 20
 BATCH_STRETCH = 4  # The oldest receipt of a batch waits at most this many windows, however many keep coming.
-SIBLING_BATCH_SECONDS = 120  # While sibling member topics still execute, routine done receipts coalesce longer.
-SIBLING_MAX_WAIT = 240  # Upper bound for holding routine done receipts while siblings execute.
+GATHER_ENV = "COVEY_PROJECT_GATHER_SECONDS"
 LIMIT_REST = 600  # A lead turn that failed on a limit with no retry to come: the next wake waits this long after it ended.
 LIMIT_CODES = ("rate_limited", "quota_exhausted", "server_fault")
 OWN_WAKES = ("start", "owner_choice")  # The owner's own doing: wakes the lead once even while it waits out a limit.
@@ -1487,10 +1486,21 @@ def batch_seconds() -> float:
     return value if 0 <= value < 3600 else float(BATCH_SECONDS)  # Also NaN and infinity.
 
 
+def gather_seconds() -> float:
+    """Quiet interval for routine results while sibling topics run, shared with topic-first gathering."""
+    try:
+        value = float(cenv.get(GATHER_ENV, GATHER_SECONDS))
+    except (TypeError, ValueError):
+        return GATHER_SECONDS
+    return value if 0 <= value < 3600 else GATHER_SECONDS
+
+
 def urgent(item) -> bool:
     """Whether the receipt ``item`` wakes the lead at once, never gathered: a ``start``, the owner's choice on a pause card,
     a held question (it waits only 180 seconds), a 协作 gap (core/collab.py RECEIPT_WAKES)."""
-    return item.get("kind") in ALWAYS_WAKE or collab.RECEIPT_WAKES.get(item.get("kind")) is True
+    kind = item.get("kind")
+    return (kind in (*ALWAYS_WAKE, "asked", "blocked", "failed") or collab.RECEIPT_WAKES.get(kind) is True
+            or (kind == "thread_end" and not _routine_done_receipt(item)))
 
 
 def settling(pending, now) -> bool:
@@ -1510,15 +1520,15 @@ def _routine_done_receipt(item) -> bool:
     if item.get("kind") != "thread_end":
         return False
     outcome = str(item.get("outcome") or "")
-    if outcome:
-        return outcome == "done"
     txt = str(item.get("text") or "")
-    return not any(bad in txt for bad in ("失败", "出错", "已取消", "已停止"))
+    if "阻塞" in txt or "卡住" in txt:
+        return False
+    return outcome == "done" if outcome else not any(bad in txt for bad in ("失败", "出错", "已取消", "已停止"))
 
 
 def sibling_running_hold(state_dir, record, pending, now) -> bool:
     """Event-graded lead wake: while other member topics of the project are still actively executing, hold purely routine
-    intermediate ``done`` receipts up to SIBLING_BATCH_SECONDS (max SIBLING_MAX_WAIT) so the lead does not wake after every
+    intermediate ``done`` receipts for one quiet interval (at most two intervals) so the lead does not wake after every
     single sub-turn just to say it is still waiting on siblings. Releases immediately when all member topics finish, or when
     any failure/cancellation, question, owner message or gap arrives."""
     if batch_seconds() <= 0 or any(urgent(item) for item in pending):
@@ -1530,7 +1540,8 @@ def sibling_running_hold(state_dir, record, pending, now) -> bool:
     if not members or not running_turns(state_dir, members):
         return False
     times = [float(item.get("at") or 0) for item in active_items]
-    return bool(times) and (now - max(times) < SIBLING_BATCH_SECONDS) and (now - min(times) < SIBLING_MAX_WAIT)
+    window = gather_seconds()
+    return bool(times) and now - max(times) < window and now - min(times) < 2 * window
 
 
 def others_running(state_dir, record, besides) -> bool:
@@ -1558,9 +1569,10 @@ def receipt_status(state_dir, item) -> str:
 def gathering(state_dir, record, pending, now) -> bool:
     """话题优先: hold purely routine done receipts up to GATHER_SECONDS while sibling member topics still execute."""
     ends = [item for item in pending if collab.RECEIPT_WAKES.get(item.get("kind")) is not False]
-    if not ends or any(item.get("kind") != "thread_end" or receipt_status(state_dir, item) != "done" for item in ends):
+    if not ends or any(urgent(item) or item.get("kind") != "thread_end"
+                       or receipt_status(state_dir, item) != "done" for item in ends):
         return False
-    if now - min(float(item.get("at") or 0) for item in ends) >= GATHER_SECONDS:
+    if now - min(float(item.get("at") or 0) for item in ends) >= gather_seconds():
         return False
     return others_running(state_dir, record, {str(item.get("thread") or "") for item in ends})
 

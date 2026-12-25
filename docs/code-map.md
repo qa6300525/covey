@@ -122,6 +122,7 @@
 | `app/project_tidy.py` | 整理专项: projects grow out of the topics by a mechanism, not by the one look the butler takes when it opens a … |
 | `app/project_tools.py` | The tools of a project's lead, handlers as app/butler_env.py describes them |
 | `app/projects.py` | 专项的升级、直接开专项和降级 |
+| `app/prompt_delta.py` | Per-turn fingerprints for resumed prompts |
 | `app/prompts.py` | Shared prompt builders: the bridge rules and each turn's message |
 | `app/proxy.py` | Proxy replies (代答), the Bridge's side |
 | `app/proxy_commands.py` | Proxy replies (代答): what the 代答设置 card asks for, its settings, and finding the contacts to whitelist |

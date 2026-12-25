@@ -404,7 +404,8 @@ def butler_turn(ctx, job, prompt, session_id, compaction, log, harness=None):
     if not traits.own_turn:
         return ctx, prompt
     if traits is contract.LEAD:  # A project's lead (app/project_lead.py): its own rules, state pack and tools.
-        return project_lead.lead_turn(ctx, job, prompt, session_id, log, RELEASE)
+        compacting = bool(session_id and compaction and compaction.will_compact(ctx, session_id))
+        return project_lead.lead_turn(ctx, job, prompt, session_id, log, RELEASE, compacting=compacting)
     track = butler_tracks.track_of(job.topic_id, job.chat_id) or 0
     # Before the snapshot and the session: an idle compaction under way stops, its request back for this turn's end.
     # A track starting fresh (not session_id) may fork the root butler's session, so stop root idle compaction too.

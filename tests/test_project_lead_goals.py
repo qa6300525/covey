@@ -184,6 +184,32 @@ class ChecklistToolTest(ToolsCase):
         self.assertTrue(done["ok"], done)
         self.assertEqual(self.reload()["state"], projects.DONE)
 
+    def test_resume_folds_only_unchanged_met_items_and_diffs_memory(self):
+        record = dict(self.reload(), checklist=CHECKLIST, memory=[
+            {"id": "m1", "kind": "fact", "text": "旧库时区", "at": NOW},
+            {"id": "m2", "kind": "fact", "text": "旧库名称", "at": NOW}])
+        plain = project_lead.state_pack(self.state, record, "k", full=False, receipts=[])
+        self.assertNotIn("对账报告", plain)
+        from covey.app.prompt_delta import PromptDelta
+        first = PromptDelta()
+        full = project_lead.state_pack(self.state, record, "k", full=True, receipts=[], delta=first)
+        self.assertIn("对账报告", full)
+        self.assertIn("旧库时区", full)
+        record["memory"][1]["text"] = "新库名称"
+        second = PromptDelta(first.current)
+        resumed = project_lead.state_pack(self.state, record, "k2", full=False, receipts=[], delta=second)
+        for expected in ("1 条已完成", "c2", "导出 2024 年账单", "新库名称", "还没满足"):
+            self.assertIn(expected, resumed)
+        self.assertNotIn("旧库时区", resumed)
+        self.assertNotIn("对账报告", resumed)
+        record["checklist"] = {**CHECKLIST, "items": [CHECKLIST["items"][0],
+                               dict(CHECKLIST["items"][1], evidence="补充证据")]}
+        changed = project_lead.state_pack(self.state, record, "k3", full=False, receipts=[],
+                                          delta=PromptDelta(second.current))
+        self.assertIn("补充证据", changed)
+        self.assertNotIn("旧库时区", changed)
+        self.assertNotIn("新库名称", changed)
+
     def test_an_item_not_met_in_the_record_holds_the_finish(self):
         projects.update(self.state, PID, lambda record: record.update(checklist=CHECKLIST))
         refused = self.tool("project_finish", summary="做完了")
@@ -382,6 +408,16 @@ class BatchTest(Loop):
         self.assertEqual(self.queued, [])
         self.loop.tick(NOW + 20 * 4)  # The newest came 5 s ago; the oldest waited four windows.
         self.assertEqual(len(self.queued), 1)
+
+    def test_failed_or_blocked_receipts_bypass_all_gathering(self):
+        for outcome in ("failed", "blocked", "waiting_user"):
+            item = {"kind": "thread_end", "at": NOW, "outcome": outcome}
+            self.assertFalse(project_loop.settling([item], NOW))
+        with mock.patch.dict(os.environ, {"COVEY_PROJECT_GATHER_SECONDS": "75"}):
+            self.assertEqual(project_loop.gather_seconds(), 75)
+            with mock.patch.object(project_loop, "running_turns", return_value=True):
+                pending = [{"kind": "thread_end", "at": NOW, "outcome": "done"}]
+                self.assertFalse(project_loop.sibling_running_hold(self.state, {"threads": [THREAD]}, pending, NOW + 75))
 
     def test_a_start_a_choice_a_question_or_a_gap_wakes_at_once(self):
         for kind in ("start", "owner_choice", "question", collab.RECEIPT_GAP):
