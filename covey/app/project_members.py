@@ -221,7 +221,11 @@ def move_topic(state, from_pid, to_pid, topic, *, why="", by="owner", log=None,
                 raise ValueError("这个话题现在不在任何专项里")
             if found.role == projects.LEAD:
                 raise ValueError("负责人话题不能在专项之间移动")
-            if found.id != from_pid:
+            if found.id not in (from_pid, to_pid) or (
+                found.id == to_pid
+                and topic not in (src.get("threads") or ())
+                and topic in (dst.get("threads") or ())
+            ):
                 raise ValueError("这个话题现在已经不在原专项里了")
 
             from_name = cut(src.get("name"), 30) or "原专项"
@@ -249,6 +253,21 @@ def move_topic(state, from_pid, to_pid, topic, *, why="", by="owner", log=None,
                 dst = projects.update(state, to_pid, project_loop.reopen)
 
             leave_note = f"已移去专项「{to_name}」"
+
+            # Carry over in-flight held receipts (retry_held / council_held) before removing from source (dedup by key).
+            held_rows = {
+                held_key: [r for r in (src.get(held_key) or ()) if isinstance(r, dict) and r.get("topic") == topic]
+                for held_key in (project_loop.RETRY_HELD, project_loop.COUNCIL_HELD)
+            }
+            if any(held_rows.values()):
+                def carry_held(data):
+                    for held_key, rows in held_rows.items():
+                        have = {r.get("key") for r in (data.get(held_key) or ()) if isinstance(r, dict)}
+                        fresh = [r for r in rows if r.get("key") not in have]
+                        if fresh:
+                            data[held_key] = [*(data.get(held_key) or ()), *fresh]
+
+                dst = projects.update(state, to_pid, carry_held)
 
             def clean_source(data):
                 threads = data.get("threads")

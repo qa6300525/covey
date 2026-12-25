@@ -12,7 +12,7 @@ import time
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from covey.core import devices
+from covey.core import devices, env as cenv
 from covey.core.locks import LOCK, topic_lock
 from covey.core.state import read_json, write_json
 from covey.core.paths import component_dir, expand_user
@@ -24,7 +24,16 @@ __all__ = ["LOCK", "RUN_MODES", "add_topic_worktree", "add_workspace", "bind_top
            "resolve_binding", "resolve_selection", "resolve_worktree_base", "set_default_workspace", "topic_context",
            "topic_lock", "touch_workspace", "visible_workspaces", "workspace", "workspace_locked", "worktree_root"]
 RUN_MODES = {"direct": "原目录", "worktree": "独立 worktree"}
-AUTO_WORKTREE_TRUNK_CANDIDATES = ("origin/cmy/main", "origin/main", "main", "master", "HEAD")
+AUTO_WORKTREE_BASE_ENV = "COVEY_AUTO_WORKTREE_BASE"
+AUTO_WORKTREE_TRUNK_CANDIDATES = ("origin/HEAD", "origin/main", "main", "master", "HEAD")
+
+
+def _trunk_candidates() -> tuple[str, ...]:
+    raw = str(cenv.get(AUTO_WORKTREE_BASE_ENV, "") or "").strip()
+    if not raw:
+        return AUTO_WORKTREE_TRUNK_CANDIDATES
+    custom = [item.strip() for item in raw.replace("，", ",").split(",") if item.strip()]
+    return tuple(dict.fromkeys([*custom, *AUTO_WORKTREE_TRUNK_CANDIDATES]))
 
 
 def worktree_root() -> Path:
@@ -51,15 +60,15 @@ def resolve_worktree_base(repo_dir: Path, base_ref: str = "", *, timeout: int = 
     ref = str(base_ref or "").strip()
     if ref:
         try:
-            commit = _git("rev-parse", "--verify", f"{ref}^{{commit}}", cwd=repo_dir, timeout=timeout)
+            commit = _git("--no-optional-locks", "rev-parse", "--verify", f"{ref}^{{commit}}", cwd=repo_dir, timeout=timeout)
             resolved_ref = ref
         except ValueError as exc:
             raise ValueError(f"找不到指定的建树起点「{ref}」：{exc}") from None
     else:
         commit, resolved_ref = "", ""
-        for candidate in AUTO_WORKTREE_TRUNK_CANDIDATES:
+        for candidate in _trunk_candidates():
             try:
-                commit = _git("rev-parse", "--verify", f"{candidate}^{{commit}}", cwd=repo_dir, timeout=timeout)
+                commit = _git("--no-optional-locks", "rev-parse", "--verify", f"{candidate}^{{commit}}", cwd=repo_dir, timeout=timeout)
                 resolved_ref = candidate
                 break
             except ValueError:
@@ -67,7 +76,7 @@ def resolve_worktree_base(repo_dir: Path, base_ref: str = "", *, timeout: int = 
         if not commit:
             raise ValueError("无法解析仓库建树起点提交")
     try:
-        dirty = bool(_git("status", "--porcelain", cwd=repo_dir, timeout=min(timeout, 15)))
+        dirty = bool(_git("--no-optional-locks", "status", "--porcelain", cwd=repo_dir, timeout=min(timeout, 15)))
     except ValueError:
         dirty = False
     return commit, resolved_ref, dirty
@@ -111,12 +120,15 @@ def add_topic_worktree(plan: dict, *, timeout: int = 300) -> tuple[Path, str]:
 
 def remove_topic_worktree(top: str | Path, dest: str | Path, branch: str = "", *, force: bool = False,
                           timeout: int = 60) -> None:
-    """Best-effort cleanup of a failed or aborted topic worktree and its branch; never raises."""
+    """Best-effort cleanup of a failed or aborted topic worktree and its branch; never raises.
+
+    Uses ``--force --force`` when ``force=True`` so a worktree left in ``locked initializing`` after a SIGKILL timeout
+    is unlocked and removed cleanly alongside its branch."""
     import shutil
     top_path = Path(str(top))
     dest_path = Path(str(dest))
     try:
-        args = ["worktree", "remove", *(["--force"] if force else []), str(dest_path)]
+        args = ["worktree", "remove", *(["--force", "--force"] if force else []), str(dest_path)]
         _git(*args, cwd=top_path, timeout=timeout)
     except (ValueError, OSError):
         if force and dest_path.exists():
@@ -143,26 +155,40 @@ def _is_under_path(candidate: str, root: Path) -> bool:
 
 
 def _worktree_trunk_ref(top: Path, timeout: int = 15) -> str:
-    for candidate in AUTO_WORKTREE_TRUNK_CANDIDATES:
+    for candidate in _trunk_candidates():
         try:
-            _git("rev-parse", "--verify", f"{candidate}^{{commit}}", cwd=top, timeout=timeout)
+            _git("--no-optional-locks", "rev-parse", "--verify", f"{candidate}^{{commit}}", cwd=top, timeout=timeout)
             return candidate
         except ValueError:
             continue
     return "HEAD"
 
 
-def _branch_merged(top: Path, branch: str, timeout: int = 20) -> tuple[bool, str]:
-    """Whether every commit on ``branch`` is already in the repo's trunk (via ``git cherry``, squash/rebase safe)."""
+def _worktree_merged(top: Path, dest: Path, branch: str, timeout: int = 20) -> tuple[bool, str]:
+    """Whether the worktree's actual ``HEAD`` (and recorded branch) are merged into trunk (via ``git cherry``).
+
+    Checking ``dest``'s ``HEAD`` catches commits made after ``git checkout -b`` or ``git branch -m`` inside the
+    worktree; a missing recorded branch is treated as unknown rather than merged."""
     if not branch:
         return False, "缺少分支名"
     try:
-        _git("rev-parse", "--verify", f"refs/heads/{branch}", cwd=top, timeout=timeout)
-    except ValueError:
-        return True, "分支已删除"
+        head_sha = _git("--no-optional-locks", "rev-parse", "--verify", "HEAD^{commit}", cwd=dest, timeout=timeout)
+    except ValueError as exc:
+        return False, f"无法读取 worktree 当前 HEAD（{exc}）"
     trunk = _worktree_trunk_ref(top, timeout=min(timeout, 15))
     try:
-        out = _git("cherry", trunk, branch, cwd=top, timeout=timeout)
+        head_out = _git("--no-optional-locks", "cherry", trunk, head_sha, cwd=dest, timeout=timeout)
+    except ValueError as exc:
+        return False, f"当前 HEAD 合并检查失败（{exc}）"
+    head_unmerged = [line for line in head_out.splitlines() if line.startswith("+ ")]
+    if head_unmerged:
+        return False, f"当前 HEAD 仍有 {len(head_unmerged)} 个提交未合入 {trunk}"
+    try:
+        _git("--no-optional-locks", "rev-parse", "--verify", f"refs/heads/{branch}", cwd=top, timeout=timeout)
+    except ValueError:
+        return False, f"登记分支 {branch} 不存在（状态未知）"
+    try:
+        out = _git("--no-optional-locks", "cherry", trunk, branch, cwd=top, timeout=timeout)
     except ValueError as exc:
         return False, f"合并检查失败（{exc}）"
     unmerged = [line for line in out.splitlines() if line.startswith("+ ")]
@@ -304,12 +330,12 @@ def inspect_managed_worktrees(state_dir: Path, *, idle_days: int = 7, now: float
         if not top_path.is_dir():
             kept.append({**entry, "reason": "主仓库目录不存在"})
             continue
-        merged, merge_note = _branch_merged(top_path, info["branch"])
+        merged, merge_note = _worktree_merged(top_path, dest_path, info["branch"])
         if not merged:
             kept.append({**entry, "reason": merge_note})
             continue
         try:
-            dirty_out = _git("status", "--porcelain", "--ignored", cwd=dest_path, timeout=20)
+            dirty_out = _git("--no-optional-locks", "status", "--porcelain", "--ignored", cwd=dest_path, timeout=20)
         except ValueError as exc:
             kept.append({**entry, "reason": f"工作区状态检查失败（{exc}）"})
             continue

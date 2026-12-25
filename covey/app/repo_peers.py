@@ -13,6 +13,7 @@ import threading
 import time
 from pathlib import Path
 
+from covey.core import turn_source
 from covey.core.butler import is_butler_topic
 from covey.core.jobs import running_job_records, select_job_records
 from covey.core.state import epoch_seconds, read_object
@@ -114,7 +115,7 @@ def _is_active_write_record(state_dir: Path, record: dict, *, exclude_topic: str
     other = record.get("topic_id")
     if not other or other == exclude_topic or record.get("device") or record.get("kind", "chat") != "chat":
         return False
-    if record.get("read_only") is True or record.get("turn_source") == "collab" or record.get("collab_channel"):
+    if record.get("read_only") is True or turn_source.behavior(record).read_only:
         return False
     status = str(record.get("status") or "")
     changed = epoch_seconds(str(record.get("updated_at") or record.get("created_at") or ""))
@@ -129,7 +130,7 @@ def _is_active_write_record(state_dir: Path, record: dict, *, exclude_topic: str
     if is_butler_topic(other, record.get("chat_id")):
         return False
     topic_data = read_object(topic_file(state_dir, other))
-    if topic_data.get("proxy"):
+    if topic_data.get("proxy") or topic_data.get("collab_channel"):
         return False
     return True
 
@@ -255,5 +256,8 @@ def note(ctx, job, now=None) -> str:
     more = f"等 {len(shown_names)} 个话题" if len(shown_names) > SHOWN else ""
     prefix = "同一个仓库里还有话题在做：" + "、".join(shown_names[:SHOWN]) + more + "。"
     if same_dir:
-        return prefix + f"其中 {len(same_dir)} 个话题正在同一个物理目录写入，" + SAME_DIR_RULE
+        # Name the exact topics sharing the same physical checkout (using 「」 so 《 count stays bounded by SHOWN).
+        same_labels = [item.replace("《", "「").replace("》", "」") for item in same_dir[:SHOWN]]
+        same_more = f"等 {len(same_dir)} 个话题" if len(same_dir) > SHOWN else ""
+        return prefix + f"其中 {'、'.join(same_labels)}{same_more} 正在同一个物理目录写入，" + SAME_DIR_RULE
     return prefix + RULE

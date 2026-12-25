@@ -485,14 +485,16 @@ class Projects:
                      else f"拆去了新专项「{cut(record.get('name'), 30)}」")
         for topic in origin.get("topics") or ():
             found = projects.topic_project(state, topic)
-            if found is not None and found.id == pid:
-                continue
-            if found is not None and from_pid and found.id == from_pid and from_pid != pid:
+            half = (found is not None and found.id == pid and bool(from_pid) and from_pid != pid
+                    and topic in (projects.read_record(state, from_pid).get("threads") or ()))
+            if found is not None and from_pid and from_pid != pid and (found.id == from_pid or half):
                 try:
                     move_topic(state, from_pid, pid, topic, why=move_why, by=move_by,
                                log=self.env.runtime.log, emit_joined=False, went=move_went)
                 except ValueError:
                     pass
+                continue
+            if found is not None and found.id == pid:
                 continue
             if found is not None and found.id != pid:
                 continue  # Another project's since it was proposed: left there.

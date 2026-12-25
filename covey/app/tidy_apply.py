@@ -119,18 +119,27 @@ class Applier:
                 if gone and projects.is_pinned(gone):
                     return False, f"专项「{gone.get('name') or '专项'}」已置顶，不能被合并取消"
             into = f"随合并转进专项「{facts.project_name(state, kept)[:30]}」"
+            blocked: list[str] = []
             for other in record["projects"][1:]:
                 gone = projects.read_record(state, other)
                 if not gone or gone.get("state") not in (projects.ACTIVE, projects.PAUSED):
                     continue
+                failed_here: list[str] = []
                 for topic in list(gone.get("threads") or ()):
                     try:
                         move_topic(state, other, kept, topic, why="从合并的专项转来", by="tidy",
                                    log=self.runtime.log, went=into)
-                    except (ValueError, KeyError):
-                        pass
+                    except (ValueError, KeyError) as exc:
+                        failed_here.append(str(exc) or topic[:8])
+                remaining = projects.read_record(state, other).get("threads") or ()
+                if failed_here or remaining:
+                    reason = failed_here[0] if failed_here else f"仍有 {len(remaining)} 个话题未移出"
+                    blocked.append(f"「{gone.get('name') or other[:6]}」（{reason}）")
+                    continue
                 project_end.end(state, other, projects.CANCELLED, projects.MERGED,
                                 topics=getattr(self.env, "topics", None), log=self.runtime.log)
+            if blocked:
+                return False, f"合并受阻，以下原专项未结束：{'、'.join(blocked)}"
             if record.get("name") and not proposals.owner_named(current):
                 projects.update(state, kept, lambda data: data.update(name=record["name"]))
             return True, f"已合并进「{projects.read_record(state, kept).get('name')}」"

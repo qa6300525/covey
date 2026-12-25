@@ -367,9 +367,9 @@ def project_topic_start(env, request):
     answer = butler_topics.topic_start(env, dataclasses.replace(request, args=args))
     topic = answer.get("data", {}).get("topic_id")
     if topic:
-        # Guard against duplicate membership when a replayed request belongs to a topic that has since moved elsewhere.
+        # Guard against duplicate membership when a replayed request belongs to a topic that has since moved or left.
         current_owner = projects.topic_project(state, topic)
-        if current_owner is None or current_owner.id == pid:
+        if current_owner is not None and current_owner.id == pid:
             projects.add_member(env.state_dir, pid, topic)  # Again for a request that ran before: once only.
         acted(env, pid, request, "start")
         if chosen_req is not None:

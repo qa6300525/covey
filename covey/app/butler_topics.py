@@ -180,7 +180,6 @@ def _prepare_auto_worktree(env, request, path, record, config, args) -> tuple[bo
     }
     if dirty_source:
         plan["dirty_source"] = True
-    record.pop("worktree_planned", None)
     save(path, record)
     return True, ""
 
@@ -914,6 +913,7 @@ def bind_topic(env, app, request, path, record, args, event, config, kind="main"
                 data["origin"]["launch"] = launch_draft(plan)
             write_json(target.history_path.parent / "topic.json", data, ensure_ascii=False, indent=2)
         record["topic_id"] = target.topic_id
+        record.pop("worktree_planned", None)
         save(path, record)
         if plan["start"]:
             touch_workspace(target.state_dir, target.default_workdir, plan["workspace"])

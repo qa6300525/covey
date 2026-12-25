@@ -2,6 +2,7 @@
 launch_submit recovery and read-only managed worktree maintenance inventory (design-v1.md v1.2)."""
 from __future__ import annotations
 
+import dataclasses
 import itertools
 import os
 import subprocess
@@ -171,6 +172,13 @@ class ProjectWorkspaceAndAtomicMoveTest(_Stage1UnifiedCase):
         self.assertTrue(replay["ok"])
         self.assertNotIn(tid, projects.read_record(self.state, rec["id"])["threads"])
         self.assertIn(tid, projects.read_record(self.state, other["id"])["threads"])
+
+        # After leaving all projects (topic_project is None), replaying must still NOT re-add to source threads.
+        project_members.leave_topic(self.state, other["id"], tid, why="移出")
+        self.assertIsNone(projects.topic_project(self.state, tid))
+        replay2 = project_tools.project_topic_start(self.env, req)
+        self.assertTrue(replay2["ok"])
+        self.assertNotIn(tid, projects.read_record(self.state, rec["id"])["threads"])
 
     def test_state_pack_includes_local_default_workspace_and_live_member_workspaces(self):
         rec = projects.new_record(chat_id=CHAT, name="测试专项", goal="目标", workspace="repo-a")
@@ -515,6 +523,298 @@ class ManagedWorktreeInventoryAndLaunchRecoveryTest(unittest.TestCase):
         self.assertEqual(read_object(form_path)["status"], "worktree_failed")
         self.assertNotIn("launching", read_object(tdir / "topic.json"))
         app.messenger.reply.assert_not_called()
+
+    def test_launch_submit_restart_gate_abandons_creating_worktree_cleanly(self):
+        import contextlib
+        tid = "8" * 32
+        tdir = self.state / "topics" / tid
+        tdir.mkdir(parents=True)
+        form_path = self.state / "launch-forms" / ("b" * 24 + ".json")
+        write_json(tdir / "topic.json", {"topic_id": tid, "harness_id": "claude", "launching": form_path.stem})
+        write_json(form_path, {
+            "status": launch_submit.WORKTREE_STATUS,
+            "chat_id": CHAT,
+            "pending": {"worktree": {"top": str(self.repo), "dest": str(self.wt_root / "y"), "branch": "b", "subdir": "."}},
+        })
+        ctx = SimpleNamespace(state_dir=self.state, topic_id=tid, history_path=tdir / "history.jsonl")
+        app = SimpleNamespace(
+            runtime=SimpleNamespace(log=mock.Mock(), shutdown=None),
+            messenger=SimpleNamespace(reply=mock.Mock()),
+            topics=None,
+            key=lambda *parts: "-".join(parts),
+            voice=None,
+        )
+
+        @contextlib.contextmanager
+        def gate_none(*_a, **_k):
+            yield None
+
+        with mock.patch("covey.app.launch_submit.add_topic_worktree", return_value=(self.repo, "b")), \
+             mock.patch("covey.core.run_dir.inflight_intent", side_effect=gate_none):
+            launch_submit.finish_worktree_launch(app, ctx, form_path)
+
+        self.assertEqual(read_object(form_path)["status"], "worktree_failed")
+        self.assertNotIn("launching", read_object(tdir / "topic.json"))
+        app.messenger.reply.assert_called_once()
+
+    def test_inspect_managed_worktrees_keeps_young_custom_branch_and_renamed_branch_and_respects_custom_base_env(self):
+        # 1. Idle less than 7 days -> kept.
+        young_dest, _ = self._make_managed_wt("a" * 32, created_days_ago=2)
+        # 2. Topic ran `git checkout -b custom-work` with an unmerged commit while recorded branch stayed at main -> kept.
+        custom_dest, _ = self._make_managed_wt("b" * 32, created_days_ago=10)
+        _git(custom_dest, "checkout", "-b", "custom-work")
+        (custom_dest / "custom.txt").write_text("work\n", encoding="utf-8")
+        _git(custom_dest, "add", "custom.txt")
+        _git(custom_dest, "commit", "-m", "custom branch work")
+        # 3. Topic renamed the recorded branch (`git branch -m`) -> recorded branch missing, must be kept (unknown).
+        renamed_dest, _ = self._make_managed_wt("c" * 32, created_days_ago=10)
+        _git(renamed_dest, "branch", "-m", "renamed-work")
+
+        report = inspect_managed_worktrees(self.state, idle_days=7)
+        reclaim_dests = {item["dest"] for item in report["reclaimable"]}
+        kept_by_dest = {item["dest"]: item["reason"] for item in report["kept"]}
+
+        self.assertEqual(reclaim_dests, set())
+        self.assertIn("静默不足 7 天", kept_by_dest[str(young_dest.resolve())])
+        self.assertIn("当前 HEAD", kept_by_dest[str(custom_dest.resolve())])
+        self.assertIn("不存在", kept_by_dest[str(renamed_dest.resolve())])
+
+        # Verify COVEY_AUTO_WORKTREE_BASE overrides default trunk lookup.
+        from covey.core.workspaces import resolve_worktree_base
+        _git(self.repo, "checkout", "-b", "custom-trunk")
+        (self.repo / "trunk.txt").write_text("t\n", encoding="utf-8")
+        _git(self.repo, "add", "trunk.txt")
+        _git(self.repo, "commit", "-m", "custom trunk")
+        custom_sha = _git(self.repo, "rev-parse", "custom-trunk")
+        _git(self.repo, "checkout", "main")
+        old_base = os.environ.get("COVEY_AUTO_WORKTREE_BASE")
+        try:
+            os.environ["COVEY_AUTO_WORKTREE_BASE"] = "custom-trunk"
+            commit, ref, _ = resolve_worktree_base(self.repo)
+            self.assertEqual((commit, ref), (custom_sha, "custom-trunk"))
+        finally:
+            if old_base is None:
+                os.environ.pop("COVEY_AUTO_WORKTREE_BASE", None)
+            else:
+                os.environ["COVEY_AUTO_WORKTREE_BASE"] = old_base
+
+
+class T520BlockerAndBlindspotRegressionTest(_Stage1UnifiedCase):
+    def setUp(self):
+        super().setUp()
+        repo_peers._cache.clear()
+        self.saved_env = {
+            k: os.environ.get(k)
+            for k in ("COVEY_AUTO_WORKTREE", "COVEY_AUTO_WORKTREE_MAX", "COVEY_AUTO_WORKTREE_BASE", "COVEY_PROJECTS")
+        }
+        os.environ["COVEY_PROJECTS"] = "1"
+        self._init_butler_env()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        self.repo, self.main_sha = _init_repo(self.base / "repo", branch="main")
+        self.wt_root = self.base / "wt-root"
+        write_json(config_path(self.state), {
+            "default": "repo",
+            "workspaces": {"repo": str(self.repo)},
+        })
+
+    def tearDown(self):
+        for k, v in self.saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        repo_peers._cache.clear()
+        self.tmp.cleanup()
+        super().tearDown()
+
+    def test_p1_half_completed_move_resumes_in_step_members_without_split_ownership(self):
+        proj_mgr = Projects(self.env)
+        src = projects.new_record(chat_id=CHAT, name="源专项", goal="源目标", workspace="repo")
+        src, _ = projects.create(self.state, src)
+        tid = "1" * 31 + "a"
+        write_json(topic_file(self.state, tid), {
+            "topic_id": tid, "chat_id": CHAT, "workspace_name": "repo", "origin": {"title": "半途续做测试"},
+        })
+        set_topic_project(self.state, tid, src["id"], projects.MEMBER)
+        projects.add_member(self.state, src["id"], tid)
+        src = projects.read_record(self.state, src["id"])
+
+        real_add = projects.add_member
+        calls = {"n": 0}
+
+        def fail_once(state_dir, pid, topic, **kw):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise OSError("simulated crash right after topic.json switch")
+            return real_add(state_dir, pid, topic, **kw)
+
+        req = SimpleNamespace(id="branch-p1", job_key="jk-p1", args={})
+        with mock.patch("covey.app.butler_topics.find_topic", return_value=("T1", SimpleNamespace(topic_id=tid))), \
+             mock.patch("covey.core.projects.add_member", side_effect=fail_once):
+            ans = proj_mgr.branch(req, src["id"], src, {"title": "续做新专项", "goal": "目标", "topics": ["T1"]})
+        self.assertTrue(ans["ok"], ans)
+        new_pid = ans["data"]["project_id"]
+        # After mid-move failure, topic.json points to new_pid while src.threads still holds tid.
+        self.assertEqual(projects.topic_project(self.state, tid).id, new_pid)
+        self.assertIn(tid, projects.read_record(self.state, src["id"])["threads"])
+        self.assertNotIn(tid, projects.read_record(self.state, new_pid)["threads"])
+
+        # Resuming advance() must complete the remaining half instead of skipping.
+        self.assertTrue(proj_mgr.advance(new_pid))
+        self.assertEqual(projects.topic_project(self.state, tid).id, new_pid)
+        self.assertIn(tid, projects.read_record(self.state, new_pid)["threads"])
+        self.assertNotIn(tid, projects.read_record(self.state, src["id"])["threads"])
+        start_texts = [item["text"] for item in project_lead.peek_receipts(self.state, new_pid) if item.get("kind") == "start"]
+        self.assertTrue(start_texts and "半途续做测试" in start_texts[0])
+
+    def test_p2_split_carries_over_council_held_and_retry_held_receipts(self):
+        from covey.app import project_loop
+        proj_mgr = Projects(self.env)
+        src = projects.new_record(chat_id=CHAT, name="原专项", goal="源目标", workspace="repo")
+        src, _ = projects.create(self.state, src)
+        tid = "2" * 31 + "b"
+        write_json(topic_file(self.state, tid), {
+            "topic_id": tid, "chat_id": CHAT, "workspace_name": "repo", "origin": {"title": "暂挂回执话题"},
+        })
+        set_topic_project(self.state, tid, src["id"], projects.MEMBER)
+        projects.add_member(self.state, src["id"], tid)
+
+        def seed_held(data):
+            data[project_loop.COUNCIL_HELD] = [{"topic": tid, "key": "job-council-1", "council_id": "mc-1"}]
+            data[project_loop.RETRY_HELD] = [{"topic": tid, "key": "job-retry-1", "job_id": 9}]
+
+        src = projects.update(self.state, src["id"], seed_held)
+        req = SimpleNamespace(id="branch-p2", job_key="jk-p2", args={})
+        with mock.patch("covey.app.butler_topics.find_topic", return_value=("T2", SimpleNamespace(topic_id=tid))):
+            ans = proj_mgr.branch(req, src["id"], src, {"title": "承接回执专项", "goal": "目标", "topics": ["T2"]})
+        self.assertTrue(ans["ok"], ans)
+        new_pid = ans["data"]["project_id"]
+        src_after = projects.read_record(self.state, src["id"])
+        dst_after = projects.read_record(self.state, new_pid)
+        self.assertFalse(src_after.get(project_loop.COUNCIL_HELD))
+        self.assertFalse(src_after.get(project_loop.RETRY_HELD))
+        self.assertEqual([r["key"] for r in dst_after.get(project_loop.COUNCIL_HELD) or ()], ["job-council-1"])
+        self.assertEqual([r["key"] for r in dst_after.get(project_loop.RETRY_HELD) or ()], ["job-retry-1"])
+
+    def test_p3_real_git_timeout_cleans_locked_worktree_and_branch(self):
+        # Configure a real slow smudge filter so `git worktree add` genuinely times out (SIGKILL -> locked initializing).
+        (self.repo / ".gitattributes").write_text("slow.dat filter=slow\n", encoding="utf-8")
+        (self.repo / "slow.dat").write_text("payload\n", encoding="utf-8")
+        _git(self.repo, "add", ".gitattributes", "slow.dat")
+        _git(self.repo, "commit", "-m", "add slow file")
+        _git(self.repo, "config", "filter.slow.smudge", "sleep 4; cat")
+        _git(self.repo, "config", "filter.slow.clean", "cat")
+
+        os.environ["COVEY_AUTO_WORKTREE"] = "1"
+        other_tid = "3" * 32
+        write_json(topic_file(self.state, other_tid), {"topic_id": other_tid, "chat_id": CHAT, "workdir": str(self.repo)})
+        upsert_job_record(self.state, "job-busy-p3", job_id=301, topic_id=other_tid, chat_id=CHAT,
+                          status="running", workdir=str(self.repo), kind="chat")
+
+        req = SimpleNamespace(id="req-real-timeout", job_key="jk-real-timeout", args={
+            "title": "真超时清理测试", "prompt": "改代码", "workspace": "repo", "why": "test",
+        })
+        # Do NOT mock remove_topic_worktree: verify real --force --force cleans locked initializing worktree + branch.
+        with mock.patch("covey.core.workspaces.worktree_root", return_value=self.wt_root), \
+             mock.patch.object(butler_topics, "AUTO_WORKTREE_GIT_TIMEOUT", 1):
+            ans = butler_topics.topic_start(self.env, req)
+        self.assertFalse(ans["ok"])
+        self.assertIn("不会回退原目录", ans["text"])
+        wt_list = _git(self.repo, "worktree", "list", "--porcelain")
+        self.assertNotIn("locked", wt_list)
+        self.assertNotIn(str(self.wt_root), wt_list)
+        self.assertEqual(_git(self.repo, "branch", "--list", "bridge/*"), "")
+
+    def test_p4_worktree_created_then_send_root_fails_appears_in_orphan_inventory(self):
+        os.environ["COVEY_AUTO_WORKTREE"] = "1"
+        other_tid = "4" * 32
+        write_json(topic_file(self.state, other_tid), {"topic_id": other_tid, "chat_id": CHAT, "workdir": str(self.repo)})
+        upsert_job_record(self.state, "job-busy-p4", job_id=302, topic_id=other_tid, chat_id=CHAT,
+                          status="running", workdir=str(self.repo), kind="chat")
+
+        req = SimpleNamespace(id="req-send-fail", job_key="jk-send-fail", args={
+            "title": "发卡失败孤儿测试", "prompt": "改代码", "workspace": "repo", "why": "test",
+        })
+        with mock.patch("covey.core.workspaces.worktree_root", return_value=self.wt_root), \
+             mock.patch.object(butler_topics, "send_root", return_value=False):
+            ans = butler_topics.topic_start(self.env, req)
+        self.assertFalse(ans["ok"])
+        # Advance now by 2 hours so the >1h orphan grace period passes.
+        report = inspect_managed_worktrees(self.state, idle_days=7, now=time.time() + 7200)
+        self.assertEqual(len(report["orphans"]), 1)
+        self.assertTrue(Path(report["orphans"][0]["dest"]).is_dir())
+
+    def test_tidy_apply_split_success_and_merge_blocked_keeps_source_active(self):
+        self.env = dataclasses.replace(self.env, projects=Projects(self.env))
+        src = projects.new_record(chat_id=CHAT, name="待拆专项", goal="目标", workspace="repo")
+        src, _ = projects.create(self.state, src)
+        t1, t2 = "5" * 31 + "a", "5" * 31 + "b"
+        for tid in (t1, t2):
+            write_json(topic_file(self.state, tid), {"topic_id": tid, "chat_id": CHAT, "workspace_name": "repo"})
+            set_topic_project(self.state, tid, src["id"], projects.MEMBER)
+            projects.add_member(self.state, src["id"], tid)
+
+        applier = Applier(self.env.runtime, self.env.messenger, self.env.voice, self.env)
+        ctx = SimpleNamespace(state_dir=self.state, profile=self.env.profile)
+        ok, words = applier.apply(ctx, CHAT, {
+            "id": "p-split-ok", "kind": "split", "project": src["id"], "name": "拆出的新专项", "topics": [t1, t2],
+        })
+        self.assertTrue(ok, words)
+        self.assertIn("已拆出专项", words)
+        self.assertEqual(projects.read_record(self.state, src["id"])["threads"], [])
+        new_pid = projects.topic_project(self.state, t1).id
+        self.assertEqual(projects.topic_project(self.state, t2).id, new_pid)
+        self.assertNotEqual(new_pid, src["id"])
+        self.assertEqual(set(projects.read_record(self.state, new_pid)["threads"]), {t1, t2})
+
+        # Blocked merge: expired target must NOT end source project or claim success.
+        expired_dst = projects.new_record(chat_id=CHAT, name="已过期目标", goal="目标")
+        expired_dst["expired"] = True
+        expired_dst, _ = projects.create(self.state, expired_dst)
+        ok_m, msg_m = applier.apply(ctx, CHAT, {
+            "id": "p-merge-blocked", "kind": "merge", "project": expired_dst["id"],
+            "projects": [expired_dst["id"], new_pid],
+        })
+        self.assertFalse(ok_m)
+        self.assertIn("合并受阻", msg_m)
+        self.assertEqual(projects.read_record(self.state, new_pid)["state"], projects.ACTIVE)
+        self.assertEqual(set(projects.read_record(self.state, new_pid)["threads"]), {t1, t2})
+
+    def test_repo_peers_mixed_checkout_names_exact_same_dir_writer_and_excludes_collab_consult(self):
+        wt_plan = plan_topic_worktree(self.repo, "6" * 16, root=self.wt_root, base_commit=self.main_sha, suffix="mix1")
+        wt_dir, _ = add_topic_worktree(wt_plan, timeout=30)
+
+        wt_tid = "6" * 31 + "a"
+        same_tid = "6" * 31 + "b"
+        consult_tid = "6" * 31 + "c"
+        write_json(topic_file(self.state, wt_tid), {"topic_id": wt_tid, "origin": {"title": "独立树任务"}})
+        write_json(topic_file(self.state, same_tid), {"topic_id": same_tid, "origin": {"title": "同目录写任务"}})
+        write_json(topic_file(self.state, consult_tid), {"topic_id": consult_tid, "origin": {"title": "只读咨询任务"}})
+
+        # Topic A runs in a separate worktree; Topic B is waiting_user in main checkout; Topic C is a collab consult turn.
+        upsert_job_record(self.state, "job-wt", job_id=401, topic_id=wt_tid, chat_id=CHAT,
+                          status="running", workdir=str(wt_dir), kind="chat")
+        upsert_job_record(self.state, "job-same", job_id=402, topic_id=same_tid, chat_id=CHAT,
+                          status="waiting_user", workdir=str(self.repo), kind="chat")
+        upsert_job_record(self.state, "job-consult", job_id=403, topic_id=consult_tid, chat_id=CHAT,
+                          status="running", workdir=str(self.repo), kind="chat",
+                          turn_source={"kind": "collab", "version": 1})
+
+        writers = repo_peers.active_checkout_writers(self.state, str(self.repo))
+        self.assertEqual([w["topic_id"] for w in writers], [same_tid])
+
+        ctx = SimpleNamespace(state_dir=self.state, topic_id="7" * 32, workdir=str(self.repo), device=None)
+        job = SimpleNamespace(topic_id="7" * 32, chat_id=CHAT, read_only=False)
+        line = repo_peers.note(ctx, job)
+        self.assertTrue(line.startswith("同一个仓库里还有话题在做："))
+        self.assertIn("同目录写任务", line)
+        self.assertIn("正在同一个物理目录写入", line)
+        # Ensure the same-dir callout names Topic B and does NOT misattribute Topic A.
+        same_part = line.split("正在同一个物理目录写入", 1)[0].split("其中 ", 1)[1]
+        self.assertIn("同目录写任务", same_part)
+        self.assertNotIn("独立树任务", same_part)
+        self.assertLessEqual(line.count("《"), repo_peers.SHOWN)
 
 
 if __name__ == "__main__":

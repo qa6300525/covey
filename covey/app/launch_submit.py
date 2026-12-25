@@ -526,7 +526,8 @@ def finish_worktree_launch(app, ctx, path):
                         return
                     _start_topic(app, ctx, path, record, plan, directory, branch, intent=wt_intent)
         except run_dir.UncertainIntentError:
-            app.runtime.log(f'launch worktree finish uncertain form={path.stem[:12]}; clearing creating_worktree without resending card')
+            wt_note = f' worktree={created["dest"]}' if isinstance(created, dict) and created.get('dest') else ''
+            app.runtime.log(f'launch worktree finish uncertain form={path.stem[:12]}{wt_note}; clearing creating_worktree without resending card')
             with resource_lock(LAUNCH_FORM_LOCK, path):
                 with LOCK:
                     record = read_json(path)
