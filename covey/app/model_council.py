@@ -630,12 +630,16 @@ def ask_council_model(
         return False, "", "stopped"
     with background_usage.call(state, "model_council", harness, model) as meter:
         result = _ask_council_once(env, state, harness, model, system, prompt, workdir=workdir, timeout=timeout,
-                                   stop_event=stop_event, gateway_timeout=gateway_timeout)
+                                   stop_event=stop_event, gateway_timeout=gateway_timeout,
+                                   hard_read_only=hard_read_only)
         meter.row["status"] = "returned" if result[0] else "failed"
         return result
 
 
-def _ask_council_once(env, state, harness, model, system, prompt, *, workdir, timeout, stop_event, gateway_timeout):
+def _ask_council_once(
+    env, state, harness, model, system, prompt, *, workdir, timeout, stop_event, gateway_timeout,
+    hard_read_only: bool = False,
+):
     harness = str(harness or "").strip().lower()
     model = str(model or "").strip()
     ok, text, code = False, "", "root_failed"
