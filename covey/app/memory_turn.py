@@ -49,14 +49,23 @@ def build(ctx, job, owner_turn) -> tuple[list, int]:
     return memory.select(gather(ctx, job, owner_turn))
 
 
-def block_with_items(ctx, job, *, owner_turn) -> tuple[str, list | None]:
+def block_with_items(ctx, job, *, owner_turn, delta=None, rules=True) -> tuple[str, list | None]:
     """Build the memory block AND return the selected ``kept`` items so ``record()`` avoids a second disk scan."""
     try:
         if not active(ctx):
             return "", None
         kept, left = build(ctx, job, owner_turn)
         topic_id = getattr(job, "topic_id", "") or ctx.topic_id
-        return memory_block(kept, left, project_context.memory_view(ctx, job, redacted=redacted(ctx, topic_id))), kept
+        view = project_context.memory_view(ctx, job, redacted=redacted(ctx, topic_id))
+        shown = kept
+        removed = []
+        if delta is not None:
+            shown = [item for item in kept if delta.changed("memory:" + str(item["n"]), item)]
+            removed = delta.removed("memory:")
+        text = memory_block(shown, left, view, rules=rules)
+        if removed:
+            text += "\n已移出当前记忆，勿继续套用：" + "、".join(removed)
+        return text.strip(), kept
     except (OSError, ValueError):  # the turn goes on without it
         return "", None
 

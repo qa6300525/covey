@@ -375,6 +375,29 @@ class ResumeRulesTest(TurnCase):
         self.assertIn(MEMORY_HEAD, prompt)
         self.assertNotIn(RESUME_RULES_SAME, prompt)
 
+    def test_system_rules_pin_memory_guide_and_send_changes_only_even_at_refresh(self):
+        self.env(**{runs_module.RESUME_RULES_ENV: "1"})
+        fixed = self.runs.fixed_rules(self.ctx, self.job(job_id=1, topic=TOPIC))
+        self.assertIn(MEMORY_RULES[0], fixed)
+        def turn(n, compacting=False):
+            job = self.job(job_id=n, topic=TOPIC, session_id="s1")
+            write_job(self.state, f"om{n}", job_id=n, topic_id=TOPIC, status="done", session_id="s1")
+            return self.runs._with_rules(self.ctx, job, "MSG", "pinned", fresh=False, rules_session=True,
+                                         updated_fixed="固定规则第二版", compacting=compacting)
+        first = turn(1)
+        self.assertIn("发版前先跑全量", first)
+        self.assertIn("固定规则第二版", first)
+        self.assertNotIn(MEMORY_RULES[0], first)
+        principles.save(self.state, "owner", "提交前先跑 lint")
+        second = turn(2)
+        self.assertIn("提交前先跑 lint", second)
+        self.assertNotIn("发版前先跑全量", second)
+        self.assertNotIn("固定规则第二版", second)
+        self.assertIn(RESUME_RULES_SAME, turn(3))
+        recovered = turn(4, True)
+        self.assertIn("固定规则第二版", recovered)
+        self.assertIn("发版前先跑全量", recovered)
+
     def test_rules_session_short_resumed_turn_still_records_memory_ids_for_void(self):
         job1 = self.job(job_id=1, topic=TOPIC, session_id="s1")
         write_job(self.state, "om1", job_id=1, topic_id=TOPIC, status="done", session_id="s1")

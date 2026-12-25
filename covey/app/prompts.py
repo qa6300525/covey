@@ -377,7 +377,7 @@ def _voided_part(item) -> str:
     return "已替代" if item.get("valid") == "superseded" else "已完结" if item.get("valid") == "done" else "已作废"
 
 
-def memory_block(kept, left: int = 0, project=None) -> str:
+def memory_block(kept, left: int = 0, project=None, *, rules=True) -> str:
     """The memory block of a turn: its items (core/memory.py select), each a ``memory_line``, then how many were left out; with
     ``project`` (core/memory.py project_view of the turn's project) what its parts left out, the lines voided since the topic's
     previous turn and the version; then the rules that say who counts (with a project's lines, what its parts are, and of an
@@ -394,6 +394,8 @@ def memory_block(kept, left: int = 0, project=None) -> str:
         lines += [VOIDED_HEAD, *(f"- {_voided_part(item)}：{item['text']}" for item in view["voided"])]
     if view["items"] or view["voided"]:
         lines.append(f"专项记忆版本 {view['version']}。")
+    if not rules:
+        return "\n".join(lines)
     projects_lines = [item for item in (*kept, *view["voided"]) if item["scope"] == core_memory.PROJECT]
     return "\n".join([*lines, *MEMORY_RULES, *(MEMORY_LAYER_RULES if projects_lines else ()),
                       *((NO_ORIGIN_RULE,) if any(unsourced(item) for item in kept) else ())])

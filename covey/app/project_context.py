@@ -139,7 +139,7 @@ def collect_progress(state, pid, topic, job, checkpoint):
         project_progress.add(state, pid, rows)
 
 
-def block(ctx, job, *, resumed: bool) -> str:
+def block(ctx, job, *, resumed: bool, delta=None) -> str:
     """The project block for ``job``'s turn in ``ctx``'s topic: '' unless it is a topic of a project that is not cancelled.
     ``resumed``: the memory alone (the session read the library's index when it began). With COVEY_MEMORY=1 the memory is in
     the one memory block (app/memory_turn.py), so only the library's index and focus items are here."""
@@ -155,7 +155,15 @@ def block(ctx, job, *, resumed: bool) -> str:
         if not projects.memory_enabled():
             return hint
         goal, checklist = _member_focus(record, topic_id)
-        memory = [] if core_memory.enabled() else project_memory_lines(memory_view(ctx, job))
+        memory = []
+        if not core_memory.enabled():
+            view = memory_view(ctx, job)
+            if delta is not None:
+                for room in view["parts"].values():
+                    room["kept"] = [item for item in room["kept"] if delta.changed("project:" + item["ref"], item)]
+                    if resumed:
+                        room["left"] = []
+            memory = project_memory_lines(view)
         library = [] if resumed else ["- " + line for line in project_library.index_lines(state, pid)]
         context = project_block(record.get("name"), memory, library, limit=None, goal=goal, checklist=checklist)
         return "\n\n".join(filter(None, (context, hint)))

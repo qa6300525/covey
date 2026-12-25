@@ -24,7 +24,8 @@ from covey.core.statuses import ENDED
 from covey.app.leftovers import stop_task_leftovers
 from covey.app.butler import butler_turn
 from covey.app.harnesses import filter_listed_fallbacks
-from covey.app.prompts import (FULL_SHARE, MEMORY_FIX_RULE, REMEMBER_RULE, RESUME_RULES_SAME, bridge_rules, earlier_history,
+from covey.app.prompt_delta import PromptDelta
+from covey.app.prompts import (FULL_SHARE, MEMORY_FIX_RULE, MEMORY_LAYER_RULES, MEMORY_RULES, NO_ORIGIN_RULE, REMEMBER_RULE, RESUME_RULES_SAME, bridge_rules, earlier_history,
                                         first_turn_message, member_rules, principles_block, context_full, resume_message,
                                         resume_reminders, workspace_block)
 from covey.app.sessions import mark_system_rules, pinned_system_rules, started_with_system_rules
@@ -34,7 +35,7 @@ from covey.cards.trace_view import BRIDGE_NOTE
 from covey.core.attachments import encoded_size, fit_images, native_image_attachments
 from covey.core import criteria, devices, exec_targets, model_health, projects, subagents as core_subagents, topic_first, turn_source, turn_words
 from covey.core import env as cenv
-from covey.core.checkpoint import (LEAD_RULE, audit_recovery, checkpoint_note, checkpoint_rules, gist_note, images_note,
+from covey.core.checkpoint import (LEAD_RULE, TOPIC_GIST_RULE, audit_recovery, checkpoint_note, checkpoint_rules, gist_note, images_note,
                                             needs_owner, normalize_questions, question_summary, read_checkpoint,
                                             release_user_wait)
 from covey.core.harness import (CONSULT, LEAD, TOOL_LIMIT, BridgeContext, JobCancelled, RunCallbacks, RunInputs, RunRequest, RunResult,
@@ -298,10 +299,13 @@ class Runs:
             checkpoint=self.checkpoint_rules(ctx, job),
         )
 
-    def fixed_rules(self, ctx: BridgeContext, job: ReplyJob) -> str:
+    def fixed_rules(self, ctx: BridgeContext, job: ReplyJob, *, extra=None) -> str:
         """The rules every turn of an ordinary topic shares (constraints, workspace, checkpoint contract), for the system
         level; the memory, principles, project memory and knowledge entries change and go in the turn (_changing_rules)."""
-        return bridge_rules(
+        if extra is None:
+            extra, _ = self._turn_extras(ctx, job)
+        guide = "\n".join((*MEMORY_RULES, *MEMORY_LAYER_RULES, NO_ORIGIN_RULE)) if memory_turn.active(ctx) else ""
+        fixed = bridge_rules(
             backend_name=self.harness.spec.prompt_agent_name,
             workspace_name=ctx.workspace_name,
             workdir=ctx.workdir, device=ctx.device, remote_workdir=ctx.remote_workdir,
@@ -309,27 +313,71 @@ class Runs:
             notes=self._prompt_notes(ctx, job),
             checkpoint=self.checkpoint_rules(ctx, job),
         )
+        return fixed + ("\n\n" + guide if guide else "") + extra
+
+    def _turn_extras(self, ctx, job):
+        """Separate conditional instructions from the current gist, waiting helpers and owner updates."""
+        if not getattr(job, "checkpoint_path", None):
+            return "", ""
+        from covey.app import collab_flow
+        gist = self._gist_note(ctx, job)
+        static = "\n\n" + TOPIC_GIST_RULE if gist else ""
+        dynamic = gist.removeprefix(static)
+        static += self._revisit_note(ctx, job) + self._ask_note(ctx, job)
+        collaboration = self._collab_note(ctx, job)
+        if collaboration.startswith("\n\n" + collab_flow.RULE):
+            static += "\n\n" + collab_flow.RULE
+            collaboration = collaboration[len("\n\n" + collab_flow.RULE):]
+        return static, dynamic + collaboration
+
+    def _prompt_delta(self, ctx, job, session_id, compacting):
+        """Only a continuous, successful, uncompacted session can rely on the preceding prompt."""
+        topic = job.topic_id or ctx.topic_id
+        session = session_id or getattr(job, "session_id", "")
+        if not session or compacting or ctx.options.get("resume_at"):
+            return PromptDelta()
+        try:
+            earlier = sorted((r for r in topic_job_records(ctx.state_dir, topic, readonly=True)
+                              if r.get("status") and 0 < _job_number(r) < job.job_id), key=_job_number)
+            if earlier:
+                last = earlier[-1]
+                before = next((r for r in reversed(earlier[:-1]) if r.get("session_id") == session), None)
+                if (last.get("status") in RESUME_RULES_KEPT and last.get("session_id") == session
+                        and not _compacted(ctx.state_dir, last) and not _shrunk(last, before)):
+                    return PromptDelta(last.get("prompt_parts"))
+        except (OSError, TypeError, ValueError) as exc:
+            self.runtime.log(f"prompt history unavailable: {type(exc).__name__}")
+        return PromptDelta()
+
+    def _save_delta(self, ctx, job, delta):
+        try:
+            upsert_job_record(ctx.state_dir, job_key(job.message_id, job.job_id), prompt_parts=delta.current)
+        except (OSError, ValueError) as exc:
+            self.runtime.log(f"prompt fingerprints unavailable: {type(exc).__name__}")
 
     def _changing_rules(self, ctx: BridgeContext, job: ReplyJob, *, fresh: bool, updated_fixed: str = "",
-                        session_id: str | None = None, compacting: bool = False) -> str:
-        """What of the rules changes from turn to turn, for a session with the rest at system level: the memory, the
-        principles and the project's memory whole on a new session and when ``_rules_whole`` says so (else one line), the
-        knowledge entries (since the previous turn when resumed, or whole after compaction), a new session's recent
-        topics, and the rules for writing entries and correcting memory when they apply. When ``fixed_rules`` changed
-        after the session was pinned (``updated_fixed``), the updated fixed rules travel in the turn's context without
-        altering the session's system prompt."""
+                        session_id: str | None = None, compacting: bool = False, pinned: str = "") -> str:
+        """The fixed prefix remains pinned. Send a changed version once, or again after losing context."""
         owner = lambda: self.owner_turn(ctx, job)  # noqa: E731
-        memory_text, kept_memory = memory_turn.block_with_items(ctx, job, owner_turn=owner)
-        principles = self.principles(ctx, job)
-        project = project_context.block(ctx, job, resumed=not fresh)
-        # Always record memory_ids (even when whole=False) so memory_void on a short resumed turn resolves its M-ids.
+        delta = PromptDelta() if fresh else self._prompt_delta(ctx, job, session_id, compacting)
+        fixed = updated_fixed or pinned
+        changed = delta.changed("fixed", fixed)
+        memory_text, kept_memory = memory_turn.block_with_items(ctx, job, owner_turn=owner, delta=delta, rules=False)
         memory_turn.record(ctx, job, owner, self.runtime.log, kept=kept_memory)
-        whole = self._rules_whole(ctx, job, (updated_fixed, memory_text, principles, project),
-                                  session_id=session_id, compacting=compacting) or fresh
-        compacted = not fresh and _session_lost_to_compaction(ctx, job, ordinary_topic(ctx, job),
-                                                              session_id=session_id, compacting=compacting)
-        parts = [updated_fixed, memory_text, principles, project] if whole else [RESUME_RULES_SAME]
-        parts.append(knowledge_turn.block(ctx, job, owner_turn=owner, resumed=not (fresh or compacted)))
+        principles = self.principles(ctx, job)
+        project = project_context.block(ctx, job, resumed=bool(delta.previous), delta=delta)
+        parts = []
+        if changed and (updated_fixed or "fixed" in delta.previous):
+            parts.append(fixed)
+        if memory_text:
+            parts.append(memory_text)
+        for name, text in (("principles", principles), ("project_block", project)):
+            if delta.changed(name, text) and text:
+                parts.append(text)
+        self._save_delta(ctx, job, delta)
+        if not parts and not fresh:
+            parts.append(RESUME_RULES_SAME)
+        parts.append(knowledge_turn.block(ctx, job, owner_turn=owner, resumed=bool(delta.previous)))
         if fresh:
             parts.append(workspace_gists.block(ctx, job, owner_turn=owner))
         if knowledge_turn.remembers(ctx, job, owner_turn=owner):
@@ -512,10 +560,12 @@ class Runs:
         live.rules_session = system and (caps.managed_system_instructions or not source or (
             bool(session_id) and started_with_system_rules(ctx, self.harness.spec.name, session_id)))
         updated_fixed = ""
+        dynamic = None
         if live.rules_session:
             # At system level only the part every turn of the topic shares, pinned per session so mid-session
             # config/wording changes never bust the session's prompt cache; updates travel in the turn's context.
-            current_fixed = self.fixed_rules(ctx, job)
+            extra, dynamic = self._turn_extras(ctx, job)
+            current_fixed = self.fixed_rules(ctx, job, extra=extra)
             if session_id:
                 pinned = pinned_system_rules(ctx, self.harness.spec.name, session_id)
                 if pinned:
@@ -541,7 +591,7 @@ class Runs:
             # A 协作 ask: no checkpoint file, no context or repository note; its limit's words last.
             prompt += collab_channel.record_note(ctx) + tool_limits.note(ctx)
         else:
-            prompt += self._checkpoint_note(ctx, job) + self._lane_note(ctx, job) + self._context_note(ctx, job, session_id) + self._repo_note(ctx, job) + self._subagents_note(ctx, job) + tool_limits.note(ctx)
+            prompt += self._checkpoint_note(ctx, job, dynamic=dynamic) + self._lane_note(ctx, job) + self._context_note(ctx, job, session_id) + self._repo_note(ctx, job) + self._subagents_note(ctx, job) + tool_limits.note(ctx)
         attachments = self._image_attachments(ctx, prompt)
         if ctx.device:
             prompt, attachments, live.ctx = self._stage_attachments(ctx, job, prompt, attachments)
@@ -992,7 +1042,7 @@ class Runs:
                     session_id: str | None = None, compacting: bool = False) -> str:
         if rules_session:
             # The rules are at system level (fixed_rules); what changes from turn to turn joins the turn's context.
-            return prompt + self._changing_rules(ctx, job, fresh=fresh, updated_fixed=updated_fixed,
+            return prompt + self._changing_rules(ctx, job, fresh=fresh, updated_fixed=updated_fixed, pinned=rules,
                                                  session_id=session_id, compacting=compacting)
         if fresh:
             memory_turn.record(ctx, job, lambda: self.owner_turn(ctx, job), self.runtime.log)  # COVEY_MEMORY=1: the numbers carried.
@@ -1052,7 +1102,7 @@ class Runs:
             self.runtime.log(f"resume rules not recorded: {type(exc).__name__}")
         return whole
 
-    def _checkpoint_note(self, ctx: BridgeContext, job: ReplyJob) -> str:
+    def _checkpoint_note(self, ctx: BridgeContext, job: ReplyJob, *, dynamic=None) -> str:
         """The checkpoint file and the previous status; continuing an answered task closes its card. None in a 代答
         topic; a project's lead gets only what an answered question continuation left to check (never its checkpoint path)."""
         if not job.checkpoint_path or proxy_topic(ctx):
@@ -1080,8 +1130,10 @@ class Runs:
         elif dead:
             prior = {"subagents": dead}  # No checkpoint to verify: only the block of what they delivered.
         shown = devices.device_checkpoint_path(ctx, job.checkpoint_path) if ctx.device else ""
-        return ("\n\n" + checkpoint_note(Path(job.checkpoint_path), prior, shown=shown) + self._gist_note(ctx, job)
-                + self._revisit_note(ctx, job) + self._ask_note(ctx, job) + self._collab_note(ctx, job)
+        if dynamic is None:
+            dynamic = (self._gist_note(ctx, job) + self._revisit_note(ctx, job)
+                       + self._ask_note(ctx, job) + self._collab_note(ctx, job))
+        return ("\n\n" + checkpoint_note(Path(job.checkpoint_path), prior, shown=shown) + dynamic
                 + self._council_resolve_note(ctx, job) + self._criteria_note(ctx, job) + self._images_note(ctx, job))
 
     def _dead_subagents(self, ctx: BridgeContext, job: ReplyJob) -> dict | None:
