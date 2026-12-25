@@ -4,7 +4,7 @@ what to look at) and the Bridge queues one turn of that topic at that time, inst
 The record, one per topic, ``revisits/<topic_id>.json`` (only the Bridge writes it, under the ``revisit`` lock of its
 topic; no Feishu call under it): ``topic_id``, ``chat_id``, ``state`` (PENDING until its time, FIRED once its turn is
 queued), ``due_at``, ``minutes``, ``look`` (what the turn is to look at), ``set_at`` and ``set_by`` (the job key of the
-turn that asked for it), ``round`` (1 for one an owner's turn asked for, one more for each revisit turn that asked for
+turn that asked for it), ``round`` (1 initially, retained when rescheduled, one more for each revisit turn that asked for
 the next), ``tries`` and, once fired, ``message`` (the revisit turn's message id, ``message_id``) and ``fired_at``. A
 newer request replaces the older one; the owner's 取消 on the 看板 removes it. Off, nothing reads or writes the folder.
 Standard library only.

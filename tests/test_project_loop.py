@@ -712,6 +712,26 @@ class ReceiptTest(Case):
     def after(self, job):
         project_loop.after_runner(self.logs.append, self.state, job)
 
+    def test_look_without_a_change_counts_tokens_but_only_progress_and_failure_wake(self):
+        from covey.core import revisits, topic_first
+        self.thread(THREAD, "迁移", 41)
+        with mock.patch.dict(os.environ, {revisits.SWITCH: "1", topic_first.SWITCH: "1"}):
+            for n, status, cp, expected in [
+                    (1, "done", {"unchanged": True}, 0),
+                    (2, "done", {"phase": "等待", "revisit": {"minutes": 5, "progress": "1/3"}}, 1),
+                    (3, "done", {"phase": "等待", "revisit": {"minutes": 9, "progress": "1/3"}, "updated_at": "later"}, 1),
+                    (4, "done", {"phase": "等待", "revisit": {"progress": "2/3"}}, 2),
+                    (5, "failed", {"unchanged": True}, 3)]:
+                path = self.state / f"cp{n}.json"
+                write_json(path, cp)
+                mid = revisits.PREFIX + str(n)
+                job = make_job(job_id=n, chat_id=CHAT, message_id=mid, topic_id=THREAD)
+                write_job(self.state, job_key(mid, n), topic_id=THREAD, chat_id=CHAT, job_id=n, message_id=mid,
+                          status=status, checkpoint_path=str(path), input_tokens=10, output_tokens=1)
+                self.after(job)
+                self.assertEqual(len(project_loop.unread(self.state, PID)), expected, n)
+                self.assertEqual(self.reload()["tokens_used"], 11 * n)
+
     def test_a_threads_end_is_a_receipt_with_its_conclusion_and_its_tokens_are_counted(self):
         self.thread(THREAD, "迁移", 41)
         job = self.job(THREAD, final_text="已迁完\n全部 12 张表对账一致")

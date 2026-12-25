@@ -219,7 +219,9 @@ def settle(log, state, record, now=None) -> None:
         mine = revisit_turn and data.get("message") == message
         if revisit_turn and not mine:
             return data or None  # Settled already, replaced or cancelled: not this turn's to change.
-        round_ = int(data.get("round") or 0) + 1 if mine else 1
+        # Replacing a pending appointment consumes no look, and cannot replenish any.
+        # A fired look already spent its slot, including when another message supersedes it.
+        round_ = max(1, int(data.get("round") or 0) + int(mine or data.get("state") == records.FIRED))
         if want is not None and round_ <= records.MAX_ROUND:
             said.append(f"revisit set topic={topic[-8:]} minutes={want['minutes']:g} round={round_}")
             quiet.extend([True] if mine and records.unchanged(checkpoint) else [])  # The turn ``silent`` kept back.
@@ -275,22 +277,48 @@ def silent(delivery) -> bool:
         return False
 
 
+def _checkpoint_state(checkpoint):
+    """Compare work, not the next alarm, wording of its reminder or housekeeping timestamp."""
+    state = {k: v for k, v in checkpoint.items() if k not in ("updated_at", "unchanged", "revisit")}
+    revisit = checkpoint.get("revisit")
+    if isinstance(revisit, dict) and revisit.get("progress") is not None:
+        state["revisit_progress"] = revisit["progress"]
+    return state
+
+
 def quiet_turn(state_dir, record) -> bool:
-    """Whether the ended turn of job ``record`` is a look ``silent`` kept back: a revisit turn, done, that found nothing new
-    (``"unchanged": true``) and asked for the next look within MAX_ROUND."""
+    """Suppress only the lead receipt. Owner delivery and the final look still follow silent()."""
     try:
-        message = str(record.get("message_id") or "")
-        if not records.enabled() or not records.is_revisit(message) or record.get("status") != "done":
+        if not records.enabled() or record.get("status") != "done":
             return False
-        path = str(record.get("checkpoint_path") or "")
+        message, settled, waiting = lineage(state_dir, record)
+        if waiting or not records.is_revisit(message) or settled.get("status") != "done":
+            return False
+        path = settled.get("checkpoint_path")
         checkpoint = read_checkpoint(Path(path)) if path else {}
-        if not records.unchanged(checkpoint) or records.wanted(checkpoint) is None:
+        if checkpoint.get("requires_user") or checkpoint.get("questions") or checkpoint.get("question"):
             return False
-        current = records.read(state_dir, str(record.get("topic_id") or ""))
-        if current.get("message") == message:
-            return int(current.get("round") or 0) + 1 <= records.MAX_ROUND
-        return current.get("set_by") == job_key(message, record.get("job_id"))
-    except Exception:  # noqa: BLE001 - told as any turn's end is
+        if records.unchanged(checkpoint):
+            return True
+        if checkpoint.get("unchanged") is False:
+            return False
+        state = _checkpoint_state(checkpoint)
+        if not state:
+            return True
+        topic = str(record.get("topic_id") or "")
+        current = records.read(state_dir, topic)
+        previous = find_job_record(state_dir, current["set_by"]) if (
+            current.get("message") == message and current.get("set_by")) else None
+        if not previous:
+            # A concurrent sweep may already have settled/replaced the appointment.
+            previous = max((row for row in topic_job_records(state_dir, topic, readonly=True)
+                            if row.get("status") == "done" and 0 < int(row.get("job_id") or 0) < int(record["job_id"])),
+                           key=lambda row: int(row["job_id"]), default={})
+        if previous.get("topic_id") != topic or not previous.get("checkpoint_path"):
+            return False
+        before = read_checkpoint(Path(previous["checkpoint_path"]))
+        return bool(before) and state == _checkpoint_state(before)
+    except (OSError, KeyError, ValueError, TypeError):
         return False
 
 

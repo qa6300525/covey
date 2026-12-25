@@ -341,6 +341,18 @@ class FlowTest(RevisitCase):
         self.end(turn, revisit={"minutes": 5}, unchanged=True)  # The owner never read the first turn's result.
         self.assertNotIn(self.topic, read_seen(self.state))
 
+    def test_replacing_the_pending_look_does_not_refill_its_rounds(self):
+        self.end(self.first, revisit={"minutes": 5})
+        records.change(self.state, self.topic, lambda data: {**data, "round": records.MAX_ROUND})
+        self.receive("second", "晚点再看", root="src")
+        job = self.app.runtime.jobs.queue.get_nowait()
+        self.end(job, revisit={"minutes": 10})
+        self.assertEqual(self.record()["round"], records.MAX_ROUND)
+        self.assertEqual(self.record()["minutes"], 10)
+        self.tick(after=11 * MINUTE)
+        self.end(self.app.runtime.jobs.queue.get_nowait(), revisit={"minutes": 3})
+        self.assertEqual(self.record(), {})
+
     def test_the_rounds_in_a_row_are_bounded(self):
         self.end(self.first, revisit={"minutes": 5})
         records.change(self.state, self.topic, lambda data: {**data, "round": records.MAX_ROUND})
