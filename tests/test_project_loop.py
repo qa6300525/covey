@@ -712,25 +712,60 @@ class ReceiptTest(Case):
     def after(self, job):
         project_loop.after_runner(self.logs.append, self.state, job)
 
-    def test_look_without_a_change_counts_tokens_but_only_progress_and_failure_wake(self):
+    def look(self, n, cp, *, status="done", round_=None, settled=False):
         from covey.core import revisits, topic_first
-        self.thread(THREAD, "迁移", 41)
+        mid = revisits.PREFIX + str(n)
+        job = make_job(job_id=n, chat_id=CHAT, message_id=mid, topic_id=THREAD)
+        path = self.state / f"cp{n}.json"
+        if cp is not None:
+            write_json(path, cp)
+        key = job_key(mid, n)
+        row = dict(topic_id=THREAD, chat_id=CHAT, job_id=n, message_id=mid, status=status,
+                   checkpoint_path=str(path) if cp is not None else "", final_text="正文交付", input_tokens=10, output_tokens=1)
+        write_job(self.state, key, **row)
+        by = job_key(revisits.PREFIX + str(n - 1), n - 1)
+        armed = revisits.armed(THREAD, CHAT, dict(minutes=5, look="看进度"), by=by, round_=round_ or n)
         with mock.patch.dict(os.environ, {revisits.SWITCH: "1", topic_first.SWITCH: "1"}):
-            for n, status, cp, expected in [
-                    (1, "done", {"unchanged": True}, 0),
-                    (2, "done", {"phase": "等待", "revisit": {"minutes": 5, "progress": "1/3"}}, 1),
-                    (3, "done", {"phase": "等待", "revisit": {"minutes": 9, "progress": "1/3"}, "updated_at": "later"}, 1),
-                    (4, "done", {"phase": "等待", "revisit": {"progress": "2/3"}}, 2),
-                    (5, "failed", {"unchanged": True}, 3)]:
-                path = self.state / f"cp{n}.json"
-                write_json(path, cp)
-                mid = revisits.PREFIX + str(n)
-                job = make_job(job_id=n, chat_id=CHAT, message_id=mid, topic_id=THREAD)
-                write_job(self.state, job_key(mid, n), topic_id=THREAD, chat_id=CHAT, job_id=n, message_id=mid,
-                          status=status, checkpoint_path=str(path), input_tokens=10, output_tokens=1)
-                self.after(job)
-                self.assertEqual(len(project_loop.unread(self.state, PID)), expected, n)
-                self.assertEqual(self.reload()["tokens_used"], 11 * n)
+            revisits.change(self.state, THREAD, lambda _: dict(armed, state=revisits.FIRED, message=mid))
+            if settled:
+                from covey.app import revisits as app_revisits
+                app_revisits.settle(self.logs.append, self.state, row)
+                self.assertEqual(revisits.read(self.state, THREAD)["set_by"], key)
+            self.after(job)
+        self.assertEqual(self.reload()["tokens_used"], 11 * n)
+        return project_loop.unread(self.state, PID)
+
+    def test_look_without_a_change_counts_tokens_but_only_progress_and_failure_wake(self):
+        self.thread(THREAD, "迁移", 41)
+        self.assertFalse(self.look(1, {"unchanged": True, "revisit": {"minutes": 5}}))
+        cp = {"phase": "等待", "revisit": {"minutes": 5, "progress": "1/3"}}
+        self.assertEqual(len(self.look(2, cp)), 1)
+        self.assertEqual(len(self.look(3, dict(cp, updated_at="later"))), 1)
+        self.assertEqual(len(self.look(4, cp, settled=True)), 1)
+        self.assertEqual(len(self.look(5, dict(cp, revisit={"minutes": 5, "progress": "2/3"}))), 2)
+        self.assertEqual(len(self.look(6, dict(cp, unchanged=True), status="failed")), 3)
+        self.assertEqual(len(self.look(7, {"revisit": {"minutes": 5}})), 4)
+
+    def check_last_look(self, cp, *, round_=None):
+        self.thread(THREAD, "迁移", 41)
+        # The middle look stays quiet while the watch continues. Its last reply must be delivered.
+        ongoing = {"phase": "盯训练", "revisit": {"minutes": 5}}
+        self.assertEqual(len(self.look(1, ongoing)), 1)
+        self.assertEqual(len(self.look(2, ongoing)), 1)
+        current = self.look(3, cp, round_=round_)
+        self.assertEqual(len(current), 2)
+        self.assertEqual(current[-1]["kind"], "thread_end")
+        self.assertIn((cp or {}).get("phase", "正文交付"), current[-1]["text"])
+
+    def test_last_look_without_checkpoint_delivers_body(self):
+        self.check_last_look(None)
+
+    def test_last_look_at_limit_delivers_even_when_marked_unchanged(self):
+        from covey.core.revisits import MAX_ROUND
+        self.check_last_look({"unchanged": True, "revisit": {"minutes": 5}}, round_=MAX_ROUND)
+
+    def test_last_look_with_same_phase_but_no_next_appointment_delivers(self):
+        self.check_last_look({"phase": "盯训练"})
 
     def test_a_threads_end_is_a_receipt_with_its_conclusion_and_its_tokens_are_counted(self):
         self.thread(THREAD, "迁移", 41)

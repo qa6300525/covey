@@ -298,21 +298,28 @@ def quiet_turn(state_dir, record) -> bool:
         checkpoint = read_checkpoint(Path(path)) if path else {}
         if checkpoint.get("requires_user") or checkpoint.get("questions") or checkpoint.get("question"):
             return False
+        if records.wanted(checkpoint) is None:
+            return False
+        topic = str(settled.get("topic_id") or "")
+        current = records.read(state_dir, topic)
+        if current.get("message") == message:
+            if int(current.get("round") or 0) + 1 > records.MAX_ROUND:
+                return False
+        elif current.get("set_by") != job_key(message, settled.get("job_id")):
+            return False  # Only a new appointment already settled by this turn may stand in for it.
         if records.unchanged(checkpoint):
             return True
         if checkpoint.get("unchanged") is False:
             return False
         state = _checkpoint_state(checkpoint)
         if not state:
-            return True
-        topic = str(record.get("topic_id") or "")
-        current = records.read(state_dir, topic)
+            return False
         previous = find_job_record(state_dir, current["set_by"]) if (
             current.get("message") == message and current.get("set_by")) else None
         if not previous:
             # A concurrent sweep may already have settled/replaced the appointment.
             previous = max((row for row in topic_job_records(state_dir, topic, readonly=True)
-                            if row.get("status") == "done" and 0 < int(row.get("job_id") or 0) < int(record["job_id"])),
+                            if row.get("status") == "done" and 0 < int(row.get("job_id") or 0) < int(settled["job_id"])),
                            key=lambda row: int(row["job_id"]), default={})
         if previous.get("topic_id") != topic or not previous.get("checkpoint_path"):
             return False
