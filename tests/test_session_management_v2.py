@@ -109,8 +109,18 @@ class LeadSessionThresholdTests(unittest.TestCase):
         ctx = make_context(self.state)
         ctx = dataclasses.replace(ctx, state_dir=self.state, topic_id=self.lead_tid)
         job = SimpleNamespace(topic_id=self.lead_tid, chat_id=self.chat, message_id="lead-2", job_id=2, kind="chat")
+        # A session pointer alone is not a usable delta baseline, e.g. on the first turn after upgrade.
+        upsert_job_record(self.state, "lead-1", session_id=SID_1)
+        _, without_pack = project_lead.lead_turn(ctx, job, "跟进一下", SID_1, lambda _: None, REPO)
+        self.assertTrue(without_pack.startswith("[负责人规则]"))
+        self.assertIn("建设评测集", without_pack)
+        # Record a fresh pack and resume the successful turn in the new session.
+        upsert_job_record(self.state, "lead-2", job_id=2, topic_id=self.lead_tid, chat_id=self.chat, status="running")
         _, fresh_msg = project_lead.lead_turn(ctx, job, "跟进一下", None, lambda _: None, REPO)
-        _, resumed_msg = project_lead.lead_turn(ctx, job, "跟进一下", SID_1, lambda _: None, REPO)
+        upsert_job_record(self.state, "lead-2", session_id=SID_2, status="done")
+        job.job_id, job.message_id = 3, "lead-3"
+        _, resumed_msg = project_lead.lead_turn(ctx, job, "跟进一下", SID_2, lambda _: None, REPO)
+        self.assertNotIn("建设评测集", resumed_msg)
         self.assertTrue(fresh_msg.startswith("[负责人规则]"))
         self.assertTrue(resumed_msg.startswith("[负责人规则（续接）]"))
         self.assertLess(len(resumed_msg), len(fresh_msg) - 800)
