@@ -286,6 +286,19 @@ def background_rows(state_dir, since, now):
     return [{**row, **input_columns(row)} for _, row in sorted(buckets.items())]
 
 
+def _add_accounting(row, record, counts):
+    """Keep a like-for-like Claude subset and missing child counts in every per-backend view."""
+    subs = record.get("subtask_usage")
+    if isinstance(subs, dict) and type(subs.get("unreported")) is int and subs["unreported"] > 0:
+        row["unreported_subtasks"] = row.get("unreported_subtasks", 0) + subs["unreported"]
+    if counts is not None and record.get("input_accounting") == "claude_split_v2":
+        tagged = row.setdefault("claude_split_v2", {"tasks": 0, "input": 0, "cache": 0})
+        tagged["tasks"] += 1
+        tagged["input"] += counts["input_tokens"]
+        tagged["cache"] += counts["cache_read_tokens"]
+        tagged.update(input_columns(tagged))
+
+
 def summarize(records, now, titles, questions=0, state_dir=None):
     """The card's figures from the job records ``records``, for the WINDOW_DAYS before ``now``. ``titles``
     names the routed Harnesses by ID; a job of any other is left out. ``questions``: 本周找你's 问题 (``asked``)."""
@@ -303,12 +316,10 @@ def summarize(records, now, titles, questions=0, state_dir=None):
         name = harness_of(record)
         h_title = (titles or {}).get(name, name)
         harnesses[name]["tasks"] += 1
-        subs = record.get("subtask_usage")
-        if isinstance(subs, dict) and type(subs.get("unreported")) is int and subs["unreported"] > 0:
-            harnesses[name]["unreported_subtasks"] = harnesses[name].get("unreported_subtasks", 0) + subs["unreported"]
         day = daily.setdefault(day_of(created_at(record)), {"day": day_of(created_at(record)), "tasks": 0, "tokens": 0})
         day["tasks"] += 1
         full_counts = job_full_tokens(record)
+        _add_accounting(harnesses[name], record, full_counts)
         p_info = model_pricing.provider_identity(name, str(record.get("model") or ""), h_title)
         slices, total_cost = model_pricing.job_model_slices(record, full_counts, name, h_title, custom_rates)
         perf = _record_perf(record)
@@ -329,14 +340,6 @@ def summarize(records, now, titles, questions=0, state_dir=None):
         day["tokens"] += total_tokens(full_counts)
         for key in TOKEN_FIELDS:
             tokens[key] += full_counts[key]
-        if record.get("input_accounting") == "claude_split_v2":
-            # A mixed deployment week has incompatible input totals. Keep the corrected subset
-            # separately, without guessing the accounting version of old records or custom routes.
-            tagged = harnesses[name].setdefault("claude_split_v2", {"tasks": 0, "input": 0, "cache": 0})
-            tagged["tasks"] += 1
-            tagged["input"] += full_counts["input_tokens"]
-            tagged["cache"] += full_counts["cache_read_tokens"]
-            tagged.update(input_columns(tagged))
         harnesses[name]["tokens"] += total_tokens(full_counts)
         harnesses[name]["input"] += full_counts["input_tokens"]
         harnesses[name]["cache"] += full_counts["cache_read_tokens"]
@@ -447,7 +450,7 @@ def _add_slice_cell(table: dict, key: str, full_counts: dict | None, cost: float
 
 def _round_slice_map(table: dict) -> dict:
     return {
-        k: {"tasks": v["tasks"], "tokens": v["tokens"], "cost_usd": round(v["cost_usd"], 4)}
+        k: {**v, "cost_usd": round(v["cost_usd"], 4)}
         for k, v in table.items()
     }
 
@@ -588,6 +591,7 @@ def history(state_dir, now, titles=None, log=None):
                 d_extra["cost_usd"] += total_cost
         _add_slice_cell(d_extra["by_provider"], p_info["key"], full_counts, total_cost)
         _add_slice_cell(d_extra["by_harness"], h_title, full_counts, total_cost)
+        _add_accounting(d_extra["by_harness"][h_title], record, full_counts)
         pm_daily = d_extra["by_provider_model"].setdefault(p_info["key"], {})
         for m_info, s_counts, s_cost, _is_primary in slices:
             _add_slice_cell(d_extra["by_model"], m_info["key"], s_counts, s_cost)
@@ -598,7 +602,9 @@ def history(state_dir, now, titles=None, log=None):
             n_days = st["row"]["days"]
             if day_idx >= HISTORY_DAYS - n_days:
                 add(st["row"], full_counts, topic)
-                add(st["row"]["harnesses"].setdefault(h_name, figures()), full_counts)
+                h_row = st["row"]["harnesses"].setdefault(h_name, figures())
+                add(h_row, full_counts)
+                _add_accounting(h_row, record, full_counts)
                 _add_rich(st["rich"], full_counts, total_cost, perf)
                 _add_rich(st["providers"].setdefault(p_info["key"], _rich_bucket(**p_info)), full_counts, total_cost, perf)
                 pm_span = st["provider_models"].setdefault(p_info["key"], {})

@@ -365,6 +365,25 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(days[-2][1], NOW - DAY)
         self.assertEqual(SPANS, (7, 30, 90))
 
+    def test_history_keeps_only_tagged_claude_and_missing_children_per_backend_and_span(self):
+        self.put(self.NOON - 10, **ran(input_tokens=999, output_tokens=4))
+        for age in (0, 2, 15, 60):
+            self.put(self.NOON - age * DAY - 1, **ran(input_tokens=100, cache_read_tokens=70,
+                     input_accounting="claude_split_v2", output_tokens=3, subtask_usage={"unreported": 2}))
+        self.put(self.NOON - 5, harness="codex", **ran(input_tokens=7, output_tokens=2, subtask_usage={"unreported": 1}))
+        found = history(self.state, self.NOON, TITLES)
+        for n, span in enumerate([found["today"], *found["spans"]], 1):
+            rows = {r["title"]: r for r in span["harnesses"]}
+            self.assertEqual(rows["Claude"]["input"], 999 + 100 * n)
+            self.assertEqual(rows["Claude"]["claude_split_v2"], dict(tasks=n, input=100*n, cache=70*n,
+                              uncached_input=30*n, cache_read=70*n, equivalent_input=37*n))
+            self.assertEqual(rows["Claude"]["unreported_subtasks"], 2*n)
+            self.assertNotIn("claude_split_v2", rows["Codex"])
+            self.assertEqual(rows["Codex"]["unreported_subtasks"], 1)
+        day = found["daily_details"][-1]["by_harness"]["Claude"]
+        self.assertEqual(day["claude_split_v2"]["tasks"], 1)
+        self.assertEqual(day["unreported_subtasks"], 2)
+
     def test_each_day_and_range_counts_as_the_card_does(self):
         self.put(self.NOON - 60, topic="a", **ran(input_tokens=100, cache_read_tokens=80, output_tokens=5))
         self.put(NOW - 1, topic="a", input_tokens=10, output_tokens=1)  # 11-02 23:59:59.
