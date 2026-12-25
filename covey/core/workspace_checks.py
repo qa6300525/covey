@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from covey.core import workspaces
+from covey.core import devices, workspaces
 from covey.core.paths import expand_user
 from covey.core.state import read_json
 
@@ -117,12 +117,14 @@ def _normalize_entry(raw_key: str, raw_val: Any) -> dict[str, Any] | None:
     trunk = str(raw_val.get("trunk") or "").strip()
     if not cmd and not trunk:
         return None
+    raw_ba = raw_val.get("baseline_aware", False)
+    baseline_aware = raw_ba if isinstance(raw_ba, bool) else False
     return {
         "key": str(raw_key),
         "cmd": cmd,
         "timeout": _normalize_timeout(raw_val.get("timeout", DEFAULT_TIMEOUT)),
         "trunk": trunk,
-        "baseline_aware": bool(raw_val.get("baseline_aware", False)),
+        "baseline_aware": baseline_aware,
     }
 
 
@@ -147,24 +149,43 @@ def _workspace_dirs(state_dir: str | Path) -> dict[str, str]:
         return {}
     mapping: dict[str, str] = {}
     for name, item in (cfg.get("workspaces") or {}).items():
-        if isinstance(item, dict) and item.get("directory"):
-            mapping[str(name).strip()] = str(item["directory"]).strip()
+        clean_name = str(name).strip()
+        if not clean_name:
+            continue
+        if isinstance(item, str):
+            val = item.strip()
+            if val and not devices.is_device_value(val):
+                mapping[clean_name] = val
+        elif isinstance(item, dict) and isinstance(item.get("directory"), str):
+            val = item["directory"].strip()
+            if val and not devices.is_device_value(val):
+                mapping[clean_name] = val
     return mapping
 
 
 def _key_repo_root(raw_key: str, ws_dirs: dict[str, str]) -> str:
-    candidate = ws_dirs.get(raw_key, raw_key)
-    root = resolve_repo_root(candidate)
+    """Resolve a ``workspace-checks.json`` key to a real Git root.
+
+    Only registered workspace names (from ``workspace-config.json``) or explicit absolute paths (including ``~``) are
+    resolved; an unresolved bare name returns ``""`` instead of falling back to ``Path.cwd()``.
+    """
+    if raw_key in ws_dirs:
+        candidate = ws_dirs[raw_key]
+    else:
+        expanded_raw = expand_user(raw_key)
+        if not os.path.isabs(expanded_raw):
+            return ""
+        candidate = expanded_raw
+    expanded = expand_user(candidate)
+    if not os.path.isabs(expanded):
+        return ""
+    root = resolve_repo_root(expanded)
     if root:
         return root
-    # Fallback for a registered path whose directory is temporarily unmounted or bare
-    expanded = expand_user(candidate)
-    if os.path.isabs(expanded):
-        try:
-            return str(Path(expanded).resolve())
-        except OSError:
-            return os.path.abspath(expanded)
-    return ""
+    try:
+        return str(Path(expanded).resolve())
+    except OSError:
+        return os.path.abspath(expanded)
 
 
 def match_entry(state_dir: str | Path, workdir: str | Path) -> dict[str, Any] | None:

@@ -222,15 +222,24 @@ class ModelCouncilHardeningTests(unittest.TestCase):
             with patch.object(model_council.gateways, "for_model", return_value=None), \
                  patch.object(model_council.model_probe, "_executable", return_value=("/usr/bin/claude", state)), \
                  patch.object(model_council.subprocess, "run", side_effect=fake_run):
-                ok, text, code = model_council.ask_council_model(
+                # Default (ordinary council) preserves legacy --permission-mode plan
+                ok0, _, _ = model_council.ask_council_model(
                     env, state, "claude", "claude-opus-5-6", "sys", "prompt", workdir=state, timeout=30
                 )
+                # Independent review explicitly opts into hard_read_only=True
+                ok, text, code = model_council.ask_council_model(
+                    env, state, "claude", "claude-opus-5-6", "sys", "prompt",
+                    workdir=state, timeout=30, hard_read_only=True,
+                )
 
+            self.assertTrue(ok0)
             self.assertTrue(ok)
             self.assertEqual(code, "")
             self.assertEqual(text, '{"ok": true}')
-            self.assertEqual(len(captured), 1)
-            argv = captured[0]
+            self.assertEqual(len(captured), 2)
+            legacy_argv, argv = captured[0], captured[1]
+            self.assertIn("--permission-mode", legacy_argv)
+            self.assertNotIn("--tools", legacy_argv)
             self.assertNotIn("--permission-mode", argv)
             self.assertNotIn("--allowedTools", argv)
             self.assertIn("--tools", argv)
@@ -255,7 +264,7 @@ class ModelCouncilHardeningTests(unittest.TestCase):
             with patch.object(model_council.model_health, "is_cooling_down", return_value=(False, 0)):
                 picked = model_council.pick_healthy_models(
                     state, catalog, exclude_key="claude:claude-opus-5-6",
-                    exclude_families={"claude"}, strict_family=True, max_count=1,
+                    exclude_families={"anthropic"}, strict_family=True, max_count=1,
                 )
                 self.assertEqual(picked, ["codex:gpt-6.3-astra"])
 
@@ -263,12 +272,12 @@ class ModelCouncilHardeningTests(unittest.TestCase):
                 claude_only = {k: v for k, v in catalog.items() if k.startswith("claude:")}
                 strict_empty = model_council.pick_healthy_models(
                     state, claude_only, exclude_key="claude:claude-opus-5-6",
-                    exclude_families={"claude"}, strict_family=True, max_count=1,
+                    exclude_families={"anthropic"}, strict_family=True, max_count=1,
                 )
                 self.assertEqual(strict_empty, [])
                 degraded = model_council.pick_healthy_models(
                     state, claude_only, exclude_key="claude:claude-opus-5-6",
-                    exclude_families={"claude"}, strict_family=False, max_count=1,
+                    exclude_families={"anthropic"}, strict_family=False, max_count=1,
                 )
                 self.assertEqual(degraded, ["claude:claude-sonnet-5"])
 
@@ -823,6 +832,568 @@ class ProjectReviewPipelineTests(unittest.TestCase):
                 inbox_b_after = [x for x in project_lead.inbox_items(state, "projb00001") if x.get("source_job_key") == k3]
                 self.assertEqual(len(inbox_b_after), 1)
                 self.assertIn("复核不可用", inbox_b_after[0]["text"])
+
+
+class Stage2T527BlockersRegressionTests(unittest.TestCase):
+    """Targeted regression suite proving fixes for T527 blockers B1-B8 plus project_finish gate and bool baseline_aware."""
+
+    def tearDown(self):
+        from covey.app import project_review as pr
+        with pr._ENV_LOCK:
+            pr._ATTACHED_ENV = None
+            if hasattr(pr, "_LIVE_REVIEWS"):
+                pr._LIVE_REVIEWS.clear()
+            for k in pr._MODEL_HOOKS:
+                pr._MODEL_HOOKS[k] = None
+
+    def test_b1_switch_off_does_not_touch_old_reviews_and_ordinary_council_keeps_legacy_pick(self):
+        from covey.app import project_review as pr
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            _init_repo(repo)
+            tid = "b" * 64
+
+            for env_val in (None, "0", "off"):
+                state = root / f"state-{env_val or 'unset'}"
+                _seed_project(state, "projb10001", threads=[tid], review=True)
+                _seed_topic(state, tid, repo, project_id="projb10001")
+                pr.save_review(state, tid, {
+                    "id": "rev-old-run", "topic_id": tid, "job_key": "jk-1", "job_id": 1, "round": 1,
+                    "owner_instance": "old-pid-0", "status": "running", "receipt": "pending",
+                    "step1": {}, "step2": {}, "created_at": time.time() - 60, "updated_at": time.time() - 60,
+                })
+                pr.save_review(state, tid, {
+                    "id": "rev-old-pend", "topic_id": tid, "job_key": "jk-2", "job_id": 2, "round": 2,
+                    "owner_instance": "old-pid-0", "status": "done", "receipt": "pending",
+                    "step1": {}, "step2": {"verdict": "pass", "blockers": []},
+                    "created_at": time.time() - 30, "updated_at": time.time() - 30,
+                })
+                env_patch = {"COVEY_PROJECTS": "1"}
+                if env_val is not None:
+                    env_patch["COVEY_PROJECT_REVIEW"] = env_val
+                else:
+                    env_patch["COVEY_PROJECT_REVIEW"] = ""
+                with patch.dict(os.environ, env_patch):
+                    loop = project_loop.ProjectLoop(SimpleNamespace(log=lambda _m: None),
+                                                    SimpleNamespace(state_dir=state, topics=SimpleNamespace()))
+                    with patch.object(loop, "look"):
+                        loop.tick()
+                        loop.tick()
+                self.assertEqual(pr.read_review(state, tid, "rev-old-run")["status"], "running")
+                self.assertEqual(pr.read_review(state, tid, "rev-old-pend")["receipt"], "pending")
+                self.assertEqual(project_lead.inbox_items(state, "projb10001"), [])
+
+            # Ordinary council pick_healthy_models keeps exact legacy order: [host, B, C] picking 2 -> [B, host].
+            same_family_cat = {
+                "claude:host": {"harness": "claude", "model": "claude-opus-5"},
+                "claude:b": {"harness": "claude", "model": "claude-sonnet-5"},
+                "claude:c": {"harness": "claude", "model": "claude-haiku-5"},
+            }
+            with patch.object(model_council.model_health, "is_cooling_down", return_value=(False, 0)):
+                legacy_two = model_council.pick_healthy_models(
+                    root, same_family_cat, exclude_key="claude:host", max_count=2
+                )
+            self.assertEqual(legacy_two, ["claude:b", "claude:host"])
+
+    def test_b2_live_review_not_killed_by_first_tick_and_recovery_isolates_and_report_failure_converges(self):
+        import threading
+        from covey.app import project_review as pr
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state = root / "state"
+            repo = root / "repo"
+            wt_base = root / "wt-base"
+            c0 = _init_repo(repo)
+            c1 = _commit_file(repo, "mod.py", "X = 1\n", "c1")
+            tid = "c" * 64
+            _seed_project(state, "projb20001", threads=[tid], review=True)
+            _seed_topic(state, tid, repo, project_id="projb20001", worktree={"base_commit": c0})
+
+            # 2a. Live review started via after_runner paused mid-Step-2: first tick MUST NOT mark it unavailable.
+            entered = threading.Event()
+            release = threading.Event()
+            ask_calls = [0]
+            got_hard_ro = [False]
+
+            def slow_ask(_env, _state, _h, _m, _sys, _prompt, **kw):
+                ask_calls[0] += 1
+                got_hard_ro[0] = bool(kw.get("hard_read_only"))
+                entered.set()
+                release.wait(timeout=5)
+                return True, json.dumps({
+                    "verdict": "blocked",
+                    "summary": "发现真实阻断",
+                    "blockers": [{"title": "严重漏洞", "evidence": "mod.py:1", "detail": "需要修复"}],
+                    "to_verify": [],
+                    "dropped": [],
+                }), ""
+
+            catalog = {
+                "claude:claude-opus-5-6": {"harness": "claude", "model": "claude-opus-5-6"},
+                "codex:gpt-6.3-astra": {"harness": "codex", "model": "gpt-6.3-astra"},
+            }
+            fake_env = SimpleNamespace(state_dir=state, topics=SimpleNamespace())
+            pr.attach(
+                fake_env,
+                ask_model=slow_ask,
+                pick_models=model_council.pick_healthy_models,
+                model_family=model_council.model_family_of,
+                list_catalog=lambda _e: catalog,
+            )
+
+            k1, _ = _seed_done_job(state, tid, job_id=31, commit=c1)
+            with patch.dict(os.environ, {"COVEY_PROJECTS": "1", "COVEY_PROJECT_REVIEW": "1"}), \
+                 patch.object(model_council.model_health, "is_cooling_down", return_value=(False, 0)), \
+                 patch.object(workspaces, "worktree_root", return_value=wt_base):
+                project_loop.after_runner(
+                    lambda _m: None, state,
+                    {"topic_id": tid, "chat_id": "oc_test", "message_id": "om_msg_31", "job_id": 31},
+                )
+                self.assertTrue(entered.wait(timeout=5), "background review never reached Step 2")
+                loop = project_loop.ProjectLoop(SimpleNamespace(log=lambda _m: None), fake_env)
+                with patch.object(loop, "look"):
+                    loop.tick()
+                # Must still be running while model is paused
+                revs = pr.list_reviews(state, tid)
+                self.assertEqual(len(revs), 1)
+                self.assertEqual(revs[0]["status"], "running")
+                release.set()
+                # Wait for background review thread to finish
+                deadline = time.time() + 5
+                while time.time() < deadline and pr.read_review(state, tid, revs[0]["id"])["receipt"] != "sent":
+                    time.sleep(0.05)
+
+            final_rev = pr.read_review(state, tid, revs[0]["id"])
+            self.assertEqual(final_rev["step2"]["verdict"], "blocked")
+            self.assertTrue(got_hard_ro[0])
+            inbox = [x for x in project_lead.inbox_items(state, "projb20001") if x.get("source_job_key") == k1]
+            self.assertEqual(len(inbox), 1)
+            self.assertIn("阻断", inbox[0]["text"])
+            self.assertEqual(ask_calls[0], 1)
+
+            # 2b. Single-item recovery failure isolation & retry convergence on next tick.
+            tid2 = "d" * 64
+            _seed_project(state, "projb20002", threads=[tid2], review=True)
+            _seed_topic(state, tid2, repo, project_id="projb20002")
+            pr.save_review(state, tid2, {
+                "id": "rev-a-pend", "topic_id": tid2, "job_key": "jk-a", "job_id": 41, "round": 1,
+                "owner_instance": "crashed-1", "status": "done", "receipt": "pending",
+                "step1": {}, "step2": {"verdict": "pass", "blockers": []},
+                "created_at": time.time() - 20, "updated_at": time.time() - 20,
+            })
+            pr.save_review(state, tid2, {
+                "id": "rev-b-run", "topic_id": tid2, "job_key": "jk-b", "job_id": 42, "round": 2,
+                "owner_instance": "crashed-1", "status": "running", "receipt": "pending",
+                "step1": {}, "step2": {},
+                "created_at": time.time() - 10, "updated_at": time.time() - 10,
+            })
+            orig_add = project_lead.add_receipt
+            failed_once = [False]
+
+            def flaky_add(*args, **kwargs):
+                if kwargs.get("receipt_id") == "rev-a-pend" and not failed_once[0]:
+                    failed_once[0] = True
+                    raise OSError("transient inbox write failure")
+                return orig_add(*args, **kwargs)
+
+            with patch.dict(os.environ, {"COVEY_PROJECTS": "1", "COVEY_PROJECT_REVIEW": "1"}):
+                loop2 = project_loop.ProjectLoop(SimpleNamespace(log=lambda _m: None), fake_env)
+                with patch.object(project_lead, "add_receipt", side_effect=flaky_add), \
+                     patch.object(loop2, "look"):
+                    loop2.tick()
+                    # rev-b-run MUST have converged despite rev-a-pend failing on first tick!
+                    self.assertEqual(pr.read_review(state, tid2, "rev-b-run")["status"], "done")
+                    self.assertEqual(pr.read_review(state, tid2, "rev-b-run")["receipt"], "sent")
+                    self.assertFalse(loop2._reviews_recovered)
+                    # Second tick retries rev-a-pend and converges cleanly
+                    loop2.tick()
+                    self.assertEqual(pr.read_review(state, tid2, "rev-a-pend")["receipt"], "sent")
+                    self.assertTrue(loop2._reviews_recovered)
+
+            # 2c. Report write OSError must still converge status=done & receipt=sent, then backfill report without rerunning model.
+            tid3 = "e" * 64
+            _seed_project(state, "projb20003", threads=[tid3], review=True)
+            _seed_topic(state, tid3, repo, project_id="projb20003", worktree={"base_commit": c0})
+            k3, r3 = _seed_done_job(state, tid3, job_id=51, commit=c1)
+            model_calls = [0]
+
+            def quick_ask(*_a, **_kw):
+                model_calls[0] += 1
+                return True, json.dumps({"verdict": "pass", "summary": "ok", "blockers": [], "to_verify": [], "dropped": []}), ""
+
+            pr.attach(fake_env, ask_model=quick_ask)
+            orig_write_report = pr.write_review_report
+            with patch.dict(os.environ, {"COVEY_PROJECTS": "1", "COVEY_PROJECT_REVIEW": "1"}), \
+                 patch.object(model_council.model_health, "is_cooling_down", return_value=(False, 0)), \
+                 patch.object(pr, "write_review_report", side_effect=OSError("disk readonly")):
+                res3 = pr.start_review(state, "projb20003", tid3, k3, r3, env=fake_env, async_run=False)
+            rec3 = pr.read_review(state, tid3, res3.review_id)
+            self.assertEqual(rec3["status"], "done")
+            self.assertEqual(rec3["receipt"], "sent")
+            self.assertTrue(rec3.get("report_pending"))
+            self.assertEqual(model_calls[0], 1)
+            # Writable again: recovery backfills report without rerunning model
+            with patch.dict(os.environ, {"COVEY_PROJECTS": "1", "COVEY_PROJECT_REVIEW": "1"}), \
+                 patch.object(pr, "write_review_report", side_effect=orig_write_report):
+                pr.recover_interrupted_reviews(state)
+            rec3_after = pr.read_review(state, tid3, res3.review_id)
+            self.assertFalse(rec3_after.get("report_pending"))
+            self.assertTrue(Path(rec3_after["report_path"]).is_file())
+            self.assertEqual(model_calls[0], 1)
+
+    def test_b3_move_to_review_disabled_project_dedupe_transient_read_and_write_ahead_no_double_delivery(self):
+        from covey.app import project_review as pr
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state = root / "state"
+            repo = root / "repo"
+            c0 = _init_repo(repo)
+            c1 = _commit_file(repo, "f.py", "F = 1\n", "f1")
+            tid = "f" * 64
+            _seed_project(state, "projb30001", name="专项A", lead="lead-a", threads=[tid], review=True)
+            _seed_project(state, "projb30002", name="专项B关复核", lead="lead-b", threads=[], review=False)
+            _seed_topic(state, tid, repo, project_id="projb30001", worktree={"base_commit": c0})
+
+            k1, r1 = _seed_done_job(state, tid, job_id=61, commit=c1)
+            with patch.dict(os.environ, {"COVEY_PROJECTS": "1", "COVEY_PROJECT_REVIEW": "1"}):
+                with patch.object(pr, "execute_review"):
+                    started = pr.start_review(state, "projb30001", tid, k1, r1, async_run=False)
+                self.assertTrue(started.started)
+                # Move topic to B (review=False) while review is running, then replay after_runner for same job.
+                project_members.move_topic(state, "projb30001", "projb30002", tid, by="owner")
+                project_loop.after_runner(
+                    lambda _m: None, state,
+                    {"topic_id": tid, "chat_id": "oc_test", "message_id": "om_msg_61", "job_id": 61},
+                )
+                # B MUST NOT have received an ordinary thread_end while the review is active!
+                b_ends = [x for x in project_lead.inbox_items(state, "projb30002") if x.get("kind") == "thread_end"]
+                self.assertEqual(b_ends, [])
+
+                # Finish review -> B gets exactly ONE thread_end (the review result)
+                rev = pr.read_review(state, tid, started.review_id)
+                rev["status"] = "done"
+                rev["step2"] = {"verdict": "blocked", "blockers": [{"title": "缺陷", "evidence": "f.py:1", "detail": "d"}], "summary": "s"}
+                pr.save_review(state, tid, rev)
+                self.assertTrue(pr.emit_review_receipt(state, tid, started.review_id))
+                b_ends2 = [x for x in project_lead.inbox_items(state, "projb30002") if x.get("kind") == "thread_end"]
+                self.assertEqual(len(b_ends2), 1)
+                self.assertIn("阻断", b_ends2[0]["text"])
+
+                # 3b. Transient project read OSError keeps receipt='pending'; retry delivers cleanly.
+                k2, _ = _seed_done_job(state, tid, job_id=62, commit=c1)
+                pr.save_review(state, tid, {
+                    "id": "rev-trans-62", "topic_id": tid, "job_key": k2, "job_id": 62, "round": 2,
+                    "status": "done", "receipt": "pending",
+                    "step2": {"verdict": "pass", "blockers": [], "summary": "ok"},
+                    "created_at": time.time(), "updated_at": time.time(),
+                })
+                orig_read_json = pr.read_json
+                target_proj_path = projects.record_path(state, "projb30002")
+
+                def flaky_read_json(path, *a, **kw):
+                    if Path(path) == target_proj_path:
+                        raise OSError("temporary nfs hiccup")
+                    return orig_read_json(path, *a, **kw)
+
+                with patch.object(pr, "read_json", side_effect=flaky_read_json):
+                    self.assertFalse(pr.emit_review_receipt(state, tid, "rev-trans-62"))
+                self.assertEqual(pr.read_review(state, tid, "rev-trans-62")["receipt"], "pending")
+                # Recover readability -> delivers once
+                self.assertTrue(pr.emit_review_receipt(state, tid, "rev-trans-62"))
+                self.assertEqual(pr.read_review(state, tid, "rev-trans-62")["receipt"], "sent")
+
+                # 3c. Inbox write succeeds on projb30002, then save_review('sent') fails once, topic moves back to projb30001 -> NO double delivery!
+                k3, _ = _seed_done_job(state, tid, job_id=63, commit=c1)
+                pr.save_review(state, tid, {
+                    "id": "rev-wa-63", "topic_id": tid, "job_key": k3, "job_id": 63, "round": 3,
+                    "status": "done", "receipt": "pending",
+                    "step2": {"verdict": "pass", "blockers": [], "summary": "ok"},
+                    "created_at": time.time(), "updated_at": time.time(),
+                })
+                orig_save = pr.save_review
+                bombed = [False]
+
+                def fail_sent_save(s, t, r):
+                    if r.get("id") == "rev-wa-63" and r.get("receipt") == "sent" and not bombed[0]:
+                        bombed[0] = True
+                        raise OSError("crash before persisting sent")
+                    return orig_save(s, t, r)
+
+                with patch.object(pr, "save_review", side_effect=fail_sent_save):
+                    with self.assertRaises(OSError):
+                        pr.emit_review_receipt(state, tid, "rev-wa-63")
+                # Move topic back to projb30001 and run recovery
+                project_members.move_topic(state, "projb30002", "projb30001", tid, by="owner")
+                pr.recover_interrupted_reviews(state)
+                after_wa = pr.read_review(state, tid, "rev-wa-63")
+                self.assertEqual(after_wa["receipt"], "sent")
+                self.assertEqual(after_wa["receipt_project_id"], "projb30002")
+                self.assertEqual(after_wa["receipt_disposition"], "already_in_inbox")
+                a_wa = [x for x in project_lead.inbox_items(state, "projb30001") if x.get("source_job_key") == k3]
+                b_wa = [x for x in project_lead.inbox_items(state, "projb30002") if x.get("source_job_key") == k3]
+                self.assertEqual(len(a_wa), 0)
+                self.assertEqual(len(b_wa), 1)
+
+    def test_b4_production_string_workspace_config_no_cwd_leak_and_strict_bool_baseline_aware(self):
+        from covey.core import workspace_checks
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state = root / "state"
+            repo_a = root / "repo-a"
+            repo_b = root / "repo-b"
+            _init_repo(repo_a)
+            _init_repo(repo_b)
+
+            # Production workspaces.load_config writes string paths: {"workspaces": {"repo-a": "/abs/path/repo-a"}}
+            workspaces.load_config(state, repo_a)
+            write_json(state / "workspace-checks.json", {
+                "repo-a": {"cmd": "echo FROM_A {base} {head}", "timeout": 120, "baseline_aware": "false"},
+                "unresolved-ws-name": {"cmd": "echo LEAK {base} {head}", "timeout": 60, "baseline_aware": "true"},
+            })
+
+            old_cwd = os.getcwd()
+            try:
+                os.chdir(repo_b)
+                matched_a = workspace_checks.match_check(state, repo_a)
+                self.assertIsNotNone(matched_a)
+                self.assertIn("FROM_A", matched_a["cmd"])
+                # String "false" / "true" must NOT be coerced via bool() -> strictly False!
+                self.assertIs(matched_a["baseline_aware"], False)
+                # repo_b is unregistered and MUST NOT match repo-a or unresolved-ws-name via cwd!
+                self.assertIsNone(workspace_checks.match_check(state, repo_b))
+            finally:
+                os.chdir(old_cwd)
+
+            # JSON boolean True is accepted; integer 1 is rejected as False.
+            write_json(state / "workspace-checks.json", {
+                str(repo_a): {"cmd": "echo A", "baseline_aware": True},
+                str(repo_b): {"cmd": "echo B", "baseline_aware": 1},
+            })
+            self.assertIs(workspace_checks.match_check(state, repo_a)["baseline_aware"], True)
+            self.assertIs(workspace_checks.match_check(state, repo_b)["baseline_aware"], False)
+
+    def test_b5_atomic_sandbox_never_deletes_preexisting_or_raced_directory(self):
+        from covey.app import project_review as pr
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state = root / "state"
+            repo = root / "repo"
+            wt_base = root / "wt-base"
+            c0 = _init_repo(repo)
+            c1 = _commit_file(repo, "k.py", "K = 1\n", "k1")
+
+            # Pre-create both exact prefix and sibling sentinel dirs
+            sibling = wt_base / "review-rev-race"
+            sibling.mkdir(parents=True)
+            sentinel = sibling / "OTHER_TASK.txt"
+            sentinel.write_text("do not delete", encoding="utf-8")
+
+            # Simulate a post-check TOCTOU collision: another task claims the target path right before git runs.
+            orig_git = workspaces._git
+            raced_target: list[Path] = []
+
+            def racing_git(*args, **kwargs):
+                if "worktree" in args and "add" in args:
+                    dest_arg = Path(args[args.index("--detach") + 1])
+                    # Only collide if dest_arg is directly under wt_base (non-atomic layout)
+                    if dest_arg.parent == wt_base:
+                        dest_arg.mkdir(parents=True, exist_ok=True)
+                        (dest_arg / "STOLEN.txt").write_text("other task data", encoding="utf-8")
+                        raced_target.append(dest_arg)
+                return orig_git(*args, **kwargs)
+
+            log_path = state / "topics" / "t1" / "reviews" / "rev-race.step1.log"
+            with patch.object(workspaces, "_git", side_effect=racing_git):
+                res = pr.run_step1_check(
+                    state, repo, base_commit=c0, head_commit=c1,
+                    check_cfg={"cmd": "echo OK", "timeout": 30, "baseline_aware": True},
+                    log_path=log_path, review_id="rev-race", worktree_base=wt_base,
+                )
+
+            self.assertEqual(raced_target, [], "checkout path must live inside an atomically allocated private sandbox dir")
+            self.assertTrue(res["executed"], res.get("error"))
+            self.assertEqual(res["exit_code"], 0)
+            self.assertTrue(sentinel.is_file())
+            self.assertEqual(sorted(p.name for p in wt_base.iterdir()), ["review-rev-race"])
+
+    def test_b6_chinese_and_spaced_paths_diff_included_and_incomplete_diff_forbids_pass(self):
+        from covey.app import project_review as pr
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            c0 = _init_repo(repo)
+            # Ensure default quotepath=true (Git's default) so escaped paths would break without -z / quotepath=false
+            _git(repo, "config", "core.quotepath", "true")
+            c1 = _commit_file(repo, "文档/核心逻辑 含空格.py", "def 计算():\n    return 42\n", "add chinese file")
+
+            r_lin = {"base_commit": c0, "head_commits": [c1], "linear": True}
+            diff_lin_basic, trunc_lin_basic, skip_lin_basic = pr.collect_sanitized_diff(repo, r_lin)
+            self.assertFalse(trunc_lin_basic)
+            self.assertEqual(skip_lin_basic, [])
+            self.assertIn("return 42", diff_lin_basic)
+            self.assertIn("核心逻辑 含空格.py", diff_lin_basic)
+
+            diff_lin, trunc_lin, skip_lin, inc_lin = pr.collect_sanitized_diff_ex(repo, r_lin)
+            self.assertFalse(trunc_lin)
+            self.assertFalse(inc_lin)
+            self.assertEqual(skip_lin, [])
+            self.assertIn("return 42", diff_lin)
+
+            # Non-linear per-commit path must also preserve Chinese/spaced filenames
+            r_nonlin = {"base_commit": "", "head_commits": [c1], "linear": False}
+            diff_nl, _, _, inc_nl = pr.collect_sanitized_diff_ex(repo, r_nonlin)
+            self.assertFalse(inc_nl)
+            self.assertIn("return 42", diff_nl)
+
+            # Incomplete diff (safe_files non-empty, extracted body empty) forbids pass
+            v, reasons = pr.apply_verdict_caps(
+                {"verdict": "pass"},
+                has_check_cmd=True, linear=True, diff_truncated=False, diff_incomplete=True,
+                step1={"executed": True, "exit_code": 0, "timed_out": False, "dirty_after": False, "baseline_aware": True},
+            )
+            self.assertEqual(v, "to_verify")
+            self.assertTrue(any("不完整" in r for r in reasons))
+
+    def test_b7_redaction_toggled_during_selection_blocks_outbound_model_call(self):
+        from covey.app import project_review as pr
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state = root / "state"
+            repo = root / "repo"
+            c0 = _init_repo(repo)
+            c1 = _commit_file(repo, "s.py", "S = 1\n", "s1")
+            tid = "1" * 64
+            _seed_project(state, "projb70001", threads=[tid], review=True)
+            _seed_topic(state, tid, repo, project_id="projb70001", worktree={"base_commit": c0})
+
+            called = [0]
+            catalog = {"codex:gpt-6.3-astra": {"harness": "codex", "model": "gpt-6.3-astra"}}
+
+            def toggle_redaction_during_catalog(_env):
+                tpath = topic_file(state, tid)
+                data = json.loads(tpath.read_text(encoding="utf-8"))
+                data[redaction.TOPIC_KEY] = True
+                write_json(tpath, data)
+                return catalog
+
+            def must_not_call(*_a, **_kw):
+                called[0] += 1
+                return True, '{"verdict":"pass"}', ""
+
+            fake_env = SimpleNamespace(topics=SimpleNamespace())
+            pr.attach(
+                fake_env,
+                ask_model=must_not_call,
+                pick_models=model_council.pick_healthy_models,
+                model_family=model_council.model_family_of,
+                list_catalog=toggle_redaction_during_catalog,
+            )
+            with patch.object(model_council.model_health, "is_cooling_down", return_value=(False, 0)):
+                s2 = pr.run_step2_review(
+                    fake_env, state, tid, repo,
+                    project_name="脱敏测试", project_goal="目标", topic_display="T1",
+                    author_harness="claude", author_model="claude-opus-5-6",
+                    delivery={"commit": c1},
+                    range_info={"base_commit": c0, "head_commits": [c1], "linear": True},
+                    has_check_cmd=False, step1={"executed": False, "skipped": True},
+                    diff_text="diff", diff_truncated=False, skipped_sensitive=[],
+                )
+            self.assertEqual(called[0], 0)
+            self.assertEqual(s2["verdict"], "unavailable")
+            self.assertIn("脱敏", s2["reason"])
+
+    def test_b8_same_ark_model_across_harnesses_is_same_vendor_and_degrade_prefers_different_model(self):
+        from covey.app import project_review as pr
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td)
+            fake_env = SimpleNamespace(topics=SimpleNamespace())
+            ark_and_gpt = {
+                "claude:ark/doubao-seed-2.1-pro": {"harness": "claude", "model": "ark/doubao-seed-2.1-pro", "display_name": "Claude · Doubao Seed 2.1 Pro"},
+                "codex:ark/doubao-seed-2.1-pro": {"harness": "codex", "model": "ark/doubao-seed-2.1-pro", "display_name": "Codex · Doubao Seed 2.1 Pro"},
+                "codex:gpt-6-astra": {"harness": "codex", "model": "gpt-6-astra", "display_name": "GPT-6 Astra"},
+            }
+            pr.attach(
+                fake_env,
+                ask_model=lambda *_a, **_kw: (True, "", ""),
+                pick_models=model_council.pick_healthy_models,
+                model_family=model_council.model_family_of,
+                list_catalog=lambda _e: ark_and_gpt,
+            )
+            with patch.object(model_council.model_health, "is_cooling_down", return_value=(False, 0)):
+                picked, degraded, _ = pr.pick_reviewer(
+                    fake_env, state, author_harness="claude", author_model="ark/doubao-seed-2.1-pro"
+                )
+            self.assertIsNotNone(picked)
+            self.assertEqual(picked["key"], "codex:gpt-6-astra")
+            self.assertFalse(degraded)
+
+            # Without cross-vendor model: prefer a DIFFERENT underlying model id and mark degraded_same_family=True.
+            ark_only = {
+                "claude:ark/doubao-seed-2.1-pro": {"harness": "claude", "model": "ark/doubao-seed-2.1-pro"},
+                "codex:ark/doubao-seed-2.1-pro": {"harness": "codex", "model": "ark/doubao-seed-2.1-pro"},
+                "claude:ark/doubao-seed-2.0-lite": {"harness": "claude", "model": "ark/doubao-seed-2.0-lite"},
+            }
+            pr.attach(fake_env, list_catalog=lambda _e: ark_only)
+            with patch.object(model_council.model_health, "is_cooling_down", return_value=(False, 0)):
+                picked2, degraded2, note2 = pr.pick_reviewer(
+                    fake_env, state, author_harness="claude", author_model="ark/doubao-seed-2.1-pro"
+                )
+            self.assertIsNotNone(picked2)
+            self.assertEqual(picked2["key"], "claude:ark/doubao-seed-2.0-lite")
+            self.assertTrue(degraded2)
+            self.assertIn("doubao", note2)
+
+    def test_project_finish_rejects_while_review_running_or_pending_and_allows_after_settled(self):
+        from covey.app import project_review as pr, project_tools
+        from covey.core import butler
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state = root / "state"
+            repo = root / "repo"
+            _init_repo(repo)
+            lead_tid = projects.lead_topic_id("oc_test", "projfin001")
+            mem_tid = "3" * 64
+            _seed_project(state, "projfin001", name="收尾门禁专项", lead=lead_tid, threads=[mem_tid], review=True)
+            _seed_topic(state, lead_tid, repo)
+            set_topic_project(state, lead_tid, "projfin001", projects.LEAD)
+            _seed_topic(state, mem_tid, repo, project_id="projfin001")
+            lead_key = job_key("om_lead_71", 701)
+            upsert_job_record(state, key=lead_key, job_id=701, message_id="om_lead_71",
+                              chat_id="oc_test", topic_id=lead_tid, status="running", updated_at=time.time())
+
+            pr.save_review(state, mem_tid, {
+                "id": "rev-fin-1", "topic_id": mem_tid, "job_key": "jk-fin", "job_id": 71, "round": 1,
+                "status": "running", "receipt": "pending",
+                "step1": {}, "step2": {}, "created_at": time.time(), "updated_at": time.time(),
+            })
+            req = SimpleNamespace(topic_id=lead_tid, chat_id="oc_test", job_key=lead_key, args={"summary": "尝试收尾"})
+            env = SimpleNamespace(state_dir=state, runtime=SimpleNamespace(log=lambda _m: None), topics=None)
+
+            prev_state = butler._state
+            try:
+                butler.configure_state(state)
+                with patch.dict(os.environ, {"COVEY_PROJECTS": "1", "COVEY_PROJECT_REVIEW": "1"}):
+                    resp_running = project_tools.project_finish(env, req)
+                    self.assertFalse(resp_running["ok"])
+                    self.assertEqual(resp_running["data"].get("gate"), "review")
+
+                    # Still pending receipt -> still rejected
+                    rec = pr.read_review(state, mem_tid, "rev-fin-1")
+                    rec["status"] = "done"
+                    pr.save_review(state, mem_tid, rec)
+                    resp_pending = project_tools.project_finish(env, req)
+                    self.assertFalse(resp_pending["ok"])
+                    self.assertEqual(resp_pending["data"].get("gate"), "review")
+
+                    # Converged (done + sent) -> project_finish succeeds
+                    rec["receipt"] = "sent"
+                    pr.save_review(state, mem_tid, rec)
+                    resp_ok = project_tools.project_finish(env, req)
+                    self.assertTrue(resp_ok["ok"], resp_ok)
+                    self.assertEqual(resp_ok["data"].get("state"), projects.DONE)
+            finally:
+                butler.configure_state(prev_state)
 
 
 if __name__ == "__main__":

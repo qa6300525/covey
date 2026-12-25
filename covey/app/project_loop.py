@@ -1159,10 +1159,11 @@ class ProjectLoop:
             return
         now = time.time() if now is None else now
         state = Path(self.env.state_dir)
-        if not self._reviews_recovered:
-            self._reviews_recovered = True
+        if project_review.enabled() and not self._reviews_recovered:
             try:
-                project_review.recover_interrupted_reviews(state, log=self.runtime.log)
+                _, converged = project_review.recover_interrupted_reviews(state, log=self.runtime.log, return_status=True)
+                if converged:
+                    self._reviews_recovered = True
             except Exception as exc:  # noqa: BLE001
                 self.runtime.log(f"project review startup recovery failed: {type(exc).__name__}")
         if now - self.last_sweep >= SWEEP_EVERY:

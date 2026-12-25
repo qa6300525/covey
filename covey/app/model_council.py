@@ -24,7 +24,7 @@ from covey.app import council_shared, invited_subagents, model_probe
 from covey.backends.agy import bridge as agy_bridge, judge as agy_judge
 from covey.backends.codex import judge as codex_judge
 from covey.backends.gateway import connection as gateway_conn
-from covey.core import agy_home, backup, butler, butler_settings, gateways, model_council as store_mc, model_health, turn_source
+from covey.core import agy_home, backup, butler, butler_settings, gateways, model_council as store_mc, model_health, model_names, turn_source
 from covey.core.checkpoint import read_checkpoint
 from covey.core.harness import AskFailed, READ, RunCallbacks, RunInputs, RunRequest, TOOL_LIMIT, normalize_run_result
 from covey.core.history_storage import append_history, history_lines
@@ -623,6 +623,7 @@ def ask_council_model(
     timeout: int = MODEL_TIMEOUT,
     stop_event: threading.Event | None = None,
     gateway_timeout: int | None = None,
+    hard_read_only: bool = False,
 ) -> tuple[bool, str, str]:
     """Run one read-only ephemeral turn on ``(harness, model)`` and return ``(ok, text, error_code)``."""
     if stop_event is not None and stop_event.is_set():
@@ -704,9 +705,10 @@ def _ask_council_once(env, state, harness, model, system, prompt, *, workdir, ti
                 ok, text = False, ""
         elif harness == "claude":
             try:
+                ro_flags = list(CLAUDE_READ_ONLY_FLAGS) if hard_read_only else ["--permission-mode", "plan"]
                 proc = subprocess.run(
                     [exe, "-p", "--output-format", "json", "--no-session-persistence",
-                     *CLAUDE_READ_ONLY_FLAGS, "--model", model, "--append-system-prompt", system],
+                     *ro_flags, "--model", model, "--append-system-prompt", system],
                     input=prompt,
                     cwd=str(cwd),
                     env=proc_env,
@@ -2950,8 +2952,19 @@ def _model_family(key: str, entry: dict[str, Any]) -> str:
 
 
 def model_family_of(key: str, entry: dict[str, Any] | None = None) -> str:
-    """Public helper returning the normalized vendor family of a model catalog key/entry."""
-    return _model_family(str(key or ""), entry if isinstance(entry, dict) else {})
+    """Public helper returning the normalized model vendor of a catalog key/entry via ``core/model_names.vendor_of``.
+
+    Strips the ``<harness>:`` prefix and avoids Harness display titles so the same Ark/provider model routed through
+    different Harnesses (e.g. ``claude:ark/doubao-*`` vs ``codex:ark/doubao-*``) maps to the same vendor.
+    """
+    ent = entry if isinstance(entry, dict) else {}
+    h = harness_of(str(key or ""), ent)
+    mid = str(ent.get("model") or str(key or "").partition(":")[2] or "").strip()
+    label = str(ent.get("display_name") or ent.get("label") or "").strip()
+    # Avoid harness prefix words inside menu labels like "Claude · ..." overriding the real model vendor.
+    if "·" in label:
+        label = label.split("·")[-1].strip()
+    return str(model_names.vendor_of(h, mid, label) or "").strip().lower()
 
 
 def pick_healthy_models(
@@ -2965,13 +2978,16 @@ def pick_healthy_models(
 ) -> list[str]:
     """Pick up to ``max_count`` healthy, diverse models from ``catalog`` for council or independent review.
 
-    ``exclude_families`` filters out models from the named vendor families in Pass 1 (and in Pass 2 when
-    ``strict_family=True`` so callers can distinguish a true cross-vendor pick from a same-family degradation).
+    When ``exclude_families`` is empty and ``strict_family`` is False (all ordinary council callers), preserves the exact
+    historical selection order and ``_model_family`` grouping. When ``exclude_families`` or ``strict_family`` is passed,
+    classifies vendors via ``model_family_of`` (``core/model_names.vendor_of``) so cross-harness aliases of the same
+    underlying vendor model are not mistaken for distinct vendors.
     """
     if not catalog or max_count <= 0:
         return []
     limit = min(int(max_count), store_mc.MAX_PARTICIPANTS)
     excluded_fams = {str(f).strip().lower() for f in (exclude_families or ()) if str(f).strip()}
+    use_vendor_filter = bool(excluded_fams or strict_family)
     picked: list[str] = []
     seen_families: set[str] = set()
 
@@ -2980,31 +2996,48 @@ def pick_healthy_models(
         mid = str(ent.get("model") or k.partition(":")[2])
         return not model_health.is_cooling_down(state, h, mid)[0]
 
+    def _fam(k: str, ent: dict[str, Any]) -> str:
+        return model_family_of(k, ent) if use_vendor_filter else _model_family(k, ent)
+
     # Pass 1: healthy models from distinct families, avoiding duplicating the topic host or excluded families
     for key, entry in catalog.items():
         if len(picked) >= limit:
             break
         if key == exclude_key or not _healthy(key, entry):
             continue
-        fam = _model_family(key, entry)
+        fam = _fam(key, entry)
         if fam in excluded_fams or fam in seen_families:
             continue
         picked.append(key)
         seen_families.add(fam)
 
-    # Pass 2: fill up to limit with any other healthy models (respecting strict_family if requested)
+    # Pass 2: fill up to limit with any other healthy models
     if len(picked) < min(2, limit):
-        for allow_excluded_key in (False, True):
+        if not use_vendor_filter:
+            # Exact legacy order for ordinary councils (including host or same family when needed)
             for key, entry in catalog.items():
                 if len(picked) >= limit:
                     break
                 if key in picked or not _healthy(key, entry):
                     continue
-                if not allow_excluded_key and key == exclude_key:
-                    continue
-                if strict_family and _model_family(key, entry) in excluded_fams:
-                    continue
                 picked.append(key)
+        else:
+            author_mid = str(exclude_key.partition(":")[2] or "").strip().lower() if exclude_key else ""
+            # Prefer a different underlying model id, then a different catalog key, then fallback.
+            for tier in (0, 1, 2):
+                for key, entry in catalog.items():
+                    if len(picked) >= limit:
+                        break
+                    if key in picked or not _healthy(key, entry):
+                        continue
+                    if strict_family and _fam(key, entry) in excluded_fams:
+                        continue
+                    cand_mid = str(entry.get("model") or key.partition(":")[2] or "").strip().lower()
+                    if tier == 0 and (key == exclude_key or (author_mid and cand_mid == author_mid)):
+                        continue
+                    if tier == 1 and key == exclude_key:
+                        continue
+                    picked.append(key)
 
     return picked
 

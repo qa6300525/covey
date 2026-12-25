@@ -9,8 +9,10 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import secrets
+import shutil
 import signal
 import subprocess
+import tempfile
 import threading
 import time
 from types import SimpleNamespace
@@ -21,7 +23,7 @@ from covey.core import env as cenv, projects, run_dir, workspace_checks, workspa
 from covey.core.checkpoint import checkpoint_delivery, read_checkpoint
 from covey.core.locks import topic_lock
 from covey.core.menu_choice import harness_of
-from covey.core.state import ensure_private_dir, read_object, write_json
+from covey.core.state import ensure_private_dir, read_json, read_object, write_json
 from covey.core.text import cut
 from covey.core.topics import topic_file, topic_label, topic_title
 
@@ -70,6 +72,8 @@ _MODEL_HOOKS: dict[str, Any] = {
     "model_family": None,
     "list_catalog": None,
 }
+PROCESS_INSTANCE_ID = f"{os.getpid()}-{secrets.token_hex(6)}"
+_LIVE_REVIEWS: set[tuple[str, str]] = set()
 
 StartResult = namedtuple("StartResult", "started review_id reason")
 
@@ -188,6 +192,18 @@ def project_has_active_reviews(state_dir: str | Path, record: dict[str, Any] | N
         if isinstance(topic, str) and topic and has_active_review(state_dir, topic):
             return True
     return False
+
+
+def active_review_members(state_dir: str | Path, record: dict[str, Any] | None) -> list[str]:
+    """Readable labels of member topics in ``record`` that have a ``running`` or ``pending`` review."""
+    if not enabled() or not isinstance(record, dict):
+        return []
+    state = Path(state_dir)
+    found: list[str] = []
+    for topic in record.get("threads") or ():
+        if isinstance(topic, str) and topic and has_active_review(state, topic):
+            found.append(topic_label(state, topic) or topic[:8])
+    return found
 
 
 def _git_output(*args: str, cwd: Path, timeout: int = GIT_CMD_TIMEOUT) -> str:
@@ -317,7 +333,7 @@ def is_sensitive_path(rel_path: str) -> bool:
 def _git_raw_diff(args: list[str], repo_top: Path) -> str:
     try:
         proc = subprocess.run(
-            ["git", "--no-optional-locks", *args],
+            ["git", "-c", "core.quotepath=false", "--no-optional-locks", *args],
             cwd=repo_top, capture_output=True, text=True, errors="replace", timeout=GIT_CMD_TIMEOUT, check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -328,22 +344,33 @@ def _git_raw_diff(args: list[str], repo_top: Path) -> str:
     return proc.stdout
 
 
-def collect_sanitized_diff(
+def _split_nul_paths(raw: str) -> list[str]:
+    out: list[str] = []
+    for item in raw.split("\x00"):
+        cleaned = item.lstrip("\r\n")
+        if cleaned:
+            out.append(cleaned)
+    return out
+
+
+def collect_sanitized_diff_ex(
     repo_top: Path,
     range_info: dict[str, Any],
     *,
     max_chars: int = MAX_DIFF_CHARS,
-) -> tuple[str, bool, list[str]]:
-    """Collect diff text for ``range_info``, excluding sensitive files and flagging truncation."""
+) -> tuple[str, bool, list[str], bool]:
+    """Collect diff text for ``range_info`` using NUL-delimited literal paths so non-ASCII/spaced filenames are never
+    dropped, excluding sensitive files and returning ``(diff_text, truncated, skipped_sensitive, diff_incomplete)``."""
     base_commit = str(range_info.get("base_commit") or "")
     heads = list(range_info.get("head_commits") or ())
     linear = bool(range_info.get("linear"))
     skipped: list[str] = []
     chunks: list[str] = []
+    incomplete = False
 
     if linear and base_commit and heads:
-        names_out = _git_raw_diff(["diff", "--name-only", f"{base_commit}..{heads[-1]}"], repo_top)
-        all_files = [line.strip() for line in names_out.splitlines() if line.strip()]
+        names_out = _git_raw_diff(["diff", "--name-only", "-z", f"{base_commit}..{heads[-1]}"], repo_top)
+        all_files = _split_nul_paths(names_out)
         safe_files: list[str] = []
         for path in all_files:
             if is_sensitive_path(path):
@@ -351,11 +378,18 @@ def collect_sanitized_diff(
             else:
                 safe_files.append(path)
         if safe_files:
-            chunks.append(_git_raw_diff(["diff", f"{base_commit}..{heads[-1]}", "--", *safe_files], repo_top))
+            body = _git_raw_diff(
+                ["--literal-pathspecs", "diff", f"{base_commit}..{heads[-1]}", "--", *safe_files],
+                repo_top,
+            )
+            if not body.strip():
+                incomplete = True
+            else:
+                chunks.append(body)
     else:
         for sha in heads:
-            names_out = _git_raw_diff(["show", "--name-only", "--pretty=format:", sha], repo_top)
-            all_files = [line.strip() for line in names_out.splitlines() if line.strip()]
+            names_out = _git_raw_diff(["show", "--name-only", "-z", "--pretty=format:", sha], repo_top)
+            all_files = _split_nul_paths(names_out)
             safe_files = []
             for path in all_files:
                 if is_sensitive_path(path):
@@ -364,7 +398,12 @@ def collect_sanitized_diff(
                 else:
                     safe_files.append(path)
             header = _git_raw_diff(["show", "--stat", "--no-patch", sha], repo_top).strip()
-            body = _git_raw_diff(["show", "--pretty=format:", sha, "--", *safe_files], repo_top) if safe_files else ""
+            body = (
+                _git_raw_diff(["--literal-pathspecs", "show", "--pretty=format:", sha, "--", *safe_files], repo_top)
+                if safe_files else ""
+            )
+            if safe_files and not body.strip():
+                incomplete = True
             chunks.append(f"=== Commit {sha[:12]} ===\n{header}\n{body}".strip())
 
     combined = "\n\n".join(c for c in chunks if c).strip()
@@ -372,6 +411,17 @@ def collect_sanitized_diff(
     if len(combined) > max_chars:
         combined = combined[:max_chars] + "\n... [diff 已截断，未覆盖完整改动]"
         truncated = True
+    return combined, truncated, skipped, incomplete
+
+
+def collect_sanitized_diff(
+    repo_top: Path,
+    range_info: dict[str, Any],
+    *,
+    max_chars: int = MAX_DIFF_CHARS,
+) -> tuple[str, bool, list[str]]:
+    """Collect diff text for ``range_info``, excluding sensitive files and flagging truncation."""
+    combined, truncated, skipped, _ = collect_sanitized_diff_ex(repo_top, range_info, max_chars=max_chars)
     return combined, truncated, skipped
 
 
@@ -431,21 +481,15 @@ def run_step1_check(
     """
     cmd_str = workspace_checks.format_command(str(check_cfg["cmd"]), base=base_commit, head=head_commit)
     timeout = int(check_cfg.get("timeout") or workspace_checks.DEFAULT_TIMEOUT)
-    baseline_aware = bool(check_cfg.get("baseline_aware", False))
+    raw_ba = check_cfg.get("baseline_aware", False)
+    baseline_aware = raw_ba if isinstance(raw_ba, bool) else False
     root_dir = Path(worktree_base) if worktree_base is not None else workspaces.worktree_root()
     ensure_private_dir(log_path.parent)
 
+    safe_prefix = re.sub(r"[^A-Za-z0-9_-]", "_", str(review_id))[:48] or "rev"
+    owned_sandbox: Path | None = None
     dest: Path | None = None
-    for attempt in range(4):
-        suffix = "" if attempt == 0 else f"-{secrets.token_hex(2)}"
-        cand = root_dir / f"review-{review_id}{suffix}"
-        if not cand.exists() and not cand.is_symlink():
-            dest = cand
-            break
-    if dest is None:
-        raise ValueError("无法为独立复核分配不冲突的临时 worktree 路径")
-
-    owned_dest = False
+    git_started = False
     dirty_after = False
     timed_out = False
     exit_code: int | None = None
@@ -456,7 +500,7 @@ def run_step1_check(
         state_dir,
         kind="project_review_worktree",
         key=review_id,
-        detail=str(dest),
+        detail=str(root_dir / f"review-{safe_prefix}"),
         meta={"repo_top": str(repo_top), "head": head_commit},
         allow_uncertain=True,
     ) as intent:
@@ -475,11 +519,13 @@ def run_step1_check(
                 "duration_s": 0.0,
             }
         try:
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            if dest.exists() or dest.is_symlink():
-                raise workspaces.WorktreeConflictError(f"临时复核目录已存在：{dest}")
+            root_dir.mkdir(parents=True, exist_ok=True)
+            # Atomically allocate a private parent directory owned exclusively by this invocation (O_CREAT|O_EXCL),
+            # eliminating any TOCTOU collision with pre-existing or concurrent sibling directories.
+            owned_sandbox = Path(tempfile.mkdtemp(prefix=f"review-{safe_prefix}-", dir=str(root_dir)))
+            dest = owned_sandbox / "checkout"
             intent.mark_io_started()
-            owned_dest = True
+            git_started = True
             workspaces._git(
                 "-c", "checkout.workers=8", "worktree", "add", "--detach", str(dest), head_commit,
                 cwd=repo_top, timeout=WORKTREE_ADD_TIMEOUT,
@@ -516,10 +562,12 @@ def run_step1_check(
         except Exception as exc:  # noqa: BLE001 - capture setup/run error for structured Step 1 record
             error_note = f"{type(exc).__name__}: {exc}"
         finally:
-            if owned_dest:
-                workspaces.remove_topic_worktree(
-                    repo_top, dest, "", force=True, remove_dest=True, remove_branch=False, timeout=60,
-                )
+            if owned_sandbox is not None:
+                if git_started and dest is not None:
+                    workspaces.remove_topic_worktree(
+                        repo_top, dest, "", force=True, remove_dest=True, remove_branch=False, timeout=60,
+                    )
+                shutil.rmtree(owned_sandbox, ignore_errors=True)
 
     return {
         "executed": not bool(error_note),
@@ -627,6 +675,7 @@ def apply_verdict_caps(
     linear: bool,
     diff_truncated: bool,
     step1: dict[str, Any],
+    diff_incomplete: bool = False,
 ) -> tuple[str, list[str]]:
     """Enforce deterministic verdict ceilings so model optimism cannot bypass missing checks, truncation or Step 1 failures."""
     verdict = str(parsed.get("verdict") or "unavailable")
@@ -637,7 +686,8 @@ def apply_verdict_caps(
     step1_timed_out = bool(step1.get("timed_out"))
     step1_dirty = bool(step1.get("dirty_after"))
     step1_exit = step1.get("exit_code")
-    baseline_aware = bool(step1.get("baseline_aware"))
+    raw_ba = step1.get("baseline_aware", False)
+    baseline_aware = raw_ba if isinstance(raw_ba, bool) else False
     step1_failed = step1_executed and (step1_timed_out or (step1_exit is not None and int(step1_exit) != 0))
 
     if not has_check_cmd:
@@ -648,6 +698,10 @@ def apply_verdict_caps(
         if verdict == "pass":
             verdict = "static_only"
         reasons.append("交付包含非同线提交，结论上限为 static_only")
+
+    if diff_incomplete and verdict == "pass":
+        verdict = "to_verify"
+        reasons.append("可审文件非空但 diff 提取不完整，禁止判 pass，降为 to_verify")
 
     if diff_truncated and verdict == "pass":
         verdict = "to_verify"
@@ -718,6 +772,7 @@ def pick_reviewer(
             state_dir,
             catalog,
             exclude_key=author_key,
+            exclude_families=(author_family,) if author_family else (),
             strict_family=False,
             max_count=1,
         )
@@ -746,6 +801,7 @@ def build_review_prompt(
     diff_text: str,
     diff_truncated: bool,
     skipped_sensitive: list[str],
+    diff_incomplete: bool = False,
 ) -> str:
     lines = [
         f"# 独立复核输入 — {topic_display}",
@@ -777,6 +833,8 @@ def build_review_prompt(
     lines.append("## 代码 Diff")
     if skipped_sensitive:
         lines.append(f"- 已过滤敏感文件（未纳入 diff）：{', '.join(skipped_sensitive)}")
+    if diff_incomplete:
+        lines.append("- 注意：存在可审文件但 diff 提取不完整（禁止判 pass）。")
     if diff_truncated:
         lines.append("- 注意：diff 已截断（禁止判 pass）。")
     lines.append("```diff\n" + (diff_text or "(empty diff)") + "\n```")
@@ -801,6 +859,7 @@ def run_step2_review(
     diff_text: str,
     diff_truncated: bool,
     skipped_sensitive: list[str],
+    diff_incomplete: bool = False,
 ) -> dict[str, Any]:
     """Execute Step 2 cross-vendor read-only review with redaction guard and strict verdict caps."""
     try:
@@ -849,6 +908,24 @@ def run_step2_review(
             "dropped": [],
         }
 
+    # Re-check topic redaction right before invoking the external model (outside any lock) so toggling
+    # redaction on while loading catalogs/selecting reviewers still blocks outbound model calls.
+    try:
+        council_shared.check_redaction(state_dir, topic_id, "独立复核")
+    except ValueError as exc:
+        return {
+            "reviewer": picked["key"],
+            "verdict": "unavailable",
+            "reason": str(exc),
+            "degraded_same_family": degraded,
+            "degrade_note": pick_note,
+            "cap_reasons": [],
+            "summary": "",
+            "blockers": [],
+            "to_verify": [],
+            "dropped": [],
+        }
+
     prompt = build_review_prompt(
         project_name=project_name,
         project_goal=project_goal,
@@ -859,6 +936,7 @@ def run_step2_review(
         diff_text=diff_text,
         diff_truncated=diff_truncated,
         skipped_sensitive=skipped_sensitive,
+        diff_incomplete=diff_incomplete,
     )
     try:
         ok, raw_out, err_code = ask_model(
@@ -870,6 +948,7 @@ def run_step2_review(
             prompt,
             workdir=repo_top,
             timeout=STEP2_TIMEOUT,
+            hard_read_only=True,
         )
     except Exception as exc:  # noqa: BLE001
         return {
@@ -921,6 +1000,7 @@ def run_step2_review(
         linear=bool(range_info.get("linear")),
         diff_truncated=diff_truncated,
         step1=step1,
+        diff_incomplete=diff_incomplete,
     )
     return {
         "reviewer": picked["key"],
@@ -1024,8 +1104,11 @@ def _format_receipt_text(state_dir: Path, topic_id: str, review: dict[str, Any])
         parts.append("同厂商降级")
     if step2.get("cap_reasons"):
         parts.append(cut(str(step2["cap_reasons"][0]), 60))
-    rpath = str(review.get("report_path") or report_path(state_dir, topic_id, str(review["id"])))
-    tail = f"报告：{rpath}"
+    if review.get("report_pending") and not review.get("report_path"):
+        tail = "报告待补写（写入临时失败）"
+    else:
+        rpath = str(review.get("report_path") or report_path(state_dir, topic_id, str(review["id"])))
+        tail = f"报告：{rpath}"
     body = "；".join(p for p in parts if p)
     budget = project_lead.RECEIPT_CHARS - len(head) - len(tail) - 4
     if budget > 20:
@@ -1035,45 +1118,145 @@ def _format_receipt_text(state_dir: Path, topic_id: str, review: dict[str, Any])
     return cut(" ".join(text.split()), project_lead.RECEIPT_CHARS)
 
 
+def _try_write_report(state: Path, topic_id: str, review: dict[str, Any]) -> bool:
+    """Best-effort local markdown report write; marks ``report_pending`` on OSError without blocking convergence."""
+    try:
+        rpath = write_review_report(state, topic_id, review)
+    except OSError as exc:
+        review["report_path"] = ""
+        review["report_pending"] = True
+        review["report_error"] = cut(f"{type(exc).__name__}: {exc}", 200)
+        return False
+    review["report_path"] = str(rpath)
+    review["report_pending"] = False
+    review.pop("report_error", None)
+    return True
+
+
+def _safe_receipt_id(review: dict[str, Any], review_id: str) -> str:
+    existing = str(review.get("receipt_id") or "").strip()
+    if existing and re.fullmatch(r"[A-Za-z0-9_-]+", existing):
+        return existing[:64]
+    return re.sub(r"[^A-Za-z0-9_-]", "_", str(review_id))[:64] or "rev"
+
+
+def _inbox_has_receipt(state: Path, project_id: str, receipt_id: str) -> bool:
+    if not project_id or not projects.valid_id(project_id) or not receipt_id:
+        return False
+    return (project_lead.inbox_dir(state, project_id) / f"{receipt_id}.json").is_file()
+
+
+def _read_topic_owner_strict(state: Path, topic_id: str):
+    """Distinguish a confirmed missing/detached topic from a transient topic.json read failure.
+
+    Returns ``(state_tag, owner)`` where ``state_tag`` is ``'member'``, ``'detached'``, ``'missing'``, or ``'transient'``.
+    """
+    tpath = topic_file(state, topic_id)
+    try:
+        raw = read_json(tpath)
+    except FileNotFoundError:
+        return "missing", None
+    except (OSError, ValueError):
+        return "transient", None
+    if not isinstance(raw, dict):
+        return "transient", None
+    owner = projects.topic_project(state, topic_id)
+    if owner is None or owner.role != projects.MEMBER:
+        return "detached", None
+    return "member", owner
+
+
+def _read_project_strict(state: Path, project_id: str) -> str:
+    """Return ``'ok'``, ``'missing'``, or ``'transient'`` for ``project_id``'s record file."""
+    if not projects.valid_id(project_id):
+        return "missing"
+    rpath = projects.record_path(state, project_id)
+    try:
+        raw = read_json(rpath)
+    except FileNotFoundError:
+        return "missing"
+    except (OSError, ValueError):
+        return "transient"
+    return "ok" if isinstance(raw, dict) and raw.get("id") else "transient"
+
+
 def emit_review_receipt(state_dir: str | Path, topic_id: str, review_id: str, *, log=None) -> bool:
     """Atomically emit the review summary receipt to the topic's CURRENT owning project.
 
     Strictly follows lock order ``topic_lock`` → ``projects.lock_records`` with zero network/git I/O inside locks.
-    Re-checks ``projects.topic_project`` and ``project_lead.has_lead_request`` inside the locks so mid-review
-    cross-project moves route cleanly to the new owner and duplicates are never emitted.
+    Uses a write-ahead target project id so a failure between inbox write and marking ``sent`` never double-delivers
+    after a subsequent cross-project move, and keeps ``receipt='pending'`` on transient read failures for safe retry.
     """
     state = Path(state_dir)
     with topic_lock(_topic_ctx(state, topic_id)):
         review = read_review(state, topic_id, review_id)
-        if not review or review.get("receipt") == "sent":
+        if not review:
             return False
-        owner = projects.topic_project(state, topic_id)
-        if owner is None or owner.role != projects.MEMBER:
+        if review.get("status") == "done" and review.get("report_pending"):
+            if _try_write_report(state, topic_id, review):
+                review["updated_at"] = time.time()
+                save_review(state, topic_id, review)
+        if review.get("receipt") == "sent":
+            return False
+
+        safe_rid = _safe_receipt_id(review, review_id)
+        prev_pid = str(review.get("receipt_target_project_id") or "").strip()
+        if prev_pid and projects.valid_id(prev_pid):
+            with projects.lock_records(state, prev_pid):
+                if _inbox_has_receipt(state, prev_pid, safe_rid):
+                    review["receipt"] = "sent"
+                    review["receipt_project_id"] = prev_pid
+                    review["receipt_disposition"] = "already_in_inbox"
+                    review["updated_at"] = time.time()
+                    save_review(state, topic_id, review)
+                    return False
+
+        owner_state, owner = _read_topic_owner_strict(state, topic_id)
+        if owner_state == "transient":
+            if callable(log):
+                log(f"project review receipt deferred review={review_id}: transient topic read error")
+            return False
+        if owner_state in ("missing", "detached") or owner is None:
             review["receipt"] = "sent"
             review["receipt_project_id"] = ""
+            review["receipt_disposition"] = "topic_missing" if owner_state == "missing" else "detached"
             review["updated_at"] = time.time()
             save_review(state, topic_id, review)
             return False
 
         job_key = str(review.get("job_key") or "")
         text = _format_receipt_text(state, topic_id, review)
+        # Write-ahead target registration before touching the project's inbox.
+        review["receipt_id"] = safe_rid
+        review["receipt_target_project_id"] = owner.id
+        review["updated_at"] = time.time()
+        save_review(state, topic_id, review)
+
         emitted = False
         with projects.lock_records(state, owner.id):
-            latest_owner = projects.topic_project(state, topic_id)
-            if latest_owner is None or latest_owner.role != projects.MEMBER or latest_owner.id != owner.id:
+            latest_state, latest_owner = _read_topic_owner_strict(state, topic_id)
+            if latest_state != "member" or latest_owner is None or latest_owner.id != owner.id:
                 return False
-            proj_rec = projects.read_record(state, owner.id)
-            if not proj_rec:
+            proj_state = _read_project_strict(state, owner.id)
+            if proj_state == "transient":
+                if callable(log):
+                    log(f"project review receipt deferred review={review_id}: transient project read error")
+                return False
+            if proj_state == "missing":
                 review["receipt"] = "sent"
                 review["receipt_project_id"] = ""
+                review["receipt_disposition"] = "project_missing"
                 review["updated_at"] = time.time()
                 save_review(state, topic_id, review)
                 return False
-            if job_key and project_lead.has_lead_request(state, owner.id, job_key):
+
+            if _inbox_has_receipt(state, owner.id, safe_rid):
+                disposition = "already_in_inbox"
+            elif job_key and project_lead.has_lead_request(state, owner.id, job_key):
+                disposition = "covered_by_lead_request"
                 if callable(log):
                     log(f"project review receipt deduped review={review_id}: covered by lead_request")
             else:
-                safe_rid = re.sub(r"[^A-Za-z0-9_-]", "_", str(review_id))[:64] or "rev"
                 project_lead.add_receipt(
                     state,
                     owner.id,
@@ -1084,9 +1267,11 @@ def emit_review_receipt(state_dir: str | Path, topic_id: str, review_id: str, *,
                     outcome="done",
                     source_job_key=job_key,
                 )
+                disposition = "delivered"
                 emitted = True
             review["receipt"] = "sent"
             review["receipt_project_id"] = owner.id
+            review["receipt_disposition"] = disposition
             review["updated_at"] = time.time()
             save_review(state, topic_id, review)
         return emitted
@@ -1106,104 +1291,122 @@ def execute_review(
     review = read_review(state, topic_id, review_id)
     if not review:
         return {}
+    my_instance = str(review.get("owner_instance") or PROCESS_INSTANCE_ID)
+    live_key = (str(topic_id), str(review_id))
+    with _ENV_LOCK:
+        _LIVE_REVIEWS.add(live_key)
+
     use_env = attached_env() if env is None else env
-
     try:
-        tdata = read_object(topic_file(state, topic_id))
-        workdir = str(tdata.get("workdir") or "").strip()
-        repo_root = workspace_checks.resolve_repo_root(workdir)
-        if not repo_root:
-            raise ValueError("话题目录不在 Git 仓库中，无法执行独立复核")
-        repo_top = Path(repo_root)
+        try:
+            tdata = read_object(topic_file(state, topic_id))
+            workdir = str(tdata.get("workdir") or "").strip()
+            repo_root = workspace_checks.resolve_repo_root(workdir)
+            if not repo_root:
+                raise ValueError("话题目录不在 Git 仓库中，无法执行独立复核")
+            repo_top = Path(repo_root)
 
-        commit_text = str(review.get("commit_text") or "")
-        range_info = compute_commit_range(state, repo_top, tdata, commit_text)
-        review["base_commit"] = range_info["base_commit"]
-        review["base_source"] = range_info["base_source"]
-        review["head_commits"] = range_info["head_commits"]
-        review["linear"] = range_info["linear"]
+            commit_text = str(review.get("commit_text") or "")
+            range_info = compute_commit_range(state, repo_top, tdata, commit_text)
+            review["base_commit"] = range_info["base_commit"]
+            review["base_source"] = range_info["base_source"]
+            review["head_commits"] = range_info["head_commits"]
+            review["linear"] = range_info["linear"]
 
-        diff_text, diff_truncated, skipped_sensitive = collect_sanitized_diff(repo_top, range_info)
-        review["diff_truncated"] = diff_truncated
-        review["skipped_sensitive"] = skipped_sensitive
+            diff_text, diff_truncated, skipped_sensitive, diff_incomplete = collect_sanitized_diff_ex(repo_top, range_info)
+            review["diff_truncated"] = diff_truncated
+            review["diff_incomplete"] = diff_incomplete
+            review["skipped_sensitive"] = skipped_sensitive
 
-        check_cfg = workspace_checks.match_check(state, repo_top)
-        has_check_cmd = check_cfg is not None
-        if not has_check_cmd:
-            step1 = {"executed": False, "skipped": True, "reason": "未登记仓库验收命令"}
-        elif not range_info["linear"]:
-            step1 = {"executed": False, "skipped": True, "reason": "多提交非同线，按逐提交静态审查"}
-        else:
-            step1 = run_step1_check(
+            check_cfg = workspace_checks.match_check(state, repo_top)
+            has_check_cmd = check_cfg is not None
+            if not has_check_cmd:
+                step1 = {"executed": False, "skipped": True, "reason": "未登记仓库验收命令"}
+            elif not range_info["linear"]:
+                step1 = {"executed": False, "skipped": True, "reason": "多提交非同线，按逐提交静态审查"}
+            else:
+                step1 = run_step1_check(
+                    state,
+                    repo_top,
+                    base_commit=range_info["base_commit"],
+                    head_commit=range_info["head_commits"][-1],
+                    check_cfg=check_cfg,
+                    log_path=step1_log_path(state, topic_id, review_id),
+                    review_id=review_id,
+                    worktree_base=worktree_base,
+                )
+            review["step1"] = step1
+
+            owner = projects.topic_project(state, topic_id)
+            prec = projects.read_record(state, owner.id) if owner is not None else {}
+            project_name = str(prec.get("name") or "") if isinstance(prec, dict) else ""
+            project_goal = str(prec.get("goal") or "") if isinstance(prec, dict) else ""
+            t_disp = f"{topic_label(state, topic_id) or topic_id[:8]}「{cut(topic_title(state, topic_id), 40)}」"
+            author_harness = str(review.get("author_harness") or tdata.get("harness_id") or "")
+            author_model = str(review.get("author_model") or tdata.get("model") or "")
+
+            step2 = run_step2_review(
+                use_env,
                 state,
+                topic_id,
                 repo_top,
-                base_commit=range_info["base_commit"],
-                head_commit=range_info["head_commits"][-1],
-                check_cfg=check_cfg,
-                log_path=step1_log_path(state, topic_id, review_id),
-                review_id=review_id,
-                worktree_base=worktree_base,
+                project_name=project_name,
+                project_goal=project_goal,
+                topic_display=t_disp,
+                author_harness=author_harness,
+                author_model=author_model,
+                delivery=review.get("delivery") or {},
+                range_info=range_info,
+                has_check_cmd=has_check_cmd,
+                step1=step1,
+                diff_text=diff_text,
+                diff_truncated=diff_truncated,
+                skipped_sensitive=skipped_sensitive,
+                diff_incomplete=diff_incomplete,
             )
-        review["step1"] = step1
+            review["step2"] = step2
+        except Exception as exc:  # noqa: BLE001 - never leave a review stuck in running or silent
+            review.setdefault("step1", {"executed": False, "skipped": True, "reason": "前置阶段失败"})
+            review["step2"] = {
+                "reviewer": "",
+                "verdict": "unavailable",
+                "reason": f"复核执行失败：{cut(str(exc) or type(exc).__name__, 160)}",
+                "degraded_same_family": False,
+                "cap_reasons": [],
+                "summary": "",
+                "blockers": [],
+                "to_verify": [],
+                "dropped": [],
+            }
 
-        owner = projects.topic_project(state, topic_id)
-        prec = projects.read_record(state, owner.id) if owner is not None else {}
-        project_name = str(prec.get("name") or "") if isinstance(prec, dict) else ""
-        project_goal = str(prec.get("goal") or "") if isinstance(prec, dict) else ""
-        t_disp = f"{topic_label(state, topic_id) or topic_id[:8]}「{cut(topic_title(state, topic_id), 40)}」"
-        author_harness = str(review.get("author_harness") or tdata.get("harness_id") or "")
-        author_model = str(review.get("author_model") or tdata.get("model") or "")
+        committed = False
+        with topic_lock(_topic_ctx(state, topic_id)):
+            cur = read_review(state, topic_id, review_id)
+            if not cur:
+                return {}
+            # Never overwrite a review that was already finalized/delivered (e.g. by recovery).
+            if cur.get("status") == "done" or cur.get("receipt") == "sent":
+                return cur
+            cur_owner = str(cur.get("owner_instance") or "")
+            if cur_owner and my_instance and cur_owner != my_instance:
+                return cur
+            _try_write_report(state, topic_id, review)
+            review["status"] = "done"
+            review["owner_instance"] = cur_owner or my_instance
+            review["updated_at"] = time.time()
+            save_review(state, topic_id, review)
+            committed = True
 
-        step2 = run_step2_review(
-            use_env,
-            state,
-            topic_id,
-            repo_top,
-            project_name=project_name,
-            project_goal=project_goal,
-            topic_display=t_disp,
-            author_harness=author_harness,
-            author_model=author_model,
-            delivery=review.get("delivery") or {},
-            range_info=range_info,
-            has_check_cmd=has_check_cmd,
-            step1=step1,
-            diff_text=diff_text,
-            diff_truncated=diff_truncated,
-            skipped_sensitive=skipped_sensitive,
-        )
-        review["step2"] = step2
-    except Exception as exc:  # noqa: BLE001 - never leave a review stuck in running or silent
-        review.setdefault("step1", {"executed": False, "skipped": True, "reason": "前置阶段失败"})
-        review["step2"] = {
-            "reviewer": "",
-            "verdict": "unavailable",
-            "reason": f"复核执行失败：{cut(str(exc) or type(exc).__name__, 160)}",
-            "degraded_same_family": False,
-            "cap_reasons": [],
-            "summary": "",
-            "blockers": [],
-            "to_verify": [],
-            "dropped": [],
-        }
-
-    rpath = write_review_report(state, topic_id, review)
-    review["report_path"] = str(rpath)
-    review["status"] = "done"
-    review["updated_at"] = time.time()
-    with topic_lock(_topic_ctx(state, topic_id)):
-        cur = read_review(state, topic_id, review_id)
-        if cur and cur.get("receipt") == "sent":
-            review["receipt"] = "sent"
-            review["receipt_project_id"] = cur.get("receipt_project_id", "")
-        save_review(state, topic_id, review)
-
-    try:
-        emit_review_receipt(state, topic_id, review_id, log=log)
-    except Exception as exc:  # noqa: BLE001
-        if callable(log):
-            log(f"project review receipt failed review={review_id}: {type(exc).__name__}")
-    return read_review(state, topic_id, review_id)
+        if committed:
+            try:
+                emit_review_receipt(state, topic_id, review_id, log=log)
+            except Exception as exc:  # noqa: BLE001
+                if callable(log):
+                    log(f"project review receipt failed review={review_id}: {type(exc).__name__}")
+        return read_review(state, topic_id, review_id)
+    finally:
+        with _ENV_LOCK:
+            _LIVE_REVIEWS.discard(live_key)
 
 
 def start_review(
@@ -1219,17 +1422,25 @@ def start_review(
 ) -> StartResult:
     """Register and launch a topic-side two-step review when all gating conditions hold.
 
-    Returns ``StartResult(started, review_id, reason)``:
-    - ``started=True``: review owns the ``thread_end`` receipt for this job.
-    - ``reason="already_reviewed"``: review already completed and emitted receipt for this ``job_key``.
-    - ``reason="rework_cap"``: topic reached ``MAX_REWORK`` automatic reviews; caller emits ordinary receipt.
-    - ``reason="skip"``: switch off, project not enabled, non-done status, or empty ``delivery.commit``.
+    Always checks existing review records for ``(topic_id, job_key_value)`` BEFORE checking whether the current project
+    enables review, so moving a topic from a review-enabled project to a review-disabled project never emits duplicate
+    ``thread_end`` receipts on callback replay.
     """
     state = Path(state_dir)
     if not enabled():
         return StartResult(False, "", "skip")
     if str(job_record.get("status") or "") != "done":
         return StartResult(False, "", "skip")
+
+    # Fast check under topic_lock for existing review on (topic_id, job_key) before gating on target project's flag.
+    with topic_lock(_topic_ctx(state, topic_id)):
+        existing_pre = list_reviews(state, topic_id)
+        for item in existing_pre:
+            if str(item.get("job_key") or "") == str(job_key_value):
+                if item.get("status") == "running" or item.get("receipt") == "pending":
+                    return StartResult(True, str(item["id"]), "already_active")
+                return StartResult(False, str(item["id"]), "already_reviewed")
+
     prec = projects.read_record(state, project_id)
     if not project_enabled(prec):
         return StartResult(False, "", "skip")
@@ -1265,6 +1476,7 @@ def start_review(
             "job_key": str(job_key_value),
             "job_id": job_record.get("job_id"),
             "round": len(existing) + 1,
+            "owner_instance": PROCESS_INSTANCE_ID,
             "commit_text": commit_text,
             "delivery": delivery,
             "author_harness": str(job_record.get("harness_id") or tdata.get("harness_id") or ""),
@@ -1273,6 +1485,7 @@ def start_review(
             "head_commits": [],
             "linear": False,
             "diff_truncated": False,
+            "diff_incomplete": False,
             "step1": {},
             "step2": {},
             "status": "running",
@@ -1281,6 +1494,8 @@ def start_review(
             "updated_at": now,
         }
         save_review(state, topic_id, review)
+        with _ENV_LOCK:
+            _LIVE_REVIEWS.add((str(topic_id), review_id))
 
     if async_run:
         t = threading.Thread(
@@ -1297,7 +1512,7 @@ def start_review(
 
 
 def flush_pending_reviews(state_dir: str | Path, record: dict[str, Any] | None, *, log=None) -> int:
-    """Retry sending any completed (``status == 'done'``) reviews whose receipt is still ``pending``."""
+    """Retry sending any completed (``status == 'done'``) reviews with pending receipt or report (per-item isolated)."""
     if not enabled() or not isinstance(record, dict):
         return 0
     state = Path(state_dir)
@@ -1306,19 +1521,40 @@ def flush_pending_reviews(state_dir: str | Path, record: dict[str, Any] | None, 
         if not isinstance(topic, str) or not topic:
             continue
         for item in list_reviews(state, topic):
-            if item.get("status") == "done" and item.get("receipt") == "pending":
-                if emit_review_receipt(state, topic, str(item["id"]), log=log):
-                    flushed += 1
+            if item.get("status") == "done" and (item.get("receipt") == "pending" or item.get("report_pending")):
+                rid = str(item["id"])
+                try:
+                    if emit_review_receipt(state, topic, rid, log=log):
+                        flushed += 1
+                except Exception as exc:  # noqa: BLE001 - isolate single-item failure
+                    if callable(log):
+                        log(f"project review flush failed review={rid}: {type(exc).__name__}")
     return flushed
 
 
-def recover_interrupted_reviews(state_dir: str | Path, *, log=None) -> int:
-    """Bridge startup recovery: mark any ``running`` review as ``unavailable`` and flush pending receipts without rerunning."""
+def _is_current_process_live(topic_id: str, review_id: str, record: dict[str, Any]) -> bool:
+    owner_inst = str(record.get("owner_instance") or "")
+    if owner_inst == PROCESS_INSTANCE_ID:
+        return True
+    with _ENV_LOCK:
+        return (str(topic_id), str(review_id)) in _LIVE_REVIEWS
+
+
+def recover_interrupted_reviews(state_dir: str | Path, *, log=None, return_status: bool = False):
+    """Bridge startup recovery (gated by ``COVEY_PROJECT_REVIEW``): mark interrupted ``running`` reviews from prior
+    process instances as ``unavailable`` and flush pending receipts/reports without rerunning.
+
+    Isolates per-record exceptions so one failure never blocks other reviews; when ``return_status=True`` returns
+    ``(recovered_count, all_converged)`` so ``ProjectLoop`` retries unresolved items on subsequent ticks.
+    """
+    if not enabled():
+        return (0, True) if return_status else 0
     state = Path(state_dir)
     topics_dir = state / "topics"
     if not topics_dir.is_dir():
-        return 0
+        return (0, True) if return_status else 0
     recovered = 0
+    all_converged = True
     for topic_entry in sorted(topics_dir.iterdir()):
         if not topic_entry.is_dir():
             continue
@@ -1333,31 +1569,47 @@ def recover_interrupted_reviews(state_dir: str | Path, *, log=None) -> int:
             rid = str(data["id"])
             status = str(data.get("status") or "")
             receipt = str(data.get("receipt") or "")
-            if status != "running" and receipt != "pending":
+            report_pending = bool(data.get("report_pending"))
+            if status != "running" and receipt != "pending" and not report_pending:
                 continue
-            if status == "running":
-                with topic_lock(_topic_ctx(state, topic_id)):
-                    fresh = read_review(state, topic_id, rid)
-                    if not fresh or fresh.get("status") != "running":
-                        continue
-                    fresh["status"] = "done"
-                    fresh["step2"] = {
-                        "reviewer": str((fresh.get("step2") or {}).get("reviewer") or ""),
-                        "verdict": "unavailable",
-                        "reason": "Bridge 重启中断复核，未自动重跑",
-                        "degraded_same_family": False,
-                        "cap_reasons": [],
-                        "summary": "",
-                        "blockers": [],
-                        "to_verify": [],
-                        "dropped": [],
-                    }
-                    rpath = write_review_report(state, topic_id, fresh)
-                    fresh["report_path"] = str(rpath)
-                    fresh["updated_at"] = time.time()
-                    save_review(state, topic_id, fresh)
+            if status == "running" and _is_current_process_live(topic_id, rid, data):
+                continue
+            try:
+                was_interrupted = False
+                if status == "running":
+                    with topic_lock(_topic_ctx(state, topic_id)):
+                        fresh = read_review(state, topic_id, rid)
+                        if not fresh or fresh.get("status") != "running":
+                            fresh = None
+                        elif _is_current_process_live(topic_id, rid, fresh):
+                            fresh = None
+                        if fresh is not None:
+                            fresh["status"] = "done"
+                            fresh["step2"] = {
+                                "reviewer": str((fresh.get("step2") or {}).get("reviewer") or ""),
+                                "verdict": "unavailable",
+                                "reason": "Bridge 重启中断复核，未自动重跑",
+                                "degraded_same_family": False,
+                                "cap_reasons": [],
+                                "summary": "",
+                                "blockers": [],
+                                "to_verify": [],
+                                "dropped": [],
+                            }
+                            _try_write_report(state, topic_id, fresh)
+                            fresh["updated_at"] = time.time()
+                            save_review(state, topic_id, fresh)
+                            was_interrupted = True
+                    if was_interrupted and callable(log):
+                        log(f"project review recovered interrupted review={rid} topic={topic_id[:8]} -> unavailable")
+                emitted = emit_review_receipt(state, topic_id, rid, log=log)
+                if emitted or was_interrupted:
+                    recovered += 1
+                after = read_review(state, topic_id, rid)
+                if after and (after.get("status") == "running" or after.get("receipt") == "pending" or after.get("report_pending")):
+                    all_converged = False
+            except Exception as exc:  # noqa: BLE001 - isolate single-item failure so remaining reviews still recover
+                all_converged = False
                 if callable(log):
-                    log(f"project review recovered interrupted review={rid} topic={topic_id[:8]} -> unavailable")
-            if emit_review_receipt(state, topic_id, rid, log=log) or status == "running":
-                recovered += 1
-    return recovered
+                    log(f"project review recovery failed review={rid} topic={topic_id[:8]}: {type(exc).__name__}")
+    return (recovered, all_converged) if return_status else recovered

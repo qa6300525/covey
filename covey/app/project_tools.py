@@ -33,7 +33,7 @@ import re
 import time
 from pathlib import Path
 
-from covey.app import binding, butler_handoff, butler_topics, project_end, project_lead, steward, triage as triage_flow
+from covey.app import binding, butler_handoff, butler_topics, project_end, project_lead, project_review, steward, triage as triage_flow
 from covey.app import project_context
 from covey.app.butler_env import reply
 from covey.core import butler, memory, project_gates, project_memory, projects, topic_first, triage, turn_source
@@ -1084,6 +1084,10 @@ def project_finish(env, request):
     live = project_lead.live_members(env.state_dir, record)
     if live:
         return reply(False, f"还有话题在做或等主人（{'、'.join(live)}），不能收尾：等它们结束，或先处理掉。", live=live)
+    reviewing = project_review.active_review_members(env.state_dir, record)
+    if reviewing:
+        return reply(False, f"还有话题的独立复核未收敛（{'、'.join(reviewing)}），不能提前收尾：请等复核完成后再收尾。",
+                     gate="review", reviewing=reviewing)
     unmet, items, gaps = checklist_gate(env.state_dir, record)
     if unmet:
         return reply(False, unmet, gate="checklist", unmet=items, gaps=gaps)
