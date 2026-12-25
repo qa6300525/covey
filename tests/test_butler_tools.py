@@ -156,6 +156,12 @@ class McpServerTest(unittest.TestCase):
         self.assertEqual(json.loads(text.splitlines()[-1]), {"id": "c42"})
         self.assertFalse(result["isError"])
 
+    def test_small_tool_budget_never_applies_a_negative_slice(self):
+        with mock.patch.object(butler_mcp, "CONTENT_BYTES", 40):
+            for data in ({"key": "短"}, {"key": "很长" * 80}):
+                result = butler_mcp.content({"ok": True, "text": "正文" * 500, "data": data})
+                self.assertLessEqual(len(result["content"][0]["text"].encode()), 40)
+
     def test_arguments_must_be_an_object(self):
         server = butler_mcp.Server({butler.STATE_ENV: "/s", butler.JOB_ENV: "k"},
                                  submit=mock.Mock(side_effect=AssertionError("not submitted")))

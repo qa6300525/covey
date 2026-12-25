@@ -43,11 +43,14 @@ def content(answer) -> dict:
     if isinstance(data, dict) and data:
         extra = json.dumps(data, ensure_ascii=False, default=str)
         suffix = "\n\n" + (extra if len(extra) <= DATA_CHARS else extra[:DATA_CHARS] + "…")
-    budget = CONTENT_BYTES - len(suffix.encode("utf-8"))
+    suffix = suffix.encode("utf-8")[:CONTENT_BYTES].decode("utf-8", "ignore")
+    budget = max(0, CONTENT_BYTES - len(suffix.encode("utf-8")))
     raw = text.encode("utf-8")
     if len(raw) > budget:
         hint = "…（返回内容已截断。请缩小查询范围，检查表用 read_id 按编号查。勿重复执行写入操作。）"
-        text = raw[:budget - len(hint.encode("utf-8"))].decode("utf-8", "ignore") + hint
+        hint_bytes = hint.encode("utf-8")[:budget]
+        kept = max(0, budget - len(hint_bytes))
+        text = raw[:kept].decode("utf-8", "ignore") + hint_bytes.decode("utf-8", "ignore")
     text += suffix
     return {"content": [{"type": "text", "text": text}], "isError": not answer.get("ok")}
 
