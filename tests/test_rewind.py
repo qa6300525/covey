@@ -189,7 +189,9 @@ class TurnTest(unittest.TestCase):
             job = BridgeReplyJob(job_id=3, user_text="next", chat_id="chat", message_id="job-3", topic_id=ctx.topic_id,
                                  timeout=0, checkpoint_path=str(Path(tmp) / "cp.json"))
             upsert_job_record(ctx.state_dir, "job-3", topic_id=ctx.topic_id, chat_id="chat", job_id=3)
-            app.runs.generate_reply_for_worker(ctx, job, SID, None)
+            with mock.patch.object(app.runs, "_with_rules", wraps=app.runs._with_rules) as rules:
+                app.runs.generate_reply_for_worker(ctx, job, SID, None)
+            self.assertEqual(rules.call_args.args[0].options.get("resume_at"), LAST_OF_FIRST)
             self.assertEqual(seen, [LAST_OF_FIRST])
             self.assertIsNone(rw.read_marker(ctx))
             self.assertEqual(find_job_record(ctx.state_dir, "job-3")["prompt_uuid"], "p3")

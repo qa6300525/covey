@@ -475,7 +475,6 @@ class Runs:
             return refused
         if session_id:
             callbacks.session(session_id)
-        live.ctx = self.rewinds.turn_context(live.ctx, job, session_id)
         live.ctx = self.compaction.turn_context(live.ctx, job, session_id)
         live.ctx = devices.spawn_extras(live.ctx, job.checkpoint_path)  # A device's checkpoint mirror and seed file.
         return self._run(live.ctx, job, session_id, progress_callback, callbacks, prompt, rules if system else "",
@@ -544,6 +543,9 @@ class Runs:
         live.ctx = tool_limits.limited(self.runtime.access, live.ctx, job, self.runtime.log)
         # A fork replaces ctx; the callbacks read it when they are called.
         live.ctx, prompt = self._turn_message(live.ctx, job, session_id)
+        # A rewind loses what the dropped prompt supplied. Resolve it after fork selection
+        # and before either the lead pack or an ordinary topic picks a delta baseline.
+        live.ctx = self.rewinds.turn_context(live.ctx, job, session_id)
         # The butler's turn (app/butler.py): its rules and snapshot open the message, its Bridge tools
         # join the run; the whole snapshot on a new session and on one compacted before this turn.
         live.ctx, prompt = butler_turn(live.ctx, job, prompt, session_id, self.compaction, self.runtime.log, self.harness)

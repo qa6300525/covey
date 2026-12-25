@@ -1656,7 +1656,7 @@ def _session_compacted(state_dir, topic_id, key, session_id, records=None) -> bo
         return False
     try:
         rows = [r for r in (topic_job_records(state_dir, topic_id) if records is None else records)
-                if r.get("key") != key and r.get("status") in GOOD_ENDS and str(r.get("session_id") or "") == session_id]
+                if r.get("key") != key and r.get("status") not in RUNNING and str(r.get("session_id") or "") == session_id]
     except (OSError, ValueError):
         return False
     if not rows:
@@ -1717,7 +1717,7 @@ def lead_turn(ctx, job, prompt, session_id, log, release, now=None, *, compactin
     if "coordinating" in record:
         rules = steward.rules(ctx.state_dir)
     else:
-        rules = (lead_rules(record.get("style"), state_dir=ctx.state_dir) if full
+        rules = (lead_rules(record.get("style"), state_dir=ctx.state_dir) if whole_pack
                  else lead_resume_rules(record.get("style"), state_dir=ctx.state_dir))
     note = ANSWER_NOTE if str(job.message_id or "").startswith("answer-") else ""
     return ctx, "\n\n".join(part for part in (rules, pack, note, prompt) if part)

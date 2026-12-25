@@ -442,6 +442,17 @@ class TurnTest(Case):
         with mock.patch("covey.core.trace_store.load_trace", side_effect=OSError):
             self.assertIn("把账单迁到新库", resume("sid"))
 
+    def test_failed_lead_resends_full_rules_with_pack_and_its_compaction_counts(self):
+        from covey.core.trace_store import save_trace
+        self.lead_job("previous", status="failed", session_id="sid", job_id=1)
+        job = self.job()
+        job.job_id, job.message_id = 2, "lead-2"
+        _, msg = project_lead.lead_turn(self.context(), job, "叫醒", "sid", self.logs.append, Path("."))
+        self.assertTrue(msg.startswith("[负责人规则]"))
+        self.assertIn("把账单迁到新库", msg)
+        save_trace(self.state, "previous", {"steps": {"cut": {"name": "context_compaction"}}})
+        self.assertTrue(project_lead._session_compacted(self.state, LEAD, "lead-2", "sid"))
+
     def test_a_lead_whose_record_is_gone_goes_on_unchanged_and_says_so(self):
         projects.record_path(self.state, PID).unlink()
         ctx, message = self.run_turn()
