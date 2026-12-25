@@ -141,7 +141,7 @@ def collect_progress(state, pid, topic, job, checkpoint):
 
 def block(ctx, job, *, resumed: bool, delta=None) -> str:
     """The project block for ``job``'s turn in ``ctx``'s topic: '' unless it is a topic of a project that is not cancelled.
-    ``resumed``: the memory alone (the session read the library's index when it began). With COVEY_MEMORY=1 the memory is in
+    With delta, fingerprint the focus, hint and index independently of changing entries. With COVEY_MEMORY=1 the memory is in
     the one memory block (app/memory_turn.py), so only the library's index and focus items are here."""
     try:
         progress = project_progress.enabled()
@@ -152,19 +152,27 @@ def block(ctx, job, *, resumed: bool, delta=None) -> str:
         state = ctx.state_dir
         topic_id = str(getattr(job, "topic_id", "") or ctx.topic_id or "")
         hint = PROGRESS_HINT if (progress and "coordinating" not in record and not topic_redaction(state, topic_id)) else ""
+        if delta is not None and not delta.changed("project_hint", [pid, hint]):
+            hint = ""
         if not projects.memory_enabled():
             return hint
         goal, checklist = _member_focus(record, topic_id)
+        if delta is not None and not delta.changed("project_focus", [pid, record.get("name"), goal, checklist]):
+            goal, checklist = "", []
         memory = []
         if not core_memory.enabled():
             view = memory_view(ctx, job)
+            if not view:  # The membership can disappear between the two reads.
+                return ""
             if delta is not None:
                 for room in view["parts"].values():
                     room["kept"] = [item for item in room["kept"] if delta.changed("project:" + item["ref"], item)]
                     if resumed:
                         room["left"] = []
             memory = project_memory_lines(view)
-        library = [] if resumed else ["- " + line for line in project_library.index_lines(state, pid)]
+        library = [] if resumed and delta is None else ["- " + line for line in project_library.index_lines(state, pid)]
+        if delta is not None and not delta.changed("project_library", [pid, library]):
+            library = []
         context = project_block(record.get("name"), memory, library, limit=None, goal=goal, checklist=checklist)
         return "\n\n".join(filter(None, (context, hint)))
     except (OSError, ValueError):  # the turn goes on without it

@@ -453,6 +453,22 @@ class TurnTest(StateCase):
         self.assertTrue(resumed.startswith("MSG\n\n"))
         self.assertNotIn("RULES", resumed)
 
+    def test_failed_attempt_does_not_hide_prior_compaction_or_unreadable_history(self):
+        from covey.app import runs
+        from covey.core.trace_store import save_trace
+
+        write_job(self.ctx.state_dir, "om4", job_id=4, topic_id="t1", status="done", session_id="s1")
+        write_job(self.ctx.state_dir, "om5", job_id=5, topic_id="t1", status="failed", session_id="s1")
+        save_trace(self.ctx.state_dir, "om4", {"steps": {"c": {"name": "context_compaction"}}})
+        job = self.job(topic="t1", job_id=6, session_id="s1")
+        self.assertTrue(runs._session_lost_to_compaction(self.ctx, job, "t1"))
+        with mock.patch.object(runs, "topic_job_records", side_effect=OSError) as read:
+            self.assertTrue(runs._session_lost_to_compaction(self.ctx, job, "t1"))
+            read.assert_called_once_with(self.ctx.state_dir, "t1", readonly=True)
+        write_job(self.ctx.state_dir, "om6", job_id=6, topic_id="t1", status="done", session_id="s1")
+        next_job = self.job(topic="t1", job_id=7, session_id="s1")
+        self.assertFalse(runs._session_lost_to_compaction(self.ctx, next_job, "t1"))
+
     def test_knowledge_cursor_catches_mid_turn_entries_ignores_failed_turns_and_resends_after_compaction(self):
         from covey.core.trace_store import save_trace
 

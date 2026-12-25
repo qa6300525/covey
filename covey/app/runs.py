@@ -191,17 +191,20 @@ def _session_lost_to_compaction(ctx, job, topic_id: str, *, session_id: str | No
     number = _job_number({"job_id": getattr(job, "job_id", 0)})
     if not session or not topic_id:
         return False
-    earlier = sorted((r for r in topic_job_records(ctx.state_dir, topic_id)
-                      if r.get("status") and 0 < _job_number(r) < number), key=_job_number)
-    if not earlier:
+    try:
+        earlier = sorted((r for r in topic_job_records(ctx.state_dir, topic_id, readonly=True)
+                          if r.get("status") and 0 < _job_number(r) < number
+                          and str(r.get("session_id") or "") == session), key=_job_number)
+        # A failed attempt may itself compact, but never advances the knowledge cursor.
+        for i in range(len(earlier) - 1, -1, -1):
+            previous = earlier[i]
+            if _compacted(ctx.state_dir, previous) or _shrunk(previous, earlier[i - 1] if i else None):
+                return True
+            if previous["status"] in knowledge_turn.SEEN_STATUSES:
+                break
         return False
-    previous = earlier[-1]
-    if str(previous.get("session_id") or "") != session:
-        return False
-    if _compacted(ctx.state_dir, previous):
+    except (OSError, ValueError, TypeError, KeyError):
         return True
-    before = next((r for r in reversed(earlier[:-1]) if str(r.get("session_id") or "") == session), None)
-    return _shrunk(previous, before)
 
 
 def resume_rules_whole(ctx, job, topic_id: str, digest: str, *, session_id: str | None = None, compacting: bool = False) -> bool:
@@ -366,9 +369,10 @@ class Runs:
             parts.append(fixed)
         if memory_text:
             parts.append(memory_text)
-        for name, text in (("principles", principles), ("project_block", project)):
-            if delta.changed(name, text) and text:
-                parts.append(text)
+        if delta.changed("principles", principles) and principles:
+            parts.append(principles)
+        if project:
+            parts.append(project)  # Each section has its own fingerprint in project_context.block.
         self._save_delta(ctx, job, delta)
         if not parts and not fresh:
             parts.append(RESUME_RULES_SAME)

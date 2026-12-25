@@ -74,6 +74,37 @@ class Case(unittest.TestCase):
 
 
 class BlockTest(Case):
+    def test_goal_and_hint_do_not_echo_after_memory_or_library_delta_or_cancel(self):
+        from covey.app.prompt_delta import PromptDelta
+        projects.update(self.state, PID, lambda r: r.update(lead_goal="先对账"))
+        memory.add(self.state, PID, "窗口在周六", now=NOW)
+        library.add_ref(self.state, PID, "path", "/data/out/bill.csv", source="artifact", topic_id=MEMBER, now=NOW)
+        delta = PromptDelta()
+        def turn():
+            nonlocal delta
+            delta = PromptDelta(delta.current)
+            return project_context.block(self.ctx(), self.job(), resumed=bool(delta.previous), delta=delta)
+
+        with (mock.patch.object(project_context.project_progress, "enabled", return_value=True),
+              mock.patch.object(project_context.core_memory, "enabled", return_value=False)):
+            first = turn()
+            for text in ("先对账", "窗口在周六", "bill.csv", project_context.PROGRESS_HINT):
+                self.assertIn(text, first)
+            self.assertEqual(turn(), "")
+            memory.add(self.state, PID, "先演练", now=NOW + 1)
+            changed = turn()
+            self.assertIn("先演练", changed)
+            for text in ("先对账", "窗口在周六", "bill.csv", project_context.PROGRESS_HINT):
+                self.assertNotIn(text, changed)
+            self.assertEqual(turn(), "")
+            library.add_ref(self.state, PID, "path", "/data/new.csv", source="artifact", topic_id=MEMBER, now=NOW + 2)
+            new_index = turn()
+            self.assertIn("new.csv", new_index)
+            self.assertNotIn("先对账", new_index)
+            self.assertEqual(turn(), "")
+            with mock.patch.object(project_context, "memory_view", return_value=None):
+                self.assertEqual(turn(), "")
+
     def test_a_member_topic_reads_the_memory_and_a_new_session_the_library_too(self):
         memory.add(self.state, PID, "窗口在周六", "constraint", "lead", now=NOW)
         memory.set_style(self.state, PID, "汇报风格：x", now=NOW)
