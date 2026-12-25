@@ -170,6 +170,32 @@ class SummaryTests(unittest.TestCase):
             self.assertEqual(summary["background"][1]["equivalent_input"], 14)
             self.assertEqual(summary["background"][0]["unreported"], 1)
 
+    def test_uncached_gateway_usage_and_null_aliases_survive_partial_reports(self):
+        from covey.core import background_usage as usage
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            with usage.call(state, "project_tidy", "gateway", "fake"):
+                usage.observe({"usage": {"input_tokens": 90, "output_tokens": 6}}, "claude")
+            with usage.call(state, "project_tidy", "gateway", "fake") as meter:
+                meter.report(dict(input_tokens=None, prompt_tokens=80, output_tokens=None, completion_tokens=7,
+                                  cache_read_tokens=None, cached_input_tokens=None,
+                                  prompt_tokens_details={"cached_tokens": 30}), "codex")
+                meter.report({"input_tokens": None, "cache_read_tokens": None, "output_tokens": 9})
+            with usage.call(state, "project_tidy", "gateway", "fake") as meter:
+                meter.report(dict(input_tokens=0, prompt_tokens=10, cache_read_tokens=None,
+                                  cache_read_input_tokens=8, cache_write_tokens=None,
+                                  cache_creation_input_tokens=2, output_tokens=0), "claude")
+            with usage.call(state, "project_tidy", "gateway", "fake") as meter:
+                meter.report({"output_tokens": 4})
+            now = time.time() + 1
+            rows = list(usage.entries(state, 0, now))
+            self.assertEqual([r["unreported"] for r in rows], [False, False, False, True])
+            self.assertEqual((rows[1]["input_tokens"], rows[1]["cache_read_tokens"], rows[1]["output_tokens"]),
+                             (80, 30, 9))
+            row, = weekly_usage.background_rows(state, 0, now)
+            self.assertEqual([row[k] for k in ("calls", "unreported", "input", "output", "cache", "uncached_input")],
+                             [4, 1, 180, 15, 38, 142])
+
     def test_background_calls_isolate_concurrent_wire_buckets(self):
         from concurrent.futures import ThreadPoolExecutor
         from covey.core import background_usage

@@ -13,19 +13,18 @@ FILE = "background-usage.jsonl"
 _active = contextvars.ContextVar("background_usage", default=None)
 
 
-def _count(value):
-    return value if type(value) is int and value >= 0 else None
+def _count(*values):
+    return next((n for n in values if type(n) is int and n >= 0), None)
 
 
 def _buckets(raw, wire):
-    """Return inclusive input, read, write, output. A missing count is never a measured zero."""
-    inp = _count(raw.get("input_tokens", raw.get("prompt_tokens")))
-    out = _count(raw.get("output_tokens", raw.get("completion_tokens")))
-    details = raw.get("input_tokens_details") or raw.get("prompt_tokens_details") or {}
-    cached = details.get("cached_tokens") if isinstance(details, dict) else None
-    read = _count(raw.get("cache_read_tokens", raw.get("cache_read_input_tokens",
-                  raw.get("cached_input_tokens", cached))))
-    write = _count(raw.get("cache_write_tokens", raw.get("cache_creation_input_tokens")))
+    """Return inclusive input, read, write, output. Null aliases do not hide known counts."""
+    inp = _count(raw.get("input_tokens"), raw.get("prompt_tokens"))
+    out = _count(raw.get("output_tokens"), raw.get("completion_tokens"))
+    details = (raw.get("input_tokens_details"), raw.get("prompt_tokens_details"))
+    read = _count(raw.get("cache_read_tokens"), raw.get("cache_read_input_tokens"), raw.get("cached_input_tokens"),
+                  *(d.get("cached_tokens") for d in details if isinstance(d, dict)))
+    write = _count(raw.get("cache_write_tokens"), raw.get("cache_creation_input_tokens"))
     if wire in ("claude", "agy") and inp is not None:
         inp += (read or 0) + (write or 0)
     return dict(input_tokens=inp, cache_read_tokens=read, cache_write_tokens=write, output_tokens=out)
@@ -39,7 +38,7 @@ class Meter:
 
     def report(self, raw, wire="normalized"):
         if isinstance(raw, dict):
-            self.row.update(_buckets(raw, wire))
+            self.row.update((k, v) for k, v in _buckets(raw, wire).items() if v is not None)
 
     def envelope(self, raw):
         """Claude's JSON result. The native CLI and gateway record before wrapping their text."""
@@ -54,7 +53,7 @@ class Meter:
         if not state:
             return
         self.row.update(at=time.time(), elapsed_ms=round((time.monotonic() - self.started) * 1000),
-                        unreported=any(self.row[k] is None for k in ("input_tokens", "cache_read_tokens", "output_tokens")))
+                        unreported=any(self.row[k] is None for k in ("input_tokens", "output_tokens")))
         try:
             append_private_text(Path(state) / FILE, json.dumps(self.row, ensure_ascii=False, separators=(",", ":")) + "\n")
         except (TypeError, OSError, ValueError):

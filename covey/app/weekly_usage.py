@@ -275,6 +275,8 @@ def background_rows(state_dir, since, now):
                                  unreported=0, input=0, cache=0, output=0))
         row["calls"] += 1
         inp, read, out = (event.get(k) for k in TOKEN_FIELDS)
+        if read is None:  # Gateways commonly omit the cache field for an uncached call.
+            read = 0
         if any(type(v) is not int or v < 0 for v in (inp, read, out)) or read > inp:
             row["unreported"] += 1
             continue
