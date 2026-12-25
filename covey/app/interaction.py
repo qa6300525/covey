@@ -142,6 +142,8 @@ def _record_turn_metric(cards, ctx, job, kind, data):
         extra = {key: getattr(trace, key) for key in CONTEXT_FIELDS if getattr(trace, key, None)}
         if getattr(trace, "model", None):
             extra["resolved_model"] = trace.model
+        if data.get("input_accounting") == "claude_split_v2":
+            extra["input_accounting"] = data["input_accounting"]
         cost = data.get("cost_usd")
         if type(cost) in (int, float) and cost == cost and 0 <= cost < 1e9:
             extra["cost_usd"] = round(float(cost), 6)

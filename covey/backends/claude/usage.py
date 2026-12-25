@@ -292,6 +292,8 @@ class ClaudeTurnUsage:
             result['model'] = self.model  # The model Claude Code ran (its init row): the answer card's 输入 names it.
         if result != self.last:
             event = result.copy()
+            if 'input_tokens' in result:
+                event['input_accounting'] = 'claude_split_v2'
             if self.last and result.get('input_tokens', 0) < self.last.get('input_tokens', 0):
                 event['input_corrected'] = True
             self.last = result

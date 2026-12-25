@@ -104,6 +104,26 @@ class SummaryTests(unittest.TestCase):
         # The cache hits are in the input already: nothing is taken off or added for them.
         self.assertEqual(total_tokens({"input_tokens": 5, "cache_read_tokens": 9, "output_tokens": 1}), 6)
 
+    def test_claude_accounting_boundary_survives_dispatch_and_mixed_week(self):
+        from types import SimpleNamespace as NS
+        from support import make_job
+        from support.records import saved, state_dir
+        from covey.app.interaction import Interaction
+        from covey.backends.claude.usage import ClaudeTurnUsage
+        app = NS(cards=NS(queue_trace=lambda *a: None))
+        state = state_dir(self)
+        ctx, task = NS(state_dir=state), make_job(message_id="split", timings={})
+        usage = ClaudeTurnUsage(lambda kind, data: Interaction._dispatch_structured_event(
+            app, ctx, task, kind, data, None))
+        usage.accept({"type": "assistant", "message": {"id": "m", "usage": dict(
+            input_tokens=2, cache_read_input_tokens=90, cache_creation_input_tokens=8, output_tokens=4)}}, 1)
+        record = saved(state, "split")
+        self.assertEqual(record.get("input_accounting"), "claude_split_v2")
+        row, = summarize([job(input_tokens=190, output_tokens=4), {**record, **job()}], NOW, TITLES)["harnesses"]
+        self.assertEqual((row["tasks"], row["input"]), (2, 290))
+        self.assertEqual(row["claude_split_v2"], dict(tasks=1, input=100, cache=90, uncached_input=10,
+                                                      cache_read=90, equivalent_input=19))
+
     def test_input_columns_include_writes_once_and_exclude_missing_children(self):
         data = summarize([job("claude", input_tokens=100, cache_read_tokens=73, cache_write_tokens=20,
                               output_tokens=11, subtask_usage={"count": 0, "unreported": 2}),

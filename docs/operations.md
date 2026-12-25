@@ -160,6 +160,7 @@ Bridge 自己停了、或者和飞书断了，它自己说不了话。所以由�
 │  ├─ cards/                       卡片锁（.locks/）
 │  ├─ launch-forms/、switch-forms/、rewind-forms/、browse-cards/、workspace-managers/   启动卡、换配置、回退、目录浏览、工作区管理的表单状态
 │  ├─ launch-defaults/、launch-defaults.json   启动卡预选：每个聊天上一次的选择；最近一次的
+│  ├─ background-usage.jsonl       整理专项与讨论室的后台调用计量，不存提示词和回答
 │  ├─ model-usage.json             最近 14 天的模型选择，决定下拉顺序和常用思考预算
 │  ├─ model-settings/              话题的模型设置
 │  ├─ menu-panels.json、settings-cards/、group-managers/、main-thread-panels/、weekly-usage-cards/、digest-boards/、dashboard-links/   菜单发出的各张卡
@@ -285,6 +286,10 @@ python3 -B bin/covey_devices.py --state-dir "$STATE_DIR" list                 # 
 `core/harness_probe.py` 的 `probe(名字)` 对 Claude 跑 `claude -p`、对 Codex 跑 `codex exec`（短超时，一次最便宜的问法），返回 `ok`、`reason`（`ok|not_installed|not_logged_in|network|timeout|other`）和 `detail`。安装器、`covey_doctor --probe-harnesses` 用它；`covey_doctor` 不带参数时只读缓存（`<数据根>/harness-probe/<名字>.json`，通过 6 小时、失败 10 分钟，换了命令或代理设置作废）。Bridge 里默认不探测，设 `COVEY_HARNESS_PROBE=1`（可写进服务清单）后，可用性检查把结果放进健康检查的 `model_access.preflight.<名字>.probe`，缓存里是“没登录”的 Harness 在启动卡上不可用（沿用现有的“模型后端尚未登录”提示），网络、超时等不挡任务。
 
 ## 日志
+
+任务记录的 `input_accounting=claude_split_v2` 标记 Claude 同一条消息按完整输入分桶覆盖流开头估数的口径。跨版本周只比较本周用量各后端 `claude_split_v2` 子集与同口径样本，未标记的记录保留原值。口径变化引起的输入下降不能计作节省。
+
+本周用量按后端给出未命中（总输入减缓存读，缓存写只计一次）、缓存读和等效输入（未命中加缓存读的十分之一，按假设折算，不是实际费用）。缺少用量的子代理单列 `unreported_subtasks`。整理专项和讨论室把后台调用的来源、后端、模型、状态、耗时和用量追加到状态目录的 `background-usage.jsonl`，缺报标为 `unreported`。周统计的 `background` 单列这些调用，不并入任务总量。
 
 | 文件 | 谁写 | 内容与轮转 |
 | --- | --- | --- |

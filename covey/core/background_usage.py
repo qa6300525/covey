@@ -54,7 +54,7 @@ class Meter:
         if not state:
             return
         self.row.update(at=time.time(), elapsed_ms=round((time.monotonic() - self.started) * 1000),
-                        unreported=any(self.row[k] is None for k in ("input_tokens", "output_tokens")))
+                        unreported=any(self.row[k] is None for k in ("input_tokens", "cache_read_tokens", "output_tokens")))
         try:
             append_private_text(Path(state) / FILE, json.dumps(self.row, ensure_ascii=False, separators=(",", ":")) + "\n")
         except (TypeError, OSError, ValueError):

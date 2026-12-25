@@ -327,6 +327,14 @@ def summarize(records, now, titles, questions=0, state_dir=None):
         day["tokens"] += total_tokens(full_counts)
         for key in TOKEN_FIELDS:
             tokens[key] += full_counts[key]
+        if record.get("input_accounting") == "claude_split_v2":
+            # A mixed deployment week has incompatible input totals. Keep the corrected subset
+            # separately, without guessing the accounting version of old records or custom routes.
+            tagged = harnesses[name].setdefault("claude_split_v2", {"tasks": 0, "input": 0, "cache": 0})
+            tagged["tasks"] += 1
+            tagged["input"] += full_counts["input_tokens"]
+            tagged["cache"] += full_counts["cache_read_tokens"]
+            tagged.update(input_columns(tagged))
         harnesses[name]["tokens"] += total_tokens(full_counts)
         harnesses[name]["input"] += full_counts["input_tokens"]
         harnesses[name]["cache"] += full_counts["cache_read_tokens"]
