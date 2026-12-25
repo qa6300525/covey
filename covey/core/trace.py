@@ -322,7 +322,8 @@ class ToolTrace:
                     # An incomplete cumulative count must not masquerade as a total.
                     if incoming is None:
                         self.input_tokens = None
-                    elif type(incoming) is int and incoming >= (getattr(self, "input_tokens", None) or 0):
+                    elif type(incoming) is int and incoming >= 0 and (
+                            incoming >= (getattr(self, "input_tokens", None) or 0) or data.get("input_corrected") is True):
                         self.input_tokens = incoming
                 for key in ("cache_read_tokens", "cache_write_tokens"):
                     value = data.get(key)

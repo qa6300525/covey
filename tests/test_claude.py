@@ -1267,6 +1267,31 @@ class ClaudeCompactionTests(unittest.TestCase):
         self.assertEqual([(s["id"], s["status"]) for s in steps],
                          [("compact-auto-1", "running"), ("compact-auto-1", "done"), ("compact-auto-2", "running")])
 
+    def test_split_usage_replaces_gateway_total_without_changing_official_stream(self):
+        from covey.backends.claude.usage import ClaudeTurnUsage
+        from covey.core.trace import ToolTrace
+        split = dict(input_tokens=2, cache_read_input_tokens=900, cache_creation_input_tokens=98, output_tokens=3)
+        for source in ("assistant", "message_delta", "result"):
+            for start in (dict(split, input_tokens=1100, cache_read_input_tokens=0, cache_creation_input_tokens=0), split):
+                with self.subTest(source=source, start=start):
+                    trace = ToolTrace()
+                    usage = ClaudeTurnUsage(trace.accept)
+                    usage.accept({"type": "stream_event", "event": {"type": "message_start",
+                                  "message": {"id": "m", "usage": start}}}, 1)
+                    usage.accept({"type": "stream_event", "event": {"type": "message_delta",
+                                  "usage": {"output_tokens": 9}}}, 2)
+                    row = {"type": source, "usage": split}
+                    if source == "assistant":
+                        row = {"type": source, "message": {"id": "m", "usage": split}}
+                    if source == "message_delta":
+                        row = {"type": "stream_event", "event": row}
+                    usage.accept(row, 3)
+                    self.assertEqual((trace.input_tokens, trace.cache_read_tokens, trace.cache_write_tokens,
+                                      trace.output_tokens, trace.context_tokens), (1000, 900, 98, 9, 1009))
+                    usage.accept({"type": "assistant", "message": {"id": "m2", "usage": split}}, 4)
+                    usage.accept({"type": "result", "usage": dict(split, input_tokens=5000)}, 5)
+                    self.assertEqual(trace.input_tokens, 2000)
+
     def test_the_turn_reports_its_last_requests_context_and_the_models_window(self):
         events = []
         adapter = ClaudeEventAdapter(lambda k, d: events.append((k, dict(d))))

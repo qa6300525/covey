@@ -230,6 +230,8 @@ class ClaudeTurnUsage:
         self.emit = emit
         self.start = self.clock = self.message_id = None
         self.messages = {}
+        self.split = set()  # Requests with an authoritative input breakdown.
+        self.has_children = False
         self.ttft = FirstToken(emit, 'claude_delta')
         self.last = None
         self.context = self.window = self.model = self.init_model = None
@@ -239,15 +241,23 @@ class ClaudeTurnUsage:
         if self.start is None:
             self.start, self.clock = now, ActiveGenerationClock(now)
 
-    def update(self, mid, usage, now, *, context=True):
+    def update(self, mid, usage, now, *, context=True, provisional=False):
         """``context``: the request is the main task's (a compaction before the turn is not)."""
         if not isinstance(mid, str) or not mid or not isinstance(usage, dict):
             return
         counts = self.messages.setdefault(mid, {})
-        for field in ('input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens', 'output_tokens'):
-            value = usage.get(field)
-            if type(value) is int and value >= 0:
-                counts[field] = max(counts.get(field, 0), value)
+        # A gateway may put the whole prompt in message_start.input_tokens. Replace the
+        # buckets together. Output-only deltas and late starts must not undo a split.
+        valid = {k: usage[k] for k in NATIVE_FIELDS if type(usage.get(k)) is int and usage[k] >= 0}
+        if not provisional and all(k in valid for k in NATIVE_FIELDS[:3]):
+            counts.update({k: valid[k] for k in NATIVE_FIELDS[:3]})
+            self.split.add(mid)
+        elif mid not in self.split:
+            for field in NATIVE_FIELDS[:3]:
+                if field in valid:
+                    counts.setdefault(field, valid[field])
+        if 'output_tokens' in valid:
+            counts['output_tokens'] = max(counts.get('output_tokens', 0), valid['output_tokens'])
         if not context:
             self.outside.add(mid)
         elif all(k in counts for k in NATIVE_FIELDS[:3]):
@@ -281,11 +291,15 @@ class ClaudeTurnUsage:
         if self.model:
             result['model'] = self.model  # The model Claude Code ran (its init row): the answer card's 输入 names it.
         if result != self.last:
+            event = result.copy()
+            if self.last and result.get('input_tokens', 0) < self.last.get('input_tokens', 0):
+                event['input_corrected'] = True
             self.last = result
-            self.emit('token_usage', result.copy())
+            self.emit('token_usage', event)
 
     def accept(self, row, now):
         if row.get('parent_tool_use_id') is not None:
+            self.has_children = True
             return
         kind = row.get('type')
         message = row.get('message') or {}
@@ -296,6 +310,13 @@ class ClaudeTurnUsage:
                 if not self.model:
                     self.model = init_m
         elif kind == 'result':
+            # Bare result.usage is the invocation total. Only use it for an unambiguous
+            # single root request, or when the backend identifies this exact message.
+            mid = row.get('message_id') or message.get('id')
+            if not mid and len(self.messages) == 1 and not self.has_children and not self.outside:
+                mid = next(iter(self.messages))
+            if isinstance(mid, str) and mid in self.messages and mid not in self.outside:
+                self.update(mid, message.get('usage') or row.get('usage'), now)
             self.read_window(row, now)
         if kind == 'stream_event':
             event = row.get('event') or {}
@@ -307,7 +328,7 @@ class ClaudeTurnUsage:
                     self.model = actual
                 if self.clock is not None:
                     self.clock.unblock('idle', now)
-                self.update(self.message_id, message.get('usage'), now)
+                self.update(self.message_id, message.get('usage'), now, provisional=True)
             elif event.get('type') == 'message_delta':
                 self.update(self.message_id, event.get('usage'), now)
             delta = event.get('delta') or {}
