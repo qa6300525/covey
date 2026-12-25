@@ -116,6 +116,7 @@ NOT_BACKED_UP = {
     ".search-fts.sqlite3*": "the search index of turns and checkpoints (core/search_index.py), built again from them",
     "bridge.log*": "logs",
     "bridge-console.log*": "logs",
+    "background-usage.jsonl": "diagnostic usage log, never replayed on restore",
     "maintenance-status.json": "what the last maintenance of this directory did",
     "backups": "the backups themselves",
     "tmp": "temporary files of the Bridge and its task runners",
