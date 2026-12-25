@@ -151,6 +151,22 @@ def step1_log_path(state_dir: str | Path, topic_id: str, review_id: str) -> Path
     return reviews_dir(state_dir, topic_id) / f"{review_id}.step1.log"
 
 
+def _read_review_strict(path: Path) -> tuple[str, dict[str, Any] | None]:
+    """Read one review JSON file without swallowing I/O or decode errors.
+
+    Returns ``('ok', data)``, ``('missing', None)``, or ``('transient', None)``.
+    """
+    try:
+        raw = read_json(path)
+    except FileNotFoundError:
+        return "missing", None
+    except (OSError, ValueError):
+        return "transient", None
+    if isinstance(raw, dict) and raw.get("id"):
+        return "ok", raw
+    return "transient", None
+
+
 def read_review(state_dir: str | Path, topic_id: str, review_id: str) -> dict[str, Any]:
     return read_object(review_path(state_dir, topic_id, review_id))
 
@@ -163,7 +179,7 @@ def save_review(state_dir: str | Path, topic_id: str, review: dict[str, Any]) ->
 
 
 def list_reviews(state_dir: str | Path, topic_id: str) -> list[dict[str, Any]]:
-    """Return every review record under ``<state>/topics/<tid>/reviews/*.json`` (complete scan, never truncated)."""
+    """Return every readable review record under ``<state>/topics/<tid>/reviews/*.json`` (complete scan, never truncated)."""
     folder = reviews_dir(state_dir, topic_id)
     if not folder.is_dir():
         return []
@@ -176,16 +192,41 @@ def list_reviews(state_dir: str | Path, topic_id: str) -> list[dict[str, Any]]:
     return rows
 
 
+def inspect_topic_reviews(state_dir: str | Path, topic_id: str) -> tuple[bool, bool]:
+    """Inspect ``<state>/topics/<tid>/reviews/*.json`` and return ``(has_active, has_unreadable)``.
+
+    Any ``OSError`` or ``ValueError`` while listing or reading a review file sets ``has_unreadable=True`` so callers
+    (such as ``project_finish`` and ``resting``) treat unreadable records conservatively instead of assuming clear.
+    """
+    folder = reviews_dir(state_dir, topic_id)
+    try:
+        if not folder.is_dir():
+            return False, False
+        files = sorted(folder.glob("*.json"))
+    except OSError:
+        return False, True
+    has_active = False
+    has_unreadable = False
+    for path in files:
+        rstate, data = _read_review_strict(path)
+        if rstate == "missing":
+            continue
+        if rstate == "transient" or data is None:
+            has_unreadable = True
+            continue
+        if data.get("status") == "running" or data.get("receipt") == "pending":
+            has_active = True
+    return has_active, has_unreadable
+
+
 def has_active_review(state_dir: str | Path, topic_id: str) -> bool:
-    """Whether ``topic_id`` has any review still running or with an unsent receipt."""
-    for item in list_reviews(state_dir, topic_id):
-        if item.get("status") == "running" or item.get("receipt") == "pending":
-            return True
-    return False
+    """Whether ``topic_id`` has any running/pending review or an unreadable review record (conservative)."""
+    has_active, has_unreadable = inspect_topic_reviews(state_dir, topic_id)
+    return has_active or has_unreadable
 
 
 def project_has_active_reviews(state_dir: str | Path, record: dict[str, Any] | None) -> bool:
-    """Whether any member topic of ``record`` currently has an active/unreported review (fast False when switch is off)."""
+    """Whether any member topic of ``record`` currently has an active/unreported or unreadable review (fast False when switch is off)."""
     if not enabled() or not isinstance(record, dict):
         return False
     for topic in record.get("threads") or ():
@@ -195,14 +236,20 @@ def project_has_active_reviews(state_dir: str | Path, record: dict[str, Any] | N
 
 
 def active_review_members(state_dir: str | Path, record: dict[str, Any] | None) -> list[str]:
-    """Readable labels of member topics in ``record`` that have a ``running`` or ``pending`` review."""
+    """Readable labels of member topics in ``record`` with a ``running``, ``pending``, or temporarily unreadable review."""
     if not enabled() or not isinstance(record, dict):
         return []
     state = Path(state_dir)
     found: list[str] = []
     for topic in record.get("threads") or ():
-        if isinstance(topic, str) and topic and has_active_review(state, topic):
+        if not isinstance(topic, str) or not topic:
+            continue
+        has_active, has_unreadable = inspect_topic_reviews(state, topic)
+        if has_active:
             found.append(topic_label(state, topic) or topic[:8])
+        elif has_unreadable:
+            label = topic_label(state, topic) or topic[:8]
+            found.append(f"{label}（复核记录暂不可读）")
     return found
 
 
@@ -1149,6 +1196,8 @@ def _inbox_has_receipt(state: Path, project_id: str, receipt_id: str) -> bool:
 def _read_topic_owner_strict(state: Path, topic_id: str):
     """Distinguish a confirmed missing/detached topic from a transient topic.json read failure.
 
+    Parses ownership directly from the single ``read_json(tpath)`` snapshot (never re-reading ``topic.json`` via
+    ``projects.topic_project``) so a transient second read failure can never misclassify a live member as detached.
     Returns ``(state_tag, owner)`` where ``state_tag`` is ``'member'``, ``'detached'``, ``'missing'``, or ``'transient'``.
     """
     tpath = topic_file(state, topic_id)
@@ -1160,10 +1209,26 @@ def _read_topic_owner_strict(state: Path, topic_id: str):
         return "transient", None
     if not isinstance(raw, dict):
         return "transient", None
-    owner = projects.topic_project(state, topic_id)
-    if owner is None or owner.role != projects.MEMBER:
+    proj = raw.get("project")
+    if not isinstance(proj, dict):
         return "detached", None
-    return "member", owner
+    pid = proj.get("id")
+    role = proj.get("role")
+    if not projects.valid_id(pid) or role not in projects.ROLES or role != projects.MEMBER:
+        return "detached", None
+    return "member", projects.TopicProject(str(pid), str(role), str(raw.get("chat_id") or ""))
+
+
+def _inbox_has_job_thread_end(state: Path, project_id: str, job_key_value: str) -> bool:
+    """Whether ``project_id``'s inbox already has a ``thread_end`` or ``lead_request`` receipt for ``job_key_value``."""
+    if not project_id or not projects.valid_id(project_id) or not job_key_value:
+        return False
+    if project_lead.has_lead_request(state, project_id, job_key_value):
+        return True
+    for item in project_lead.inbox_items(state, project_id):
+        if item.get("kind") == "thread_end" and str(item.get("source_job_key") or "") == str(job_key_value):
+            return True
+    return False
 
 
 def _read_project_strict(state: Path, project_id: str) -> str:
@@ -1184,15 +1249,18 @@ def emit_review_receipt(state_dir: str | Path, topic_id: str, review_id: str, *,
     """Atomically emit the review summary receipt to the topic's CURRENT owning project.
 
     Strictly follows lock order ``topic_lock`` → ``projects.lock_records`` with zero network/git I/O inside locks.
+    Only operates on finalized (``status == 'done'``) records so a running review can never emit a premature receipt.
     Uses a write-ahead target project id so a failure between inbox write and marking ``sent`` never double-delivers
     after a subsequent cross-project move, and keeps ``receipt='pending'`` on transient read failures for safe retry.
     """
     state = Path(state_dir)
     with topic_lock(_topic_ctx(state, topic_id)):
-        review = read_review(state, topic_id, review_id)
-        if not review:
+        rstate, review = _read_review_strict(review_path(state, topic_id, review_id))
+        if rstate != "ok" or review is None:
             return False
-        if review.get("status") == "done" and review.get("report_pending"):
+        if review.get("status") != "done":
+            return False
+        if review.get("report_pending"):
             if _try_write_report(state, topic_id, review):
                 review["updated_at"] = time.time()
                 save_review(state, topic_id, review)
@@ -1288,16 +1356,16 @@ def execute_review(
 ) -> dict[str, Any]:
     """Run Step 1 + Step 2 for a previously registered ``running`` review record and emit its receipt."""
     state = Path(state_dir)
-    review = read_review(state, topic_id, review_id)
-    if not review:
-        return {}
-    my_instance = str(review.get("owner_instance") or PROCESS_INSTANCE_ID)
     live_key = (str(topic_id), str(review_id))
     with _ENV_LOCK:
         _LIVE_REVIEWS.add(live_key)
 
     use_env = attached_env() if env is None else env
     try:
+        review = read_review(state, topic_id, review_id)
+        if not review:
+            return {}
+        my_instance = str(review.get("owner_instance") or PROCESS_INSTANCE_ID)
         try:
             tdata = read_object(topic_file(state, topic_id))
             workdir = str(tdata.get("workdir") or "").strip()
@@ -1380,22 +1448,31 @@ def execute_review(
             }
 
         committed = False
-        with topic_lock(_topic_ctx(state, topic_id)):
-            cur = read_review(state, topic_id, review_id)
-            if not cur:
-                return {}
-            # Never overwrite a review that was already finalized/delivered (e.g. by recovery).
-            if cur.get("status") == "done" or cur.get("receipt") == "sent":
-                return cur
-            cur_owner = str(cur.get("owner_instance") or "")
-            if cur_owner and my_instance and cur_owner != my_instance:
-                return cur
-            _try_write_report(state, topic_id, review)
-            review["status"] = "done"
-            review["owner_instance"] = cur_owner or my_instance
-            review["updated_at"] = time.time()
-            save_review(state, topic_id, review)
-            committed = True
+        rfile = review_path(state, topic_id, review_id)
+        for attempt in range(3):
+            retry_later = False
+            with topic_lock(_topic_ctx(state, topic_id)):
+                rstate, cur = _read_review_strict(rfile)
+                if rstate == "missing":
+                    return {}
+                if rstate == "transient" or cur is None:
+                    retry_later = True
+                else:
+                    # Never overwrite a review that was already finalized/delivered (e.g. by recovery).
+                    if cur.get("status") == "done" or cur.get("receipt") == "sent":
+                        return cur
+                    cur_owner = str(cur.get("owner_instance") or "")
+                    if cur_owner and my_instance and cur_owner != my_instance:
+                        return cur
+                    _try_write_report(state, topic_id, review)
+                    review["status"] = "done"
+                    review["owner_instance"] = cur_owner or my_instance
+                    review["updated_at"] = time.time()
+                    save_review(state, topic_id, review)
+                    committed = True
+                    break
+            if retry_later and attempt < 2:
+                time.sleep(0.05 * (attempt + 1))
 
         if committed:
             try:
@@ -1403,6 +1480,8 @@ def execute_review(
             except Exception as exc:  # noqa: BLE001
                 if callable(log):
                     log(f"project review receipt failed review={review_id}: {type(exc).__name__}")
+        elif callable(log):
+            log(f"project review commit deferred review={review_id}: transient read error, leaving for recovery")
         return read_review(state, topic_id, review_id)
     finally:
         with _ENV_LOCK:
@@ -1423,8 +1502,8 @@ def start_review(
     """Register and launch a topic-side two-step review when all gating conditions hold.
 
     Always checks existing review records for ``(topic_id, job_key_value)`` BEFORE checking whether the current project
-    enables review, so moving a topic from a review-enabled project to a review-disabled project never emits duplicate
-    ``thread_end`` receipts on callback replay.
+    enables review, and re-verifies the topic's current owning project inside ``topic_lock`` right before writing the
+    review record so a pre-registration move to a review-disabled project never produces duplicate receipts.
     """
     state = Path(state_dir)
     if not enabled():
@@ -1464,6 +1543,30 @@ def start_review(
                 if item.get("status") == "running" or item.get("receipt") == "pending":
                     return StartResult(True, str(item["id"]), "already_active")
                 return StartResult(False, str(item["id"]), "already_reviewed")
+
+        # Re-verify current owning project inside topic_lock before registering the review.
+        owner_state, owner = _read_topic_owner_strict(state, topic_id)
+        if owner_state in ("missing", "detached"):
+            return StartResult(False, "", "already_delivered")
+        if owner_state == "member" and owner is not None:
+            cur_pid = owner.id
+            if cur_pid != project_id:
+                cur_prec = projects.read_record(state, cur_pid)
+                cur_enabled = project_enabled(cur_prec)
+            else:
+                cur_enabled = True
+            if not cur_enabled:
+                # Topic moved to a review-disabled project before registration: check whether the target inbox already
+                # received a receipt for this job_key so callback replay never double-delivers.
+                with projects.lock_records(state, cur_pid):
+                    if _inbox_has_job_thread_end(state, cur_pid, str(job_key_value)):
+                        return StartResult(False, "", "already_delivered")
+                return StartResult(False, cur_pid, "moved_plain")
+            if cur_pid != project_id:
+                with projects.lock_records(state, cur_pid):
+                    if _inbox_has_job_thread_end(state, cur_pid, str(job_key_value)):
+                        return StartResult(False, "", "already_delivered")
+
         if len(existing) >= MAX_REWORK:
             return StartResult(False, "", "rework_cap")
 
@@ -1505,14 +1608,89 @@ def start_review(
             name=f"project-review-{review_id[:16]}",
             daemon=True,
         )
-        t.start()
+        try:
+            t.start()
+        except BaseException:
+            with _ENV_LOCK:
+                _LIVE_REVIEWS.discard((str(topic_id), review_id))
+            raise
     else:
         execute_review(state, topic_id, review_id, env=env, log=log)
     return StartResult(True, review_id, "started")
 
 
+def _is_current_process_live(topic_id: str, review_id: str, record: dict[str, Any] | None = None) -> bool:
+    """Whether ``(topic_id, review_id)`` is actively tracked by a live execution thread in this process."""
+    del record  # Ownership instance alone never proves a thread is still alive if it exited abnormally.
+    with _ENV_LOCK:
+        return (str(topic_id), str(review_id)) in _LIVE_REVIEWS
+
+
+def _recover_one_review(state: Path, topic_id: str, rfile: Path, *, log=None) -> tuple[bool, bool]:
+    """Recover or flush a single review file. Returns ``(progressed, converged)``."""
+    rstate, data = _read_review_strict(rfile)
+    if rstate == "missing":
+        return False, True
+    if rstate == "transient" or data is None:
+        if callable(log):
+            log(f"project review recovery deferred file={rfile.name} topic={topic_id[:8]}: transient read error")
+        return False, False
+
+    rid = str(data["id"])
+    status = str(data.get("status") or "")
+    receipt = str(data.get("receipt") or "")
+    report_pending = bool(data.get("report_pending"))
+    if status != "running" and receipt != "pending" and not report_pending:
+        return False, True
+    if status == "running" and _is_current_process_live(topic_id, rid):
+        return False, True
+
+    was_interrupted = False
+    if status == "running":
+        with topic_lock(_topic_ctx(state, topic_id)):
+            fstate, fresh = _read_review_strict(review_path(state, topic_id, rid))
+            if fstate == "missing":
+                return False, True
+            if fstate == "transient" or fresh is None:
+                if callable(log):
+                    log(f"project review recovery deferred review={rid} topic={topic_id[:8]}: transient lock read error")
+                return False, False
+            if fresh.get("status") == "running" and not _is_current_process_live(topic_id, rid):
+                fresh["status"] = "done"
+                fresh["step2"] = {
+                    "reviewer": str((fresh.get("step2") or {}).get("reviewer") or ""),
+                    "verdict": "unavailable",
+                    "reason": "Bridge 重启中断复核，未自动重跑",
+                    "degraded_same_family": False,
+                    "cap_reasons": [],
+                    "summary": "",
+                    "blockers": [],
+                    "to_verify": [],
+                    "dropped": [],
+                }
+                _try_write_report(state, topic_id, fresh)
+                fresh["updated_at"] = time.time()
+                save_review(state, topic_id, fresh)
+                was_interrupted = True
+        if was_interrupted and callable(log):
+            log(f"project review recovered interrupted review={rid} topic={topic_id[:8]} -> unavailable")
+
+    emitted = emit_review_receipt(state, topic_id, rid, log=log)
+    progressed = emitted or was_interrupted
+    astate, after = _read_review_strict(review_path(state, topic_id, rid))
+    if astate == "missing":
+        return progressed, True
+    if astate != "ok" or after is None:
+        return progressed, False
+    if after.get("status") == "running":
+        return progressed, _is_current_process_live(topic_id, rid)
+    if after.get("receipt") == "pending" or after.get("report_pending"):
+        return progressed, False
+    return progressed, True
+
+
 def flush_pending_reviews(state_dir: str | Path, record: dict[str, Any] | None, *, log=None) -> int:
-    """Retry sending any completed (``status == 'done'``) reviews with pending receipt or report (per-item isolated)."""
+    """Retry pending receipts/reports and compensate orphaned non-live ``running`` reviews (per-item isolated)."""
     if not enabled() or not isinstance(record, dict):
         return 0
     state = Path(state_dir)
@@ -1520,96 +1698,65 @@ def flush_pending_reviews(state_dir: str | Path, record: dict[str, Any] | None, 
     for topic in record.get("threads") or ():
         if not isinstance(topic, str) or not topic:
             continue
-        for item in list_reviews(state, topic):
-            if item.get("status") == "done" and (item.get("receipt") == "pending" or item.get("report_pending")):
-                rid = str(item["id"])
-                try:
-                    if emit_review_receipt(state, topic, rid, log=log):
-                        flushed += 1
-                except Exception as exc:  # noqa: BLE001 - isolate single-item failure
-                    if callable(log):
-                        log(f"project review flush failed review={rid}: {type(exc).__name__}")
+        rdir = reviews_dir(state, topic)
+        try:
+            if not rdir.is_dir():
+                continue
+            files = sorted(rdir.glob("*.json"))
+        except OSError:
+            continue
+        for rfile in files:
+            try:
+                progressed, _ = _recover_one_review(state, topic, rfile, log=log)
+                if progressed:
+                    flushed += 1
+            except Exception as exc:  # noqa: BLE001 - isolate single-item failure
+                if callable(log):
+                    log(f"project review flush failed file={rfile.name}: {type(exc).__name__}")
     return flushed
 
 
-def _is_current_process_live(topic_id: str, review_id: str, record: dict[str, Any]) -> bool:
-    owner_inst = str(record.get("owner_instance") or "")
-    if owner_inst == PROCESS_INSTANCE_ID:
-        return True
-    with _ENV_LOCK:
-        return (str(topic_id), str(review_id)) in _LIVE_REVIEWS
-
-
 def recover_interrupted_reviews(state_dir: str | Path, *, log=None, return_status: bool = False):
-    """Bridge startup recovery (gated by ``COVEY_PROJECT_REVIEW``): mark interrupted ``running`` reviews from prior
-    process instances as ``unavailable`` and flush pending receipts/reports without rerunning.
+    """Bridge startup recovery (gated by ``COVEY_PROJECT_REVIEW``): mark interrupted/non-live ``running`` reviews as
+    ``unavailable`` and flush pending receipts/reports without rerunning.
 
-    Isolates per-record exceptions so one failure never blocks other reviews; when ``return_status=True`` returns
-    ``(recovered_count, all_converged)`` so ``ProjectLoop`` retries unresolved items on subsequent ticks.
+    Never swallows single-file read errors as converged: any unreadable/unresolved record keeps ``all_converged=False``
+    so ``ProjectLoop`` retries it on subsequent ticks while still converging healthy sibling records.
     """
     if not enabled():
         return (0, True) if return_status else 0
     state = Path(state_dir)
     topics_dir = state / "topics"
-    if not topics_dir.is_dir():
-        return (0, True) if return_status else 0
+    try:
+        if not topics_dir.is_dir():
+            return (0, True) if return_status else 0
+        topic_entries = sorted(topics_dir.iterdir())
+    except OSError:
+        return (0, False) if return_status else 0
+
     recovered = 0
     all_converged = True
-    for topic_entry in sorted(topics_dir.iterdir()):
-        if not topic_entry.is_dir():
-            continue
-        rdir = topic_entry / "reviews"
-        if not rdir.is_dir():
+    for topic_entry in topic_entries:
+        try:
+            if not topic_entry.is_dir():
+                continue
+            rdir = topic_entry / "reviews"
+            if not rdir.is_dir():
+                continue
+            files = sorted(rdir.glob("*.json"))
+        except OSError:
+            all_converged = False
             continue
         topic_id = topic_entry.name
-        for rfile in sorted(rdir.glob("*.json")):
-            data = read_object(rfile)
-            if not data or not data.get("id"):
-                continue
-            rid = str(data["id"])
-            status = str(data.get("status") or "")
-            receipt = str(data.get("receipt") or "")
-            report_pending = bool(data.get("report_pending"))
-            if status != "running" and receipt != "pending" and not report_pending:
-                continue
-            if status == "running" and _is_current_process_live(topic_id, rid, data):
-                continue
+        for rfile in files:
             try:
-                was_interrupted = False
-                if status == "running":
-                    with topic_lock(_topic_ctx(state, topic_id)):
-                        fresh = read_review(state, topic_id, rid)
-                        if not fresh or fresh.get("status") != "running":
-                            fresh = None
-                        elif _is_current_process_live(topic_id, rid, fresh):
-                            fresh = None
-                        if fresh is not None:
-                            fresh["status"] = "done"
-                            fresh["step2"] = {
-                                "reviewer": str((fresh.get("step2") or {}).get("reviewer") or ""),
-                                "verdict": "unavailable",
-                                "reason": "Bridge 重启中断复核，未自动重跑",
-                                "degraded_same_family": False,
-                                "cap_reasons": [],
-                                "summary": "",
-                                "blockers": [],
-                                "to_verify": [],
-                                "dropped": [],
-                            }
-                            _try_write_report(state, topic_id, fresh)
-                            fresh["updated_at"] = time.time()
-                            save_review(state, topic_id, fresh)
-                            was_interrupted = True
-                    if was_interrupted and callable(log):
-                        log(f"project review recovered interrupted review={rid} topic={topic_id[:8]} -> unavailable")
-                emitted = emit_review_receipt(state, topic_id, rid, log=log)
-                if emitted or was_interrupted:
+                progressed, converged = _recover_one_review(state, topic_id, rfile, log=log)
+                if progressed:
                     recovered += 1
-                after = read_review(state, topic_id, rid)
-                if after and (after.get("status") == "running" or after.get("receipt") == "pending" or after.get("report_pending")):
+                if not converged:
                     all_converged = False
             except Exception as exc:  # noqa: BLE001 - isolate single-item failure so remaining reviews still recover
                 all_converged = False
                 if callable(log):
-                    log(f"project review recovery failed review={rid} topic={topic_id[:8]}: {type(exc).__name__}")
+                    log(f"project review recovery failed file={rfile.name} topic={topic_id[:8]}: {type(exc).__name__}")
     return (recovered, all_converged) if return_status else recovered

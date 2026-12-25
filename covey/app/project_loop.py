@@ -811,11 +811,12 @@ def after_runner(log, state_dir, job) -> None:
             rev = project_review.start_review(state_dir, found.id, topic, key, record, log=log)
             if rev.started:
                 log(f"project review started job=#{record.get('job_id')} review={rev.review_id}")
-            elif rev.reason == "already_reviewed":
-                log(f"project receipt deduped job=#{record.get('job_id')}: already reviewed {rev.review_id}")
+            elif rev.reason in ("already_reviewed", "already_delivered"):
+                log(f"project receipt deduped job=#{record.get('job_id')}: {rev.reason} {rev.review_id}")
             else:
+                target_pid = rev.review_id if rev.reason == "moved_plain" and rev.review_id else found.id
                 note = "（本话题独立复核已达上限，跳过自动复核）" if rev.reason == "rework_cap" else ""
-                end_receipt(state_dir, found.id, topic, key, record, note=note)
+                end_receipt(state_dir, target_pid, topic, key, record, note=note)
         elif first and found.role == projects.MEMBER and status == "waiting_user" and topic_first.enabled() and not triage.enabled():
             asked_receipt(state_dir, found.id, topic, record)
         if not first and found.role == projects.MEMBER:
@@ -848,6 +849,14 @@ def end_receipt(state_dir, project_id, topic, key, record, *, note: str = "") ->
     with projects.lock_records(state_dir, project_id):
         if project_lead.has_lead_request(state_dir, project_id, key):
             return read_object(project_lead.inbox_dir(state_dir, project_id) / f"{project_lead.lead_receipt_id(key)}.json")
+        if project_review.enabled():
+            existing = next(
+                (item for item in project_lead.inbox_items(state_dir, project_id)
+                 if item.get("kind") == "thread_end" and str(item.get("source_job_key") or "") == str(key)),
+                None,
+            )
+            if existing is not None:
+                return existing
         return project_lead.add_receipt(state_dir, project_id, "thread_end", head + (f"：{detail}" if detail else ""),
                                         thread=topic, relayed=relayed_to_owner(state_dir, key), outcome=status,
                                         owner_stopped=owner_stop, source_job_key=key)

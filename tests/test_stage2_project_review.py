@@ -1395,6 +1395,387 @@ class Stage2T527BlockersRegressionTests(unittest.TestCase):
             finally:
                 butler.configure_state(prev_state)
 
+    def test_r2_b2_transient_read_during_recovery_and_execute_commit_and_orphaned_same_instance_and_running_emit_guard(self):
+        from covey.app import model_council, project_lead, project_loop, project_review as pr
+        from covey.core import state as cstate
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state = root / "state"
+            repo = root / "repo"
+            c0 = _init_repo(repo)
+            lead_tid = projects.lead_topic_id("oc_test", "projr2b201")
+            mem_tid = "5" * 64
+            _seed_project(state, "projr2b201", name="R2B2复测专项", lead=lead_tid, threads=[mem_tid], review=True)
+            _seed_topic(state, lead_tid, repo)
+            set_topic_project(state, lead_tid, "projr2b201", projects.LEAD)
+            _seed_topic(state, mem_tid, repo, project_id="projr2b201", worktree={"base_commit": c0})
+
+            # (1) Startup recovery scan transient OSError must NOT mark _reviews_recovered=True.
+            scan_rid = "rev-r2-scan-err"
+            pr.save_review(state, mem_tid, {
+                "id": scan_rid, "topic_id": mem_tid, "job_key": "jk-r2-scan", "job_id": 81, "round": 1,
+                "owner_instance": "other-dead-instance",
+                "status": "running", "receipt": "pending",
+                "step1": {}, "step2": {}, "created_at": time.time(), "updated_at": time.time(),
+            })
+            scan_file = pr.review_path(state, mem_tid, scan_rid)
+            real_read_json = cstate.read_json
+            scan_failed = {"n": 0}
+
+            def flaky_scan_read(path):
+                if Path(path) == scan_file and scan_failed["n"] == 0:
+                    scan_failed["n"] += 1
+                    raise OSError("transient nfs scan blip")
+                return real_read_json(path)
+
+            fake_env = SimpleNamespace(state_dir=state, runtime=SimpleNamespace(log=lambda _m: None))
+            loop = project_loop.ProjectLoop(SimpleNamespace(log=lambda _m: None), fake_env)
+            with patch.dict(os.environ, {"COVEY_PROJECTS": "1", "COVEY_PROJECT_REVIEW": "1"}), \
+                    patch.object(loop, "look"):
+                with patch.object(cstate, "read_json", side_effect=flaky_scan_read), \
+                        patch.object(pr, "read_json", side_effect=flaky_scan_read):
+                    loop.tick()
+                self.assertFalse(loop._reviews_recovered)
+                still_running = pr.read_review(state, mem_tid, scan_rid)
+                self.assertEqual(still_running.get("status"), "running")
+                self.assertEqual(still_running.get("receipt"), "pending")
+
+                # Next tick succeeds and converges the previously unreadable review.
+                loop.tick()
+                self.assertTrue(loop._reviews_recovered)
+                done_scan = pr.read_review(state, mem_tid, scan_rid)
+                self.assertEqual(done_scan.get("status"), "done")
+                self.assertEqual(done_scan.get("receipt"), "sent")
+                self.assertEqual(done_scan["step2"].get("verdict"), "unavailable")
+
+            # (2) emit_review_receipt refuses status='running', and locked re-read error never emits running/sent.
+            lock_rid = "rev-r2-lock-err"
+            pr.save_review(state, mem_tid, {
+                "id": lock_rid, "topic_id": mem_tid, "job_key": "jk-r2-lock", "job_id": 82, "round": 2,
+                "owner_instance": "other-dead-instance",
+                "status": "running", "receipt": "pending",
+                "step1": {}, "step2": {}, "created_at": time.time(), "updated_at": time.time(),
+            })
+            lock_file = pr.review_path(state, mem_tid, lock_rid)
+            self.assertFalse(pr.emit_review_receipt(state, mem_tid, lock_rid))
+            self.assertEqual(pr.read_review(state, mem_tid, lock_rid).get("receipt"), "pending")
+
+            lock_reads = {"n": 0}
+
+            def flaky_lock_read(path):
+                if Path(path) == lock_file:
+                    lock_reads["n"] += 1
+                    if lock_reads["n"] == 2:
+                        raise OSError("transient lock read blip")
+                return real_read_json(path)
+
+            with patch.dict(os.environ, {"COVEY_PROJECT_REVIEW": "1"}):
+                with patch.object(cstate, "read_json", side_effect=flaky_lock_read), \
+                        patch.object(pr, "read_json", side_effect=flaky_lock_read):
+                    rec_n, all_ok = pr.recover_interrupted_reviews(state, return_status=True)
+                self.assertEqual(rec_n, 0)
+                self.assertFalse(all_ok)
+                after_blip = pr.read_review(state, mem_tid, lock_rid)
+                self.assertEqual(after_blip.get("status"), "running")
+                self.assertEqual(after_blip.get("receipt"), "pending")
+                # Retry converges cleanly
+                rec_n2, all_ok2 = pr.recover_interrupted_reviews(state, return_status=True)
+                self.assertEqual(rec_n2, 1)
+                self.assertTrue(all_ok2)
+                after_ok = pr.read_review(state, mem_tid, lock_rid)
+                self.assertEqual(after_ok.get("status"), "done")
+                self.assertEqual(after_ok.get("receipt"), "sent")
+
+            # (3) execute_review pre-commit locked re-read blip retries and preserves real 'blocked' verdict.
+            (repo / "src.py").write_text("x = 1\n", encoding="utf-8")
+            _git(repo, "add", "src.py")
+            _git(repo, "commit", "-m", "feat: add src")
+            commit_sha = _git(repo, "rev-parse", "HEAD")
+            exec_rid = "rev-r2-exec-blip"
+            pr.save_review(state, mem_tid, {
+                "id": exec_rid, "topic_id": mem_tid, "job_key": "jk-r2-exec", "job_id": 83, "round": 3,
+                "owner_instance": pr.PROCESS_INSTANCE_ID,
+                "commit_text": commit_sha, "delivery": {"commit": commit_sha},
+                "author_harness": "claude", "author_model": "claude-opus-4-6",
+                "status": "running", "receipt": "pending",
+                "step1": {}, "step2": {}, "created_at": time.time(), "updated_at": time.time(),
+            })
+            exec_file = pr.review_path(state, mem_tid, exec_rid)
+            exec_reads = {"n": 0}
+
+            def flaky_exec_read(path):
+                if Path(path) == exec_file:
+                    exec_reads["n"] += 1
+                    if exec_reads["n"] == 2:
+                        raise OSError("transient commit read blip")
+                return real_read_json(path)
+
+            fake_catalog = {
+                "codex:gpt-5.3": {"harness": "codex", "model": "gpt-5.3"},
+                "claude:opus": {"harness": "claude", "model": "claude-opus-4-6"},
+            }
+            verdict_json = json.dumps({
+                "verdict": "blocked",
+                "summary": "发现空指针问题",
+                "blockers": [{"title": "空指针", "evidence": "src.py:1", "detail": "需要判空"}],
+                "to_verify": [],
+                "dropped": [],
+            }, ensure_ascii=False)
+            model_calls = []
+
+            def fake_ask(*_args, **_kw):
+                model_calls.append(1)
+                return True, verdict_json, ""
+
+            pr.attach(
+                fake_env,
+                ask_model=fake_ask,
+                pick_models=model_council.pick_healthy_models,
+                model_family=model_council.model_family_of,
+                list_catalog=lambda _e: fake_catalog,
+            )
+            with patch.dict(os.environ, {"COVEY_PROJECT_REVIEW": "1"}), \
+                    patch.object(model_council.model_health, "is_cooling_down", return_value=(False, 0)), \
+                    patch.object(cstate, "read_json", side_effect=flaky_exec_read), \
+                    patch.object(pr, "read_json", side_effect=flaky_exec_read):
+                pr.execute_review(state, mem_tid, exec_rid, env=fake_env)
+            self.assertEqual(len(model_calls), 1)
+            exec_after = pr.read_review(state, mem_tid, exec_rid)
+            self.assertEqual(exec_after.get("status"), "done")
+            self.assertEqual(exec_after.get("receipt"), "sent")
+            self.assertEqual(exec_after["step2"].get("verdict"), "blocked")
+
+            # (4) Same-instance running record NOT in _LIVE_REVIEWS (abnormal thread exit) must be compensated, not stuck.
+            orphan_rid = "rev-r2-same-inst-orphan"
+            pr.save_review(state, mem_tid, {
+                "id": orphan_rid, "topic_id": mem_tid, "job_key": "jk-r2-orphan", "job_id": 84, "round": 4,
+                "owner_instance": pr.PROCESS_INSTANCE_ID,
+                "status": "running", "receipt": "pending",
+                "step1": {}, "step2": {}, "created_at": time.time(), "updated_at": time.time(),
+            })
+            with patch.dict(os.environ, {"COVEY_PROJECT_REVIEW": "1"}):
+                prec = projects.read_record(state, "projr2b201")
+                flushed = pr.flush_pending_reviews(state, prec)
+            self.assertGreaterEqual(flushed, 1)
+            orphan_after = pr.read_review(state, mem_tid, orphan_rid)
+            self.assertEqual(orphan_after.get("status"), "done")
+            self.assertEqual(orphan_after.get("receipt"), "sent")
+            self.assertEqual(orphan_after["step2"].get("verdict"), "unavailable")
+            inbox_all = project_lead.inbox_items(state, "projr2b201")
+            self.assertEqual(len(inbox_all), 4)
+
+    def test_r2_b3_single_read_topic_owner_and_pre_registration_move_interleave_no_double_receipt(self):
+        import threading
+        from covey.app import model_council, project_context, project_lead, project_loop, project_members, project_review as pr
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state = root / "state"
+            repo = root / "repo"
+            _init_repo(repo)
+            (repo / "mod.py").write_text("v = 1\n", encoding="utf-8")
+            _git(repo, "add", "mod.py")
+            _git(repo, "commit", "-m", "feat: add mod")
+            sha = _git(repo, "rev-parse", "HEAD")
+
+            lead_a = projects.lead_topic_id("oc_test", "projr2a001")
+            lead_b = projects.lead_topic_id("oc_test", "projr2b001")
+            tid_single = "6" * 64
+            tid_race = "7" * 64
+            tid_move_only = "8" * 64
+            _seed_project(state, "projr2a001", name="专项A", lead=lead_a, threads=[tid_single, tid_race, tid_move_only], review=True)
+            _seed_project(state, "projr2b001", name="专项B", lead=lead_b, threads=[], review=False)
+            _seed_topic(state, lead_a, repo)
+            _seed_topic(state, lead_b, repo)
+            set_topic_project(state, lead_a, "projr2a001", projects.LEAD)
+            set_topic_project(state, lead_b, "projr2b001", projects.LEAD)
+            for tid in (tid_single, tid_race, tid_move_only):
+                _seed_topic(state, tid, repo, project_id="projr2a001")
+
+            # (1) Single-read topic ownership: even if projects.topic_project would return None on a second read,
+            # emit_review_receipt parses directly from the first read_json(topic.json) and delivers to A.
+            sr_rid = "rev-r2-single-read"
+            pr.save_review(state, tid_single, {
+                "id": sr_rid, "topic_id": tid_single, "job_key": "jk-sr", "job_id": 91, "round": 1,
+                "status": "done", "receipt": "pending",
+                "step1": {"executed": False, "skipped": True, "reason": ""},
+                "step2": {"verdict": "blocked", "summary": "阻断", "blockers": [{"title": "缺陷", "evidence": "mod.py:1"}],
+                          "to_verify": [], "dropped": [], "cap_reasons": [], "degraded_same_family": False},
+                "created_at": time.time(), "updated_at": time.time(),
+            })
+            with patch.object(projects, "topic_project", return_value=None):
+                emitted = pr.emit_review_receipt(state, tid_single, sr_rid)
+            self.assertTrue(emitted)
+            after_sr = pr.read_review(state, tid_single, sr_rid)
+            self.assertEqual(after_sr.get("receipt"), "sent")
+            self.assertEqual(after_sr.get("receipt_project_id"), "projr2a001")
+            self.assertEqual(after_sr.get("receipt_disposition"), "delivered")
+            self.assertEqual(len(project_lead.inbox_items(state, "projr2a001")), 1)
+
+            # (2) Pre-registration move A(review=True) -> B(review=False) + replay on B: B gets exactly 1 receipt,
+            # A gets 0 new receipts, and no review is started.
+            cp1 = root / "cp_race.json"
+            cp1.write_text(json.dumps({"delivery": {"commit": sha, "verified": "ok"}}, ensure_ascii=False), encoding="utf-8")
+            key1 = job_key("om_r2_race_1", 901)
+            upsert_job_record(
+                state, key=key1, job_id=901, message_id="om_r2_race_1", chat_id="oc_test",
+                topic_id=tid_race, status="done", checkpoint_path=str(cp1), updated_at=time.time(),
+            )
+            entered = threading.Event()
+            release = threading.Event()
+            orig_collect = project_context.collect_progress
+
+            def blocking_collect(*args, **kwargs):
+                if not entered.is_set():
+                    entered.set()
+                    release.wait(timeout=5)
+                return orig_collect(*args, **kwargs)
+
+            job1 = {"topic_id": tid_race, "chat_id": "oc_test", "message_id": "om_r2_race_1", "job_id": 901}
+            model_calls = []
+            with patch.dict(os.environ, {"COVEY_PROJECTS": "1", "COVEY_PROJECT_REVIEW": "1"}), \
+                    patch.object(model_council, "ask_council_model", side_effect=lambda *a, **k: model_calls.append(1)):
+                with patch.object(project_context, "collect_progress", side_effect=blocking_collect):
+                    t1 = threading.Thread(target=project_loop.after_runner, args=(lambda _m: None, state, job1))
+                    t1.start()
+                    self.assertTrue(entered.wait(timeout=5))
+                    # Move topic A -> B(review=False) and replay after_runner while thread 1 is paused before save_review.
+                    project_members.move_topic(state, "projr2a001", "projr2b001", tid_race, by="owner")
+                    self.assertEqual(projects.topic_project(state, tid_race).id, "projr2b001")
+                    project_loop.after_runner(lambda _m: None, state, job1)
+                    release.set()
+                    t1.join(timeout=5)
+                    self.assertFalse(t1.is_alive())
+
+            inbox_b = [
+                it for it in project_lead.inbox_items(state, "projr2b001")
+                if it.get("thread") == tid_race and it.get("kind") == "thread_end"
+            ]
+            inbox_a_race = [
+                it for it in project_lead.inbox_items(state, "projr2a001")
+                if it.get("thread") == tid_race and it.get("kind") == "thread_end"
+            ]
+            self.assertEqual(len(inbox_b), 1, f"expected 1 receipt on B, got {inbox_b}")
+            self.assertEqual(len(inbox_a_race), 0)
+            self.assertEqual(pr.list_reviews(state, tid_race), [])
+            self.assertEqual(model_calls, [])
+
+            # (3) Pre-registration move A(review=True) -> B(review=False) WITHOUT replay on B: B still gets 1 plain receipt.
+            cp2 = root / "cp_move_only.json"
+            cp2.write_text(json.dumps({"delivery": {"commit": sha, "verified": "ok"}}, ensure_ascii=False), encoding="utf-8")
+            key2 = job_key("om_r2_move_2", 902)
+            upsert_job_record(
+                state, key=key2, job_id=902, message_id="om_r2_move_2", chat_id="oc_test",
+                topic_id=tid_move_only, status="done", checkpoint_path=str(cp2), updated_at=time.time(),
+            )
+            entered2 = threading.Event()
+            release2 = threading.Event()
+
+            def blocking_collect2(*args, **kwargs):
+                if not entered2.is_set():
+                    entered2.set()
+                    release2.wait(timeout=5)
+                return orig_collect(*args, **kwargs)
+
+            job2 = {"topic_id": tid_move_only, "chat_id": "oc_test", "message_id": "om_r2_move_2", "job_id": 902}
+            with patch.dict(os.environ, {"COVEY_PROJECTS": "1", "COVEY_PROJECT_REVIEW": "1"}), \
+                    patch.object(project_context, "collect_progress", side_effect=blocking_collect2):
+                t2 = threading.Thread(target=project_loop.after_runner, args=(lambda _m: None, state, job2))
+                t2.start()
+                self.assertTrue(entered2.wait(timeout=5))
+                project_members.move_topic(state, "projr2a001", "projr2b001", tid_move_only, by="owner")
+                self.assertEqual(projects.topic_project(state, tid_move_only).id, "projr2b001")
+                release2.set()
+                t2.join(timeout=5)
+                self.assertFalse(t2.is_alive())
+
+            inbox_b2 = [
+                it for it in project_lead.inbox_items(state, "projr2b001")
+                if it.get("thread") == tid_move_only and it.get("kind") == "thread_end"
+            ]
+            inbox_a2 = [
+                it for it in project_lead.inbox_items(state, "projr2a001")
+                if it.get("thread") == tid_move_only and it.get("kind") == "thread_end"
+            ]
+            self.assertEqual(len(inbox_b2), 1, f"expected 1 plain receipt routed to B, got {inbox_b2}")
+            self.assertEqual(len(inbox_a2), 0)
+            self.assertEqual(pr.list_reviews(state, tid_move_only), [])
+
+    def test_r2_finish_gate_conservatively_blocks_when_review_record_unreadable(self):
+        from covey.app import project_review as pr, project_tools
+        from covey.core import butler, state as cstate
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state = root / "state"
+            repo = root / "repo"
+            _init_repo(repo)
+            lead_tid = projects.lead_topic_id("oc_test", "projr2fin1")
+            mem_tid = "9" * 64
+            _seed_project(state, "projr2fin1", name="门禁不可读专项", lead=lead_tid, threads=[mem_tid], review=True)
+            _seed_topic(state, lead_tid, repo)
+            set_topic_project(state, lead_tid, "projr2fin1", projects.LEAD)
+            _seed_topic(state, mem_tid, repo, project_id="projr2fin1")
+            lead_key = job_key("om_lead_r2_fin", 910)
+            upsert_job_record(
+                state, key=lead_key, job_id=910, message_id="om_lead_r2_fin",
+                chat_id="oc_test", topic_id=lead_tid, status="running", updated_at=time.time(),
+            )
+            rid = "rev-r2-unreadable"
+            pr.save_review(state, mem_tid, {
+                "id": rid, "topic_id": mem_tid, "job_key": "jk-r2-fin", "job_id": 911, "round": 1,
+                "status": "running", "receipt": "pending",
+                "step1": {}, "step2": {}, "created_at": time.time(), "updated_at": time.time(),
+            })
+            rfile = pr.review_path(state, mem_tid, rid)
+            req = SimpleNamespace(topic_id=lead_tid, chat_id="oc_test", job_key=lead_key, args={"summary": "尝试收尾"})
+            env = SimpleNamespace(state_dir=state, runtime=SimpleNamespace(log=lambda _m: None), topics=None)
+            real_read_json = cstate.read_json
+
+            def fail_review_read(path):
+                if Path(path) == rfile:
+                    raise OSError("transient review file read failure")
+                return real_read_json(path)
+
+            prev_state = butler._state
+            try:
+                butler.configure_state(state)
+                with patch.dict(os.environ, {"COVEY_PROJECTS": "1", "COVEY_PROJECT_REVIEW": "1"}):
+                    # (a) OSError reading review file -> conservatively reject project_finish
+                    with patch.object(cstate, "read_json", side_effect=fail_review_read), \
+                            patch.object(pr, "read_json", side_effect=fail_review_read):
+                        resp_io = project_tools.project_finish(env, req)
+                    self.assertFalse(resp_io["ok"], resp_io)
+                    self.assertEqual(resp_io["data"].get("gate"), "review")
+                    self.assertIn("暂不可读", resp_io["text"])
+                    self.assertEqual(projects.read_record(state, "projr2fin1").get("state"), projects.ACTIVE)
+
+                    # (b) Corrupted JSON (ValueError) -> also conservatively reject project_finish
+                    rfile.write_text("{corrupt json", encoding="utf-8")
+                    resp_bad = project_tools.project_finish(env, req)
+                    self.assertFalse(resp_bad["ok"], resp_bad)
+                    self.assertEqual(resp_bad["data"].get("gate"), "review")
+                    self.assertIn("暂不可读", resp_bad["text"])
+                    self.assertEqual(projects.read_record(state, "projr2fin1").get("state"), projects.ACTIVE)
+
+                # (c) Switch OFF keeps fast-path behavior even with corrupt review file
+                with patch.dict(os.environ, {"COVEY_PROJECTS": "1", "COVEY_PROJECT_REVIEW": "0"}):
+                    resp_off = project_tools.project_finish(env, req)
+                    self.assertTrue(resp_off["ok"], resp_off)
+                    self.assertEqual(resp_off["data"].get("state"), projects.DONE)
+
+                # Reset to ACTIVE, restore valid converged review -> switch ON allows finish
+                _seed_project(state, "projr2fin1", name="门禁不可读专项", lead=lead_tid, threads=[mem_tid], review=True)
+                pr.save_review(state, mem_tid, {
+                    "id": rid, "topic_id": mem_tid, "job_key": "jk-r2-fin", "job_id": 911, "round": 1,
+                    "status": "done", "receipt": "sent",
+                    "step1": {}, "step2": {"verdict": "pass"}, "created_at": time.time(), "updated_at": time.time(),
+                })
+                with patch.dict(os.environ, {"COVEY_PROJECTS": "1", "COVEY_PROJECT_REVIEW": "1"}):
+                    resp_ok = project_tools.project_finish(env, req)
+                    self.assertTrue(resp_ok["ok"], resp_ok)
+                    self.assertEqual(resp_ok["data"].get("state"), projects.DONE)
+            finally:
+                butler.configure_state(prev_state)
+
 
 if __name__ == "__main__":
     unittest.main()
