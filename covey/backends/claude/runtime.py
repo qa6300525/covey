@@ -29,8 +29,7 @@ from covey.core.attachments import MAX_IMAGE_BYTES, read_images
 from covey.core.completion import CompletionBudget
 from covey.core import env as cenv
 from covey.core.failure import said_of
-from covey.core.harness import JobCancelled, turn_context_note
-from covey.core.state import write_private_text
+from covey.core.harness import JobCancelled, split_turn, turn_context_note
 from covey.core.model_policy import policy_where, stop_detail, tolerated_line
 
 # Seconds the CLI has to exit once its output ends; still running then, the run failed (process_exit).
@@ -266,7 +265,7 @@ def compact_only(backend, request, env):
 
 
 def run_stream(backend, request, env):
-    ctx, prompt, session_id = request.context, request.prompt, request.session_id
+    ctx, session_id = request.context, request.session_id
     state = ClaudeReplyState(ctx, session_id, run_id=request.inputs.run_id, publish=request.publish,
                              on_session=request.observers.session)
     process = control = None
@@ -358,9 +357,8 @@ def run_stream(backend, request, env):
             state.accept(row)
         request.observers.control(control)
         stage = "build_input"
-        if request.user_message is not None:
-            write_private_text(ctx.session_path.parent / CONTEXT_FILE, prompt)
-        content = image_content(request.inputs.attachments, prompt if request.user_message is None else request.user_message)
+        _, message = split_turn(request, CONTEXT_FILE)
+        content = image_content(request.inputs.attachments, message)
         adapter.usage.arm(time.time())
         stage = "send_input"
         session_touched = True

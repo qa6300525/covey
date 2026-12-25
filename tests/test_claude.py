@@ -462,6 +462,14 @@ class ClaudeAlignmentTests(unittest.TestCase):
                 self.assertEqual(context_file.read_text(), "本轮上下文：检查点文件 /x.json\n\n主人的原话")
                 user = [row for row in sent if row.get("type") == "user"][-1]
                 self.assertEqual([part.get("text") for part in user["message"]["content"]], ["主人的原话"])
+        with mock.patch.object(runtime, "ClaudeProcess", launch), mock.patch.object(
+                runtime, "CompletionBudget", functools.partial(CompletionBudget, clock=clock.monotonic)), mock.patch.dict(
+                os.environ, {"COVEY_INLINE_TURN_CONTEXT": "1", "COVEY_INLINE_TURN_CONTEXT_TOPICS": ""}):
+            self.backend.run(RunRequest(self.ctx, "检查点文件 /new.json", SID, inputs=RunInputs(self.cancel, run_id=RUN),
+                                        instructions=rules, user_message="继续"))
+        user = [row for row in sent if row.get("type") == "user"][-1]
+        self.assertIn("无需再读 claude-turn.md", user["message"]["content"][0]["text"])
+        self.assertEqual(context_file.read_text(), "检查点文件 /new.json")
         # Without rules at system level the whole prompt is the message, and no context file is written.
         context_file.unlink()
         with mock.patch.object(runtime, "ClaudeProcess", launch), mock.patch.object(
