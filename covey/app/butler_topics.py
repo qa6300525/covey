@@ -160,10 +160,13 @@ def _prepare_auto_worktree(env, request, path, record, config, args) -> tuple[bo
     except ValueError as exc:
         remove_topic_worktree(wt_plan["top"], wt_plan["dest"], wt_plan["branch"], force=True,
                               timeout=AUTO_WORKTREE_GIT_TIMEOUT)
-        record.pop("worktree_planned", None)
+        left = Path(wt_plan["dest"]).exists()
+        if not left:  # Else keep worktree_planned so daily inventory lists the leftover directory as an orphan.
+            record.pop("worktree_planned", None)
         record.pop("plan", None)
         save(path, record)
-        return False, f"工作区「{plan['workspace']}」原目录正被占用，自动创建独立 worktree 失败（已清理残留，不会回退原目录）：{exc}"
+        cleaned = f"残留目录 {wt_plan['dest']} 未清干净" if left else "已清理残留"
+        return False, f"工作区「{plan['workspace']}」原目录正被占用，自动创建独立 worktree 失败（{cleaned}，不会回退原目录）：{exc}"
 
     plan["workdir"] = str(wt_dir)
     plan["run_mode"] = "worktree"

@@ -816,6 +816,130 @@ class T520BlockerAndBlindspotRegressionTest(_Stage1UnifiedCase):
         self.assertNotIn("独立树任务", same_part)
         self.assertLessEqual(line.count("《"), repo_peers.SHOWN)
 
+    def test_p3_large_repo_mid_checkout_timeout_kills_process_group_leaving_no_residue(self):
+        # Build a real 25,000-file repository via git plumbing (fast to create, slow multi-worker checkout).
+        big_repo = self.base / "big-repo"
+        big_repo.mkdir()
+        _git(big_repo, "init", "-b", "main")
+        _git(big_repo, "config", "user.email", "test@example.com")
+        _git(big_repo, "config", "user.name", "Test User")
+        blob_sha = subprocess.run(
+            ["git", "hash-object", "-w", "--stdin"], cwd=big_repo,
+            input="hello world\n", text=True, capture_output=True, check=True,
+        ).stdout.strip()
+        index_lines = "".join(f"100644 {blob_sha}\td{i // 250:03d}/f{i:05d}.txt\n" for i in range(25000))
+        subprocess.run(
+            ["git", "update-index", "--index-info"], cwd=big_repo,
+            input=index_lines, text=True, capture_output=True, check=True,
+        )
+        tree_sha = _git(big_repo, "write-tree")
+        commit_sha = _git(big_repo, "commit-tree", tree_sha, "-m", "25k files")
+        _git(big_repo, "update-ref", "refs/heads/main", commit_sha)
+
+        write_json(config_path(self.state), {"default": "big", "workspaces": {"big": str(big_repo)}})
+        os.environ["COVEY_AUTO_WORKTREE"] = "1"
+        busy_tid = "7" * 31 + "a"
+        write_json(topic_file(self.state, busy_tid), {"topic_id": busy_tid, "chat_id": CHAT, "workdir": str(big_repo)})
+        upsert_job_record(self.state, "job-busy-big", job_id=501, topic_id=busy_tid, chat_id=CHAT,
+                          status="running", workdir=str(big_repo), kind="chat")
+
+        timeouts = 0
+        for idx in range(4):
+            req = SimpleNamespace(id=f"req-big-timeout-{idx}", job_key=f"jk-big-{idx}", args={
+                "title": f"大仓超时{idx}", "prompt": "改代码", "workspace": "big", "why": "test",
+            })
+            with mock.patch("covey.core.workspaces.worktree_root", return_value=self.wt_root), \
+                 mock.patch.object(butler_topics, "AUTO_WORKTREE_GIT_TIMEOUT", 0.08):
+                ans = butler_topics.topic_start(self.env, req)
+            if not ans["ok"]:
+                timeouts += 1
+                self.assertIn("已清理残留", ans["text"])
+        self.assertGreaterEqual(timeouts, 1, "expected at least one mid-checkout timeout on 25k-file repo")
+        # Give any stray child a brief moment if process-group kill had failed; none should exist or recreate dirs.
+        time.sleep(0.2)
+        leftover_dirs = list(self.wt_root.iterdir()) if self.wt_root.exists() else []
+        self.assertEqual(leftover_dirs, [])
+        self.assertNotIn(str(self.wt_root), _git(big_repo, "worktree", "list", "--porcelain"))
+        self.assertEqual(_git(big_repo, "branch", "--list", "bridge/*"), "")
+
+    def test_p3_cleanup_leftover_keeps_worktree_planned_and_reports_honestly(self):
+        os.environ["COVEY_AUTO_WORKTREE"] = "1"
+        busy_tid = "7" * 31 + "b"
+        write_json(topic_file(self.state, busy_tid), {"topic_id": busy_tid, "chat_id": CHAT, "workdir": str(self.repo)})
+        upsert_job_record(self.state, "job-busy-left", job_id=502, topic_id=busy_tid, chat_id=CHAT,
+                          status="running", workdir=str(self.repo), kind="chat")
+
+        def fail_leaving_dir(wt_plan, **_kw):
+            Path(wt_plan["dest"]).mkdir(parents=True, exist_ok=True)
+            (Path(wt_plan["dest"]) / "partial.txt").write_text("partial\n", encoding="utf-8")
+            raise ValueError("创建 worktree 失败：模拟中断")
+
+        req = SimpleNamespace(id="req-leftover", job_key="jk-leftover", args={
+            "title": "残留目录如实报告", "prompt": "改代码", "workspace": "repo", "why": "test",
+        })
+        with mock.patch("covey.core.workspaces.worktree_root", return_value=self.wt_root), \
+             mock.patch("covey.app.butler_topics.add_topic_worktree", side_effect=fail_leaving_dir), \
+             mock.patch("covey.app.butler_topics.remove_topic_worktree"):  # Simulate cleanup failing to remove dir.
+            ans = butler_topics.topic_start(self.env, req)
+        self.assertFalse(ans["ok"])
+        self.assertIn("未清干净", ans["text"])
+        self.assertNotIn("已清理残留", ans["text"])
+        report = inspect_managed_worktrees(self.state, idle_days=7, now=time.time() + 7200)
+        self.assertEqual(len(report["orphans"]), 1)
+        self.assertTrue(Path(report["orphans"][0]["dest"]).is_dir())
+
+    def test_head_trunk_fallback_does_not_mark_unmerged_worktree_reclaimable(self):
+        # Repo whose only branch is "develop" (none of origin/HEAD, origin/main, main, master), so trunk falls back to HEAD.
+        # Commit on a new branch inside the worktree while recorded branch stays at dev_sha, so only HEAD check catches it.
+        dev_repo, dev_sha = _init_repo(self.base / "dev-only-repo", branch="develop")
+        wt_plan = plan_topic_worktree(dev_repo, "8" * 16, root=self.wt_root, base_commit=dev_sha, suffix="dev1")
+        wt_dir, branch = add_topic_worktree(wt_plan, timeout=30)
+        _git(wt_dir, "checkout", "-b", "custom-dev")
+        (wt_dir / "feature.txt").write_text("unmerged\n", encoding="utf-8")
+        _git(wt_dir, "add", "feature.txt")
+        _git(wt_dir, "commit", "-m", "unmerged feature")
+
+        old_ts = time.time() - 10 * 86400
+        tid = "8" * 31 + "c"
+        write_json(topic_file(self.state, tid), {
+            "topic_id": tid, "workdir": str(wt_dir), "origin": {"at": old_ts},
+            "worktree": {
+                "managed": True, "top": wt_plan["top"], "dest": wt_plan["dest"],
+                "branch": branch, "base_commit": dev_sha, "created_at": old_ts,
+            },
+        })
+        report = inspect_managed_worktrees(self.state, idle_days=7)
+        self.assertEqual(report["reclaimable"], [])
+        kept = {item["dest"]: item["reason"] for item in report["kept"]}
+        self.assertIn("未合入", kept[str(Path(wt_plan["dest"]).resolve())])
+
+    def test_tidy_apply_merge_drops_stale_member_and_completes_cleanly(self):
+        kept = projects.new_record(chat_id=CHAT, name="合并目标", goal="目标1", workspace="repo")
+        kept, _ = projects.create(self.state, kept)
+        gone = projects.new_record(chat_id=CHAT, name="含失效成员源专项", goal="目标2", workspace="repo")
+        gone, _ = projects.create(self.state, gone)
+        valid_tid = "9" * 31 + "a"
+        stale_tid = "9" * 31 + "b"
+        write_json(topic_file(self.state, valid_tid), {"topic_id": valid_tid, "chat_id": CHAT, "workspace_name": "repo"})
+        set_topic_project(self.state, valid_tid, gone["id"], projects.MEMBER)
+        projects.add_member(self.state, gone["id"], valid_tid)
+        # stale_tid is listed in gone.threads, but its topic.json no longer belongs to gone.
+        write_json(topic_file(self.state, stale_tid), {"topic_id": stale_tid, "chat_id": CHAT, "workspace_name": "repo"})
+        projects.add_member(self.state, gone["id"], stale_tid)
+
+        applier = Applier(self.env.runtime, self.env.messenger, self.env.voice, self.env)
+        ctx = SimpleNamespace(state_dir=self.state, profile=self.env.profile)
+        ok, words = applier.apply(ctx, CHAT, {
+            "id": "p-merge-stale", "kind": "merge", "project": kept["id"], "projects": [kept["id"], gone["id"]],
+        })
+        self.assertTrue(ok, words)
+        self.assertEqual(projects.topic_project(self.state, valid_tid).id, kept["id"])
+        self.assertIn(valid_tid, projects.read_record(self.state, kept["id"])["threads"])
+        self.assertNotIn(stale_tid, projects.read_record(self.state, kept["id"])["threads"])
+        gone_after = projects.read_record(self.state, gone["id"])
+        self.assertEqual(gone_after["state"], projects.CANCELLED)
+        self.assertEqual(gone_after["threads"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

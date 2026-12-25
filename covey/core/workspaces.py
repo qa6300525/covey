@@ -6,6 +6,8 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import os
+import signal
 import subprocess
 import threading
 import time
@@ -42,13 +44,28 @@ def worktree_root() -> Path:
 
 def _git(*args, cwd, timeout=300):
     try:
-        proc = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, timeout=timeout, check=False)
+        with subprocess.Popen(
+            ["git", *args], cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            start_new_session=True,
+        ) as proc:
+            try:
+                stdout, stderr = proc.communicate(timeout=timeout)
+            except BaseException:  # Kill the whole process group so git checkout children stop writing immediately.
+                if hasattr(os, "killpg") and hasattr(signal, "SIGKILL"):
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError, OSError):
+                        proc.kill()
+                else:
+                    proc.kill()
+                proc.wait()
+                raise
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise ValueError(f"git 执行失败（{type(exc).__name__}）") from None
     if proc.returncode:
-        detail = (proc.stderr or proc.stdout).strip()
+        detail = (stderr or stdout).strip()
         raise ValueError(detail.splitlines()[-1][:300] if detail else f"git 退出码 {proc.returncode}")
-    return proc.stdout.strip()
+    return stdout.strip()
 
 
 def resolve_worktree_base(repo_dir: Path, base_ref: str = "", *, timeout: int = 30) -> tuple[str, str, bool]:
@@ -177,7 +194,7 @@ def _worktree_merged(top: Path, dest: Path, branch: str, timeout: int = 20) -> t
         return False, f"无法读取 worktree 当前 HEAD（{exc}）"
     trunk = _worktree_trunk_ref(top, timeout=min(timeout, 15))
     try:
-        head_out = _git("--no-optional-locks", "cherry", trunk, head_sha, cwd=dest, timeout=timeout)
+        head_out = _git("--no-optional-locks", "cherry", trunk, head_sha, cwd=top, timeout=timeout)
     except ValueError as exc:
         return False, f"当前 HEAD 合并检查失败（{exc}）"
     head_unmerged = [line for line in head_out.splitlines() if line.startswith("+ ")]

@@ -126,6 +126,11 @@ class Applier:
                     continue
                 failed_here: list[str] = []
                 for topic in list(gone.get("threads") or ()):
+                    owner = projects.topic_project(state, topic)
+                    if owner is None or owner.id != other:
+                        # Stale dangling member no longer belonging to the source project: drop it without blocking merge.
+                        projects.remove_member(state, other, topic)
+                        continue
                     try:
                         move_topic(state, other, kept, topic, why="从合并的专项转来", by="tidy",
                                    log=self.runtime.log, went=into)
