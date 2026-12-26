@@ -1591,6 +1591,8 @@ def rebuild(state_dir, topic_id, key, model, now=None, session_id="", records=No
     last = previous_turn(state_dir, topic_id, key, records)
     if last is None:
         return "", ""
+    if last.get("bare_400_exhausted") is True and last.get("status") not in GOOD_ENDS:
+        return "prev_failed", "上一轮 agy 二次 400（bare_400_exhausted），重建新会话"
     tokens = last.get("context_tokens")
     if type(tokens) is not int or tokens <= 0:
         raw = last.get("input_tokens")
@@ -1634,7 +1636,8 @@ def settle_session(ctx, job, sessions, runtime, revision, session_id, now=None):
         cleared = sessions.clear_session(ctx, revision, session_id)
     if cleared:
         from covey.core.jobs import upsert_job_record
-        upsert_job_record(ctx.state_dir, key, session_rebuild_reason=code)
+        extra = {"lead_400_rebuild": {"mode": "cross_turn"}} if code == "prev_failed" else {}
+        upsert_job_record(ctx.state_dir, key, session_rebuild_reason=code, **extra)
     runtime.log(f"lead session rebuilt job=#{job.job_id} topic={job.topic_id[:12]}: {reason}")
     return sessions.capture_session(ctx) if cleared else (revision, session_id)
 
@@ -1674,7 +1677,8 @@ def _session_compacted(state_dir, topic_id, key, session_id, records=None) -> bo
     return False
 
 
-def lead_turn(ctx, job, prompt, session_id, log, release, now=None, *, compacting=False):
+def lead_turn(ctx, job, prompt, session_id, log, release, now=None, *, compacting=False,
+              reuse_receipts=False, receipts=None):
     """(context, message) of a lead's turn: the Bridge's tools of the lead, the turn held to reading (``held``), and the
     message headed by the rules and the state pack. A turn whose project record is gone (``read_record``) goes on as the
     butler's would not: no tools, the message as it is, held to reading all the same."""
@@ -1695,14 +1699,19 @@ def lead_turn(ctx, job, prompt, session_id, log, release, now=None, *, compactin
             records = topic_job_records(ctx.state_dir, job.topic_id, readonly=True)
             last = previous_turn(ctx.state_dir, job.topic_id, key, records) or {}
             full = _session_compacted(ctx.state_dir, job.topic_id, key, session_id, records)
+            if last.get("bare_400_exhausted") is True and last.get("status") not in GOOD_ENDS:
+                full = True
             if last.get("session_id") == session_id and last.get("status") in GOOD_ENDS and not full:
                 previous = last.get("lead_pack") or {}
         except (OSError, ValueError, TypeError):
             full = True
+    if receipts is None and (reuse_receipts or getattr(job, "lead_reuse_receipts", False)):
+        receipts = [item for item in taken_receipts(ctx.state_dir, record["id"], key)
+                    if not item.get("merged_into")]
     delta = None if "coordinating" in record else PromptDelta(previous)
     whole_pack = full or (delta is not None and not delta.previous)
     try:
-        pack = state_pack(ctx.state_dir, record, key, full=whole_pack, delta=delta, redacted=project_context.marked(ctx.state_dir, job.topic_id),
+        pack = state_pack(ctx.state_dir, record, key, full=whole_pack, receipts=receipts, delta=delta, redacted=project_context.marked(ctx.state_dir, job.topic_id),
                           since=board_read.previous_start(ctx.state_dir, job.topic_id, job.job_id) if session_id else None)
     except Exception as exc:  # noqa: BLE001 - the turn goes on with the rules alone
         log(f"lead state pack unavailable job=#{job.job_id}: {type(exc).__name__}")

@@ -103,7 +103,7 @@ def log_backend_failure(log, job_id, data) -> None:
             return
         facts = " ".join(f"{name}={str(data[name])[:80].replace(' ', '_')}" for name in (
             "status", "code", "stage", "exception", "reason", "errno", "process_exit_code", "exit_code", "write_size",
-            "write_offset") if type(data.get(name)) in (str, int))
+            "write_offset", "lost_retries", "bare_400_exhausted") if type(data.get(name)) in (str, int, bool))
         log(f"backend failure job=#{job_id} {facts}")
         lines = [cut_middle(line, 480, 120) for line in data.get("stderr") or () if isinstance(line, str)]
         for line in lines:
@@ -456,19 +456,29 @@ class Runs:
         job: ReplyJob,
         session_id: str | None,
         progress_callback: Callable[[str, bool], None] | None,
+        *,
+        reuse_receipts: bool = False,
     ) -> RunResult:
         job.bridge_run_id = job.bridge_run_id or str(uuid.uuid4())
         job.native_session_claims = set()
         job.session_touched = False
         job.session_dropped = False
         job.session_dropped_untouched = False
+        job.tool_events_emitted = 0
         job.result_backend = self.harness.spec.name
         job.last_backend_control = None
         live = _Live(ctx)
         if isinstance(job.recovery_context, dict) and "native_question_continuation" in job.recovery_context:
             session_id = consume_paused_question_answer(ctx, job, self.harness.spec.name, session_id)
         callbacks = self._callbacks(live, job, session_id)
-        prompt, rules, system, attachments = self._prompt(live, job, session_id)
+        prev_reuse = getattr(job, "lead_reuse_receipts", False)
+        if reuse_receipts:
+            job.lead_reuse_receipts = True
+        try:
+            prompt, rules, system, attachments = self._prompt(live, job, session_id)
+        finally:
+            if reuse_receipts:
+                job.lead_reuse_receipts = prev_reuse
         cancel = getattr(job, "cancel_event", None)
         if cancel is not None and cancel.is_set():
             # Stopped (or a SIGTERM) while the prompt was made, as during a 换配置 handoff summary (up to 3 minutes):
@@ -528,6 +538,8 @@ class Runs:
                 except (OSError, ValueError) as exc:
                     self.runtime.log(f"prompt of job=#{job.job_id} not recorded: {type(exc).__name__}")
                 return None
+            if kind in ("tool", "agent_state", "question"):
+                job.tool_events_emitted = int(getattr(job, "tool_events_emitted", 0) or 0) + 1
             return self.interaction.structured_harness_event(live.ctx, job, kind, data, control)
 
         return RunCallbacks(

@@ -158,6 +158,7 @@ BARE_400_RE = re.compile(r"\bINVALID_ARGUMENT \(code 400\): Request contains an 
                          r"(?=[ \t]*(?:\(response may be truncated\))?[ \t]*(?:$|\"))", re.M)
 CODE_400_RE = re.compile(r"\(code 400\)")
 NOT_FOUND, BARE_400 = "not_found", "bare_400"
+BARE_400_EXHAUSTED = "bare_400_exhausted"
 # A turn whose last reply was cut off on its way (StreamRows.truncated): agy said SUCCESS and exited 0, but the
 # model's stream closed early and the tool call it was writing never ran. ``stream_outcome``'s code alone (a process
 # that exited otherwise stays what the exit says); ``run_stream`` goes on once in the same conversation, as after a
@@ -2893,14 +2894,23 @@ def said_words(rows, stderr, rc=None) -> str:
     return said_of(said)
 
 
-def failed_turn(result, ctx, code, words, reset, now, said="", ref=""):
+def failed_turn(result, ctx, code, words, reset, now, said="", ref="", *, bare_400_exhausted=False,
+                tool_events_seen=False):
     """``result`` of a failed turn with its words (``failure_words``), what agy said (``said``) and the failed request's
     ``error_id`` (``ref``), and a spent quota's reset (``limit.reset_at``), and that quota held on single-login machines
-    (``accounts.hold``); any other result as it is."""
+    (``accounts.hold``); when a same-session ``bare_400`` retry was exhausted, ``limit`` also carries
+    ``bare_400_exhausted`` (and ``tool_events_seen`` if any tool/subagent step ran); any other result as it is."""
     if not result.is_error:
         return result
     detail = result.failure_detail or failure_words(ctx, code, words, reset, now)
-    limit = {**(result.limit or {}), "reset_at": reset} if reset else result.limit
+    limit = dict(result.limit) if isinstance(result.limit, dict) else {}
+    if reset:
+        limit["reset_at"] = reset
+    if bare_400_exhausted:
+        limit[BARE_400_EXHAUSTED] = True
+        if tool_events_seen:
+            limit["tool_events_seen"] = True
+    limit = limit or None
     if (code == "quota_exhausted" and reset and not device_of(ctx)
             and not accounts.configured() and extensions.hook("agy_turn") is None):
         accounts.hold(ctx.state_dir, ctx.model, reset, now)
@@ -2991,6 +3001,8 @@ def run_stream(request, argv, stdin, env, switch=None, *, listed_model="", liste
     mcp_retries = 0
     lost = 0
     lost_kinds: list[str] = []
+    bare_400_exhausted = False
+    saw_tool_steps = False
     stall, stalls, hung = (0.0 if device_of(ctx) else stall_seconds()), 0, False
     try:
         request.observers.control(control)
@@ -3022,6 +3034,8 @@ def run_stream(request, argv, stdin, env, switch=None, *, listed_model="", liste
             finally:
                 watch.stop()
                 notes.stop()
+            if any(k in ("tool", "subagent") for k in rows.kinds.values()) or rows.has_side_effects():
+                saw_tool_steps = True
             message, event_ids = control.take()
             stalled = control.take_stall()
             if cancel_event.is_set() or rows.invalid or control.closing:
@@ -3213,10 +3227,21 @@ def run_stream(request, argv, stdin, env, switch=None, *, listed_model="", liste
             _touch_catalog_refresh_hint(getattr(ctx, "state_dir", None))
         if hung and status != "completed" and not cancel_event.is_set():
             status, code = "failed", "server_fault"  # app/auto_retry.py tries again later.
+        final_words = error_words(rows, stderr) if status == "failed" else ""
+        bare_400_exhausted = (
+            status == "failed"
+            and not cancel_event.is_set()
+            and BARE_400 in lost_kinds
+            and (code in UNSAID or code == "server_fault")
+            and (rows.sid is not None or rows.expected_session is not None)
+            and not LOST_MIDWAY_RE.search(final_words)
+            and bare_400(final_words)
+        )
         if status != "completed" and lost > 0:
             logging.getLogger(__name__).warning(
-                "agy turn failed after lost_retries=%d (%s): conversation %s, code=%s, error_id=%s",
+                "agy turn failed after lost_retries=%d (%s): conversation %s, code=%s, error_id=%s%s",
                 lost, ",".join(lost_kinds), rows.sid, code, error_id(stderr) or "-",
+                ", bare_400_exhausted=true" if bare_400_exhausted else "",
             )
         if status == "completed":
             text = rows.reply()
@@ -3266,6 +3291,7 @@ def run_stream(request, argv, stdin, env, switch=None, *, listed_model="", liste
             request.emit("backend_failure", {"status": status, "code": code, "stage": "turn",
                                              **({"exit_code": rc} if type(rc) is int else {}),
                                              **({"lost_retries": lost} if lost else {}),
+                                             **({BARE_400_EXHAUSTED: True} if bare_400_exhausted else {}),
                                              **raised,
                                              "stderr": stderr_lines(stderr)}, None)
         except Exception:
@@ -3292,7 +3318,8 @@ def run_stream(request, argv, stdin, env, switch=None, *, listed_model="", liste
             else said_words(rows, stderr, rc) if not (hung and code == "server_fault")
             else STALL_SAID.format(n=stalls + 1, quiet=quiet_words(stall)) if stalls
             else STALL_SAID_ONCE.format(quiet=quiet_words(stall)))
-    return failed_turn(result, ctx, code, words, reset, now, said, error_id(stderr) if status == "failed" else "")
+    return failed_turn(result, ctx, code, words, reset, now, said, error_id(stderr) if status == "failed" else "",
+                       bare_400_exhausted=bare_400_exhausted, tool_events_seen=saw_tool_steps)
 
 
 HARNESS_REGISTRY.register("agy", AntigravityBackend)
