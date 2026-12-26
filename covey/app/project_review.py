@@ -848,25 +848,24 @@ def pick_reviewers(
     cross_rows: list[tuple[tuple[Any, ...], dict[str, str]]] = []
     same_rows: list[tuple[tuple[Any, ...], dict[str, str]]] = []
     for idx, (key, raw_entry) in enumerate(catalog.items()):
+        if author_key and key == author_key:
+            continue
         entry = raw_entry if isinstance(raw_entry, dict) else {}
         h = str(harness_of(key, entry) or "").strip().lower()
         mid = str(entry.get("model") or key.partition(":")[2]).strip()
+        if author_h and author_mid and h == author_h and mid.lower() == author_mid:
+            continue
         excluded, tier, stale_rank, freshness = _reviewer_health(state_dir, h, mid)
         if excluded:
             continue
         fam = str(model_family(key, entry) or "").strip().lower()
         same_harness = 1 if (author_h and h == author_h) else 0
         info = {"key": key, "harness": h, "model": mid, "family": fam}
-        if key != author_key and (not author_family or fam != author_family):
+        if not author_family or fam != author_family:
             cross_rows.append(((tier, same_harness, stale_rank, freshness, idx), info))
         else:
             cand_mid = mid.lower()
-            if key != author_key and (not author_mid or cand_mid != author_mid):
-                same_model_tier = 0
-            elif key != author_key:
-                same_model_tier = 1
-            else:
-                same_model_tier = 2
+            same_model_tier = 0 if (not author_mid or cand_mid != author_mid) else 1
             same_rows.append(((same_model_tier, tier, same_harness, stale_rank, freshness, idx), info))
 
     if cross_rows:
@@ -1029,7 +1028,8 @@ def run_step2_review(
 
     tried_failures: list[dict[str, str]] = []
     picked: dict[str, str] | None = None
-    raw_out = ""
+    parsed: dict[str, Any] | None = None
+    last_raw_excerpt = ""
     for cand in candidates[:MAX_REVIEWER_CANDIDATES]:
         # Re-check topic redaction right before EACH outbound model call (outside any lock) so toggling
         # redaction on while loading catalogs or between fallback attempts still blocks outbound calls.
@@ -1081,18 +1081,28 @@ def run_step2_review(
             })
             continue
 
+        cand_parsed = parse_review_output(out_text)
+        if cand_parsed is None:
+            last_raw_excerpt = cut(str(out_text).strip(), 600)
+            tried_failures.append({
+                "reviewer": cand["key"],
+                "error": "invalid_output",
+                "reason": "复核模型输出无法解析为合法结论",
+            })
+            continue
+
         picked = cand
-        raw_out = str(out_text)
+        parsed = cand_parsed
         break
 
-    if picked is None:
+    if picked is None or parsed is None:
         last = tried_failures[-1]
         reason = (
             last["reason"]
             if len(tried_failures) == 1
             else f"已依次尝试 {len(tried_failures)} 个复核候选均失败；末次：{last['reason']}"
         )
-        return {
+        fail_res: dict[str, Any] = {
             "reviewer": last["reviewer"],
             "verdict": "unavailable",
             "reason": reason,
@@ -1105,25 +1115,9 @@ def run_step2_review(
             "to_verify": [],
             "dropped": [],
         }
-
-    parsed = parse_review_output(raw_out)
-    if parsed is None:
-        bad_res: dict[str, Any] = {
-            "reviewer": picked["key"],
-            "verdict": "unavailable",
-            "reason": "复核模型输出无法解析为合法结论",
-            "degraded_same_family": degraded,
-            "degrade_note": pick_note,
-            "cap_reasons": [],
-            "summary": "",
-            "blockers": [],
-            "to_verify": [],
-            "dropped": [],
-            "raw_excerpt": cut(str(raw_out).strip(), 600),
-        }
-        if tried_failures:
-            bad_res["tried_failures"] = tried_failures
-        return bad_res
+        if last_raw_excerpt:
+            fail_res["raw_excerpt"] = last_raw_excerpt
+        return fail_res
 
     final_verdict, cap_reasons = apply_verdict_caps(
         parsed,

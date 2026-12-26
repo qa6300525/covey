@@ -2431,6 +2431,135 @@ class Stage2T527BlockersRegressionTests(unittest.TestCase):
             self.assertIn("脱敏", s2_red["reason"])
             self.assertEqual([f["reviewer"] for f in s2_red.get("tried_failures") or []], ["agy:gemini-4-neon"])
 
+    def test_step2_never_falls_back_to_author_model_and_switches_on_invalid_output(self):
+        from covey.app import model_council, project_review as pr
+        from covey.core import model_health
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state = root / "state"
+            repo = root / "repo"
+            c0 = _init_repo(repo)
+            c1 = _commit_file(repo, "g.py", "G = 1\n", "g1")
+            _seed_project(state, "projno0001", name="禁止自审专项", lead="lead-no", threads=["tno1"], review=True)
+            _seed_topic(state, "tno1", repo, project_id="projno0001", worktree={"base_commit": c0})
+
+            now = time.time()
+            fake_env = SimpleNamespace(state_dir=state, topics=SimpleNamespace())
+            calls: list[str] = []
+
+            # (1) Catalog contains ONLY the author model -> must NOT self-review, returns unavailable & 0 model calls.
+            author_only = {
+                "codex:gpt-6.3-astra": {"harness": "codex", "model": "gpt-6.3-astra"},
+            }
+            model_health.observe(state, "codex", "gpt-6.3-astra", status="responded", now=now - 5)
+            pr.attach(
+                fake_env,
+                ask_model=lambda _e, _s, h, m, *_a, **_kw: calls.append(f"{h}:{m}") or (True, "{}", ""),
+                pick_models=model_council.pick_healthy_models,
+                model_family=model_council.model_family_of,
+                list_catalog=lambda _e: author_only,
+            )
+            picked_only, _, _ = pr.pick_reviewer(fake_env, state, author_harness="codex", author_model="gpt-6.3-astra")
+            self.assertIsNone(picked_only)
+            s2_only = pr.run_step2_review(
+                fake_env, state, "tno1", repo,
+                project_name="禁止自审专项", project_goal="目标", topic_display="T1",
+                author_harness="codex", author_model="gpt-6.3-astra",
+                delivery={"commit": c1},
+                range_info={"base_commit": c0, "head_commits": [c1], "linear": True},
+                has_check_cmd=True,
+                step1={"executed": True, "skipped": False, "exit_code": 0, "timed_out": False, "dirty_after": False},
+                diff_text="diff", diff_truncated=False, skipped_sensitive=[],
+            )
+            self.assertEqual(s2_only["verdict"], "unavailable")
+            self.assertEqual(calls, [])
+
+            # (2) Same-vendor catalog has 1 independent sibling + author model:
+            #     when the independent sibling fails, MUST NOT fall back to author model!
+            same_vendor_pair = {
+                "codex:gpt-6.3-astra": {"harness": "codex", "model": "gpt-6.3-astra"},
+                "codex:gpt-6.2-astra": {"harness": "codex", "model": "gpt-6.2-astra"},
+            }
+            model_health.observe(state, "codex", "gpt-6.2-astra", status="responded", now=now - 10)
+            pr.attach(
+                fake_env,
+                ask_model=lambda _e, _s, h, m, *_a, **_kw: calls.append(f"{h}:{m}") or (False, "", "root_failed"),
+                list_catalog=lambda _e: same_vendor_pair,
+            )
+            s2_pair = pr.run_step2_review(
+                fake_env, state, "tno1", repo,
+                project_name="禁止自审专项", project_goal="目标", topic_display="T1",
+                author_harness="codex", author_model="gpt-6.3-astra",
+                delivery={"commit": c1},
+                range_info={"base_commit": c0, "head_commits": [c1], "linear": True},
+                has_check_cmd=True,
+                step1={"executed": True, "skipped": False, "exit_code": 0, "timed_out": False, "dirty_after": False},
+                diff_text="diff", diff_truncated=False, skipped_sensitive=[],
+            )
+            self.assertEqual(calls, ["codex:gpt-6.2-astra"])
+            self.assertEqual(s2_pair["verdict"], "unavailable")
+            self.assertTrue(s2_pair["degraded_same_family"])
+
+            # (3) Unparseable output from candidate 1 switches to candidate 2 and records error="invalid_output".
+            calls.clear()
+            cross_pair = {
+                "codex:gpt-6.3-astra": {"harness": "codex", "model": "gpt-6.3-astra"},
+                "agy:gemini-4-neon": {"harness": "agy", "model": "gemini-4-neon"},
+                "claude:claude-opus-5-6": {"harness": "claude", "model": "claude-opus-5-6"},
+            }
+            model_health.observe(state, "agy", "gemini-4-neon", status="responded", now=now - 5)
+            model_health.observe(state, "claude", "claude-opus-5-6", status="responded", now=now - 15)
+
+            def ask_bad_then_good(_e, _s, h, m, *_a, **_kw):
+                calls.append(f"{h}:{m}")
+                if len(calls) == 1:
+                    return True, "not valid json output", ""
+                return True, json.dumps({
+                    "verdict": "pass", "summary": "备选模型通过",
+                    "blockers": [], "to_verify": [], "dropped": [],
+                }, ensure_ascii=False), ""
+
+            pr.attach(fake_env, ask_model=ask_bad_then_good, list_catalog=lambda _e: cross_pair)
+            s2_inv = pr.run_step2_review(
+                fake_env, state, "tno1", repo,
+                project_name="禁止自审专项", project_goal="目标", topic_display="T1",
+                author_harness="codex", author_model="gpt-6.3-astra",
+                delivery={"commit": c1},
+                range_info={"base_commit": c0, "head_commits": [c1], "linear": True},
+                has_check_cmd=True,
+                step1={"executed": True, "skipped": False, "exit_code": 0, "timed_out": False, "dirty_after": False},
+                diff_text="diff", diff_truncated=False, skipped_sensitive=[],
+            )
+            self.assertEqual(calls, ["agy:gemini-4-neon", "claude:claude-opus-5-6"])
+            self.assertEqual(s2_inv["verdict"], "pass")
+            self.assertEqual(s2_inv["reviewer"], "claude:claude-opus-5-6")
+            self.assertEqual(s2_inv.get("tried_failures"), [{
+                "reviewer": "agy:gemini-4-neon",
+                "error": "invalid_output",
+                "reason": "复核模型输出无法解析为合法结论",
+            }])
+
+            # (4) All candidates return unparseable output -> unavailable with last raw_excerpt preserved.
+            calls.clear()
+            pr.attach(
+                fake_env,
+                ask_model=lambda _e, _s, h, m, *_a, **_kw: calls.append(f"{h}:{m}") or (True, f"garbage from {m}", ""),
+            )
+            s2_all_inv = pr.run_step2_review(
+                fake_env, state, "tno1", repo,
+                project_name="禁止自审专项", project_goal="目标", topic_display="T1",
+                author_harness="codex", author_model="gpt-6.3-astra",
+                delivery={"commit": c1},
+                range_info={"base_commit": c0, "head_commits": [c1], "linear": True},
+                has_check_cmd=True,
+                step1={"executed": True, "skipped": False, "exit_code": 0, "timed_out": False, "dirty_after": False},
+                diff_text="diff", diff_truncated=False, skipped_sensitive=[],
+            )
+            self.assertEqual(calls, ["agy:gemini-4-neon", "claude:claude-opus-5-6"])
+            self.assertEqual(s2_all_inv["verdict"], "unavailable")
+            self.assertEqual(len(s2_all_inv.get("tried_failures") or []), 2)
+            self.assertIn("garbage from claude-opus-5-6", s2_all_inv.get("raw_excerpt", ""))
+
 
 if __name__ == "__main__":
     unittest.main()
