@@ -7,7 +7,9 @@ refuses ``mcpServers`` and no flag names another file; it has no system prompt f
 each process. A turn therefore runs with ``HOME`` a directory of its own under ``<state>/tmp/agy-home-*`` (owner-only,
 removed when the turn ends) in which every entry of the real home is a symbolic link to it, ``.gemini`` and its
 ``config`` too but for ``config/mcp_config.json`` and ``GEMINI.md``: those are this turn's, the owner's own servers
-(when the file reads as JSON) with the Bridge's beside them, and the owner's own GEMINI.md with the rules after it.
+(when the file reads as JSON) with the Bridge's beside them, and the owner's own GEMINI.md with the rules after it;
+what of the rules does not fit ``RULES_BYTES`` beside the owner's own (agy cuts a rules file at 24,000 bytes, by lines)
+goes to ``config/GEMINI.md`` after the owner's own there, and past both the log states how many bytes agy cuts.
 
 Each Bridge server waits for its tools longer than core/butler_requests.py waits for an answer (``TOOL_SECONDS``).
 Its tools stay lazy (no ``tools.<name>.eager``): agy drops and disables any eager MCP tool whose schema exceeds its
@@ -31,6 +33,7 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import shlex
@@ -157,13 +160,19 @@ def create(path: Path, text: str) -> None:
 write_private = create
 
 
-def rules_parts(rules: str) -> tuple[str, str]:
-    """``rules`` as (what fits ``RULES_BYTES`` in ``GEMINI.md``, the rest for ``config/GEMINI.md``), cut between lines."""
-    head, size = [], 0
+def joined_rules(owners: str, rules: str) -> str:
+    """A rules file of the private home: the owner's own, then Covey's."""
+    return "\n\n".join(part for part in (owners, rules) if part)
+
+
+def rules_parts(rules: str, owners: str = "") -> tuple[str, str]:
+    """``rules`` as (what fits ``GEMINI.md`` after ``owners``, the owner's own there, within ``RULES_BYTES``; the rest for
+    ``config/GEMINI.md``), cut between lines. ('', all of it) when the owner's own leaves no room."""
+    head, size = [], len(joined_rules(owners, " ").encode("utf-8")) - 1
     lines = str(rules or "").splitlines(keepends=True)
     for index, line in enumerate(lines):
         size += len(line.encode("utf-8"))
-        if size > RULES_BYTES and head:
+        if size > RULES_BYTES:
             return "".join(head), "".join(lines[index:])
         head.append(line)
     return "".join(head), ""
@@ -191,7 +200,13 @@ def write_scratch_rules(home: Path, rules: str) -> None:
     if rest:
         config = Path(home) / GEMINI / CONFIG
         config.mkdir(parents=True, mode=0o700, exist_ok=True)
-        create(config / RULES_FILE, rest.rstrip("\n") + "\n")
+        rest_text = rest.rstrip("\n") + "\n"
+        over = len(rest_text.encode("utf-8")) - RULES_BYTES
+        if over > 0:
+            logging.getLogger(__name__).warning(
+                "agy rules: %s/%s is %d bytes past %d and agy cuts its end",
+                CONFIG, RULES_FILE, over, RULES_BYTES)
+        create(config / RULES_FILE, rest_text)
 
 
 def home_name(key, home) -> str:
@@ -298,7 +313,8 @@ class PrivateHome:
                 (real / STATE_DIR).mkdir(parents=True, mode=0o700, exist_ok=True)
             except OSError:
                 pass  # A home that cannot take it: agy makes it where it can, as before.
-            first, rest = rules_parts(self.rules)
+            own_rules = self._read_rules(real / RULES_FILE) if self.rules else ""
+            first, rest = rules_parts(self.rules, own_rules)
             skipped_plugins = self._skipped_plugins(real / CONFIG / "plugins")
             skipped_skills = self._skipped_skills(self.home / AGENTS_DIR / "skills")
             need_config = bool(self.config or rest or self.hooks or self.extra_files
@@ -353,13 +369,16 @@ class PrivateHome:
                     resolved_hooks = self.hooks(self.path, cfg_dir) if callable(self.hooks) else self.hooks
                     create(cfg_dir / HOOKS_FILE, json.dumps(resolved_hooks, ensure_ascii=False, indent=2))
             if first:
-                own_rules = self._read_rules(real / RULES_FILE)
-                create(self.path / GEMINI / RULES_FILE,
-                       (own_rules + "\n\n" if own_rules else "") + first.rstrip("\n") + "\n")
+                create(self.path / GEMINI / RULES_FILE, joined_rules(own_rules, first))
             if rest:
                 own_cfg_rules = self._read_rules(real / CONFIG / RULES_FILE)
-                create(self.path / GEMINI / CONFIG / RULES_FILE,
-                       (own_cfg_rules + "\n\n" if own_cfg_rules else "") + rest.rstrip("\n") + "\n")
+                text = joined_rules(own_cfg_rules, rest)
+                over = len(text.encode("utf-8")) - RULES_BYTES
+                if over > 0:
+                    logging.getLogger(__name__).warning(
+                        "agy rules: %s/%s is %d bytes past %d and agy cuts its end; the owner's own rules files leave too little room",
+                        CONFIG, RULES_FILE, over, RULES_BYTES)
+                create(self.path / GEMINI / CONFIG / RULES_FILE, text)
         except BaseException:
             self.__exit__(None, None, None)
             raise
