@@ -9,6 +9,7 @@ only describes the Codex Harness: every turn runs over ``codex app-server --stdi
 from __future__ import annotations
 
 import dataclasses
+from pathlib import Path
 import shlex
 from typing import Any
 
@@ -130,12 +131,11 @@ class CodexBackend(BackendRuntime):
 
     # The signed-in account's models plus the gateways' Responses models (<prefix><model>, core/gateways.py).
     def catalog_fingerprint(self, ctx: BridgeContext):
-        """Stat-only fingerprint of the local Codex CLI binary and models_cache.json."""
+        """Stat-only fingerprint of the configured Codex CLI command and semantic models_cache.json signature."""
         if device_of(ctx):
             return None
-        from covey.core.model_settings import binary_fingerprint, codex_cache_fingerprint
-        cmd = ctx.backend_cmd[0] if getattr(ctx, "backend_cmd", None) else "codex"
-        return binary_fingerprint(cmd), codex_cache_fingerprint()
+        from covey.core.model_settings import codex_cache_fingerprint, command_fingerprint
+        return command_fingerprint(getattr(ctx, "backend_cmd", None) or ("codex",)), codex_cache_fingerprint()
 
     def model_catalog(self, ctx: BridgeContext) -> dict:
         account = self.account_models(ctx)
@@ -146,7 +146,7 @@ class CodexBackend(BackendRuntime):
         return {**account, **gateway_models.refresh(ctx, account)}
 
     @staticmethod
-    def _refresh_local_models_cache(cmd: str = "codex") -> None:
+    def _refresh_local_models_cache(backend_cmd=None) -> None:
         """Refresh ~/.codex/models_cache.json via a short-lived stdio app-server when missing or stale-version."""
         import json as _json
         import re as _re
@@ -155,8 +155,14 @@ class CodexBackend(BackendRuntime):
         import time as _time
         from covey.core.model_settings import codex_cache_version
 
+        if not backend_cmd:
+            cmd = ["codex"]
+        elif isinstance(backend_cmd, (str, Path)):
+            cmd = [str(backend_cmd)]
+        else:
+            cmd = [str(part) for part in backend_cmd] or ["codex"]
         try:
-            ver_out = _sub.check_output([cmd, "--version"], text=True, stderr=_sub.STDOUT, timeout=5)
+            ver_out = _sub.check_output([*cmd, "--version"], text=True, stderr=_sub.STDOUT, timeout=5)
         except (OSError, _sub.SubprocessError):
             return
         match = _re.search(r"(\d+\.\d+\.\d+)", ver_out)
@@ -164,7 +170,7 @@ class CodexBackend(BackendRuntime):
             return
         try:
             proc = _sub.Popen(
-                [cmd, "app-server", "--listen", "stdio://"],
+                [*cmd, "app-server", "--listen", "stdio://"],
                 stdin=_sub.PIPE,
                 stdout=_sub.PIPE,
                 stderr=_sub.DEVNULL,
@@ -224,8 +230,7 @@ class CodexBackend(BackendRuntime):
         alias = device_of(ctx)
         if not alias:
             if refresh:
-                cmd = ctx.backend_cmd[0] if getattr(ctx, "backend_cmd", None) else "codex"
-                cls._refresh_local_models_cache(cmd)
+                cls._refresh_local_models_cache(getattr(ctx, "backend_cmd", None))
             return model_catalog()
         from covey.core import devices
         return model_catalog(devices.codex_root(ctx.state_dir, alias, refresh=refresh))

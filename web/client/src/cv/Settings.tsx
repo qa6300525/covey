@@ -35,6 +35,7 @@ import { setBadgeStyle, setPalette, useUi } from './store';
 import { ago } from './topicText';
 import { ConfirmButton, useTick } from './ui';
 import { CustomSelect, HealthDot, parseOptionHealth } from './CustomSelect';
+import { ModelOverridesNotice } from './ModelOverridesNotice';
 import { ProjectMemoryHealthCard } from './ProjectMemoryHealthCard';
 import { RunningDiagCard } from './StuckBanner';
 import { SettingsHome } from './SettingsHome';
@@ -866,6 +867,7 @@ const ConfigTab: React.FC<{
   <>
     <Top summary={p.summary} feishu={feishu} badge="模型选完即时生效" />
     <Note text={p.locked} />
+    <ModelOverridesNotice overrides={p.model_overrides} />
     <section className="st-sec" id="st-sec-topic">
       <div className="st-sec-hd">
         <h3 className="st-h">{p.topic.title}</h3>

@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
+import json
 import os
 import shutil
+import threading
 from pathlib import Path
 
 from covey.core.providers import retired_provider, retired_provider_notice
@@ -44,6 +47,25 @@ def _read_catalog_rows(path: Path) -> dict:
             and isinstance(row.get("slug"), str) and row["slug"]}
 
 
+_CODEX_FP_LOCK = threading.Lock()
+_CODEX_FP_CACHE: dict[str, tuple[tuple[int, int], tuple]] = {}
+_INTERPRETERS = frozenset({"python", "python3", "node", "nodejs", "bash", "sh", "zsh", "dash", "ruby", "perl"})
+
+
+def _is_interpreter(command: str) -> bool:
+    base = Path(command).name.lower()
+    return base in _INTERPRETERS or base.startswith("python3.") or base.startswith("python2.")
+
+
+def _file_mark(path: str) -> tuple[str, int, int] | None:
+    try:
+        real = os.path.realpath(path)
+        st = os.stat(real)
+    except OSError:
+        return None
+    return real, st.st_mtime_ns, st.st_size
+
+
 def binary_fingerprint(command: str):
     """Stat-only fingerprint of a CLI binary resolved on PATH; changes when the binary is upgraded."""
     if not command:
@@ -51,12 +73,46 @@ def binary_fingerprint(command: str):
     found = shutil.which(command)
     if not found:
         return None
-    try:
-        real = os.path.realpath(found)
-        st = os.stat(real)
-    except OSError:
+    return _file_mark(found)
+
+
+def command_fingerprint(argv):
+    """Stat-only fingerprint of a Harness command argv: resolves the executable and, for script interpreters, the
+    target script file so custom ``--*-cmd`` binaries and wrapper scripts wake catalog refresh reliably."""
+    if not argv:
         return None
-    return real, st.st_mtime_ns, st.st_size
+    parts = [str(part) for part in ([argv] if isinstance(argv, (str, Path)) else argv) if str(part)]
+    if not parts:
+        return None
+    index = 0
+    if Path(parts[0]).name == "env":
+        index = 1
+        while index < len(parts) and (parts[index].startswith("-") or "=" in parts[index]):
+            index += 1
+        if index >= len(parts):
+            return None
+    exe = parts[index]
+    bin_fp = binary_fingerprint(exe)
+    if bin_fp is None:
+        candidate = os.path.expanduser(exe)
+        if (os.sep in candidate or (os.altsep and os.altsep in candidate)) and os.path.isfile(candidate):
+            bin_fp = _file_mark(candidate)
+    if bin_fp is None:
+        return None
+    if not (_is_interpreter(exe) or _is_interpreter(bin_fp[0])):
+        return bin_fp
+    for token in parts[index + 1:]:
+        if token in ("-c", "-m", "-e"):
+            break
+        if token.startswith("-"):
+            continue
+        candidate = os.path.expanduser(token)
+        if os.path.isfile(candidate):
+            script_fp = _file_mark(candidate)
+            if script_fp is not None:
+                return bin_fp, script_fp
+        break
+    return bin_fp
 
 
 def codex_home(root=None) -> Path:
@@ -77,12 +133,54 @@ def codex_cache_version(root=None) -> str:
 
 
 def codex_cache_fingerprint(root=None):
-    """Stat-only fingerprint of Codex's ``models_cache.json``."""
+    """Semantic fingerprint of Codex's ``models_cache.json`` (stat fast-path; ignores ``fetched_at`` churn)."""
+    path = codex_home(root) / "models_cache.json"
     try:
-        st = os.stat(codex_home(root) / "models_cache.json")
+        st = os.stat(path)
     except OSError:
         return None
-    return st.st_mtime_ns, st.st_size
+    stat_key = (st.st_mtime_ns, st.st_size)
+    cache_key = str(path)
+    with _CODEX_FP_LOCK:
+        hit = _CODEX_FP_CACHE.get(cache_key)
+        if hit is not None and hit[0] == stat_key:
+            return hit[1]
+    try:
+        data = read_json(path)
+    except (ValueError, OSError):
+        return ("raw", stat_key)
+    if not isinstance(data, dict):
+        return ("raw", stat_key)
+    ver = data.get("client_version")
+    client_version = ver.strip() if isinstance(ver, str) else ""
+    rows = data.get("models")
+    visible = []
+    if isinstance(rows, list):
+        for row in rows:
+            if not isinstance(row, dict) or row.get("visibility") != "list":
+                continue
+            slug = row.get("slug")
+            if not isinstance(slug, str) or not slug:
+                continue
+            raw_levels = row.get("supported_reasoning_levels")
+            levels = [
+                item["effort"]
+                for item in (raw_levels if isinstance(raw_levels, list) else ())
+                if isinstance(item, dict) and isinstance(item.get("effort"), str) and item["effort"]
+            ]
+            visible.append((
+                slug,
+                str(row.get("display_name") or ""),
+                str(row.get("default_reasoning_level") or ""),
+                levels,
+            ))
+    payload = json.dumps({"v": client_version, "m": visible}, ensure_ascii=False, separators=(",", ":"))
+    semantic = ("semantic", client_version, hashlib.sha256(payload.encode("utf-8")).hexdigest())
+    with _CODEX_FP_LOCK:
+        if len(_CODEX_FP_CACHE) >= 64:
+            _CODEX_FP_CACHE.clear()
+        _CODEX_FP_CACHE[cache_key] = (stat_key, semantic)
+    return semantic
 
 
 def model_catalog(root=None):

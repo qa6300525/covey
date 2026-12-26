@@ -1460,21 +1460,20 @@ class AntigravityBackend(BackendRuntime):
         return None
 
     def catalog_fingerprint(self, ctx):
-        """Stat-only fingerprint of the active native Antigravity login, account, CLI binary, refresh hint, and login-hold state."""
+        """Stat-only fingerprint of the active native Antigravity login, account, CLI command, refresh hint, and login-hold state."""
         if device_of(ctx):
             return None
-        from covey.core.model_settings import binary_fingerprint
+        from covey.core.model_settings import command_fingerprint
         base = native_env(self.environment(ctx))
         env, account = self._native_catalog_env(ctx, base)
         held_fp = self._login_held_fingerprint(ctx, base)
-        cmd = ctx.backend_cmd[0] if getattr(ctx, "backend_cmd", None) else "agy"
         hint_mtime = 0
         if getattr(ctx, "state_dir", None):
             try:
                 hint_mtime = (Path(ctx.state_dir) / "launch-models" / REFRESH_HINT_FILE).stat().st_mtime_ns
             except OSError:
                 hint_mtime = 0
-        return account, agy_home.auth_fingerprint(env), binary_fingerprint(cmd), hint_mtime, held_fp
+        return account, agy_home.auth_fingerprint(env), command_fingerprint(getattr(ctx, "backend_cmd", None) or ("agy",)), hint_mtime, held_fp
 
     def catalog_refresh_skip(self, ctx) -> bool:
         """Skip periodic background refresh while native agy is unsigned-in or all enabled accounts stay login-held
