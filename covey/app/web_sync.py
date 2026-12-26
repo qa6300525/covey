@@ -49,7 +49,15 @@ from covey.app import card_lanes, web_images, web_switch
 from covey.app.web_collect import Collector, Shared
 from covey.app.web_live import WebLive
 from covey.app.web_ops import Ops
-from covey.app.web_push_client import TIMEOUT, Client, Stuck, WebError, Worker
+from covey.app.web_push_client import (
+    INBOX_COOLDOWN_MAX_WAIT,
+    SHARED_COOLDOWN_MAX,
+    TIMEOUT,
+    Client,
+    Stuck,
+    WebError,
+    Worker,
+)
 from covey.cards import butler_panel as butler_panel_cards
 from covey.core import avatars, fast_json, queued_inputs, store, topic_pins, web_archive as core_web_archive, web_sync
 from covey.core.butler import butler_topic_id, enabled as butler_on, is_butler_root, is_butler_root_or_track
@@ -70,7 +78,7 @@ HOT_STUCK_SECONDS = 15
 # A step waiting on the page's answer (``posting``: /sync/upsert) is not stuck before its request could time out: left behind at
 # 15 s of a 20 s request, its POST still went out and the new thread sent the same batch again (T86 体检第 6 条, 31 times).
 POSTING = "posting"
-POST_STUCK_SECONDS = TIMEOUT + 5
+POST_STUCK_SECONDS = TIMEOUT + int(SHARED_COOLDOWN_MAX) + 5
 HOT_WAIT = 5.0  # Seconds a quick look waits for a store's lock (core/store.py bounded) before it gives its step up: another thread's scan may be stuck.
 HOT_GAP = 0.25  # The least time between two quick looks, however often this process writes a record.
 HOT_PUSH_SECONDS = 0.5  # Faster quick-look cadence while any topic/subagent is actively running.
@@ -372,6 +380,7 @@ class WebSync:
         self._lane_inbox_pool: _LanePool | None = None  # Per-topic sharded pool (strict FIFO per lane, parallel across topics).
         self.down = {}  # thread name -> failures in a row.
         self.down_logged = {}  # thread name -> whether the active failure streak logged an explicit failed line.
+        self.push_retries_skipped = 0  # Inline _post_upsert retries skipped during shared congestion bursts.
         self.images_wait, self.images_down = 0.0, 0  # push_images: no sending before this time; failures in a row.
         self.live = WebLive(
             runtime, env, self.client, self.shared, self._next_sync_seq,
@@ -424,9 +433,59 @@ class WebSync:
             except Exception as exc:  # noqa: BLE001 - never break drain loop
                 self.runtime.log(f"queued inputs drain failed: {type(exc).__name__}")
 
+    def _client_congested(self) -> bool:
+        """Whether ``self.client`` is currently inside a shared cooldown window or failure burst."""
+        checker = getattr(self.client, "is_congested", None)
+        if callable(checker):
+            try:
+                val = checker()
+                if isinstance(val, bool):
+                    return val
+            except Exception:  # noqa: BLE001
+                return False
+        return False
+
+    def _client_in_burst(self) -> bool:
+        """Whether ``self.client`` has accumulated a multi-failure 429/transport/5xx burst."""
+        checker = getattr(self.client, "in_burst", None)
+        if callable(checker):
+            try:
+                val = checker()
+                if isinstance(val, bool):
+                    return val
+            except Exception:  # noqa: BLE001
+                return False
+        return False
+
+    def _client_cooldown_remaining(self) -> float:
+        """Remaining seconds in ``self.client``'s shared cooldown window (capped at SHARED_COOLDOWN_MAX)."""
+        getter = getattr(self.client, "cooldown_remaining", None)
+        if callable(getter):
+            try:
+                val = getter()
+                if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0.0:
+                    return min(float(val), float(SHARED_COOLDOWN_MAX))
+            except Exception:  # noqa: BLE001
+                return 0.0
+        return 0.0
+
+    def _inbox_cooldown_wait(self) -> float:
+        """Bounded wait (s) for GET /sync/inbox when Client reports shared 429/timeout congestion."""
+        getter = getattr(self.client, "inbox_cooldown_remaining", None)
+        if callable(getter):
+            try:
+                val = getter()
+                if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0.0:
+                    return min(float(val), float(INBOX_COOLDOWN_MAX_WAIT))
+            except Exception:  # noqa: BLE001
+                return 0.0
+        return 0.0
+
     def inbox_pause(self) -> float:
-        """Seconds between two asks of the inbox: none after one the page held (it waits for the next operation itself), else poll_seconds."""
-        return 0 if self.inbox_waited else self.client.known("poll_seconds", web_sync.POLL_SECONDS)
+        """Seconds between two asks of the inbox: none after one the page held (it waits for the next operation itself), else poll_seconds.
+        During shared 429/timeout congestion, pace long-polls within INBOX_COOLDOWN_MAX_WAIT."""
+        base = 0.0 if self.inbox_waited else float(self.client.known("poll_seconds", web_sync.POLL_SECONDS))
+        return max(base, self._inbox_cooldown_wait())
 
     def run_push(self) -> None:
         """The quick looks' thread: every push_seconds, and at once (HOT_GAP apart at most) when this process wrote a job or a question."""
@@ -496,6 +555,8 @@ class WebSync:
                 if label in PUSH_TRANSIENT_LOG_LABELS:
                     self.transient_log.flush()
                 wait = 0 if again and got else seconds()
+                if label == "inbox" and wait == 0:
+                    wait = self._inbox_cooldown_wait()
             except Stuck:
                 left = [each for each in (*left, worker) if each.thread.is_alive()]
                 at = f", at: {where() or 'its end'}" if where is not None else ""
@@ -523,6 +584,9 @@ class WebSync:
                         wait = min(float(MAX_BACKOFF), max(float(wait), float(exc.retry_after)))
                     else:
                         wait = min(float(MAX_BACKOFF), max(float(wait), random.uniform(1.0, 2.5)))
+                shared_rem = self._inbox_cooldown_wait() if label == "inbox" else self._client_cooldown_remaining()
+                if shared_rem > 0.0:
+                    wait = min(float(MAX_BACKOFF), max(float(wait), shared_rem))
             if wake is None or backing:
                 if self.runtime.shutdown.wait(wait):
                     break
@@ -553,17 +617,26 @@ class WebSync:
 
     def _post_upsert(self, body: dict, *, on_retry=None) -> dict:
         """POST /sync/upsert with at most one jittered fast retry on transient network/5xx or short 429 errors.
+        Skips inline 2x retry amplification during shared congestion bursts so callers defer to outer loop backoff.
         Strictly for idempotent push upserts; /sync/inbox and non-idempotent write ops never use this (Rule 1)."""
+        congested_before = self._client_congested()
         try:
             return self.client.request("POST", "/sync/upsert", body)
         except WebError as exc:
+            if congested_before:
+                self.push_retries_skipped += 1
+                raise
             if is_transient_push_error(exc):
                 delay = self._push_retry_delay()
             elif exc.status == 429:
                 delay = self._push_429_retry_delay(exc)
                 if delay is None:
+                    self.push_retries_skipped += 1
                     raise
             else:
+                raise
+            if self._client_in_burst() or self._client_cooldown_remaining() > PUSH_429_INLINE_MAX_WAIT:
+                self.push_retries_skipped += 1
                 raise
             if self.runtime.shutdown.wait(delay):
                 raise
@@ -1703,6 +1776,9 @@ class WebSync:
             chunk = retry[offset:offset + 100]
             self.client.request("POST", "/sync/ack", {"results": chunk})
             ledger.acked([each["op_id"] for each in chunk])
+        cooldown_wait = self._inbox_cooldown_wait()
+        if cooldown_wait > 0.0 and self.runtime.shutdown.wait(cooldown_wait):
+            return 0
         inbox_path = f"/sync/inbox?after={after}&limit=100"
         if after > 0:
             inbox_path += "&lookback=1"
