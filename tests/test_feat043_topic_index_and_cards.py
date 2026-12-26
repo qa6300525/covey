@@ -16,7 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from covey.app import butler_tools, butler_topics, collab_checks, proxy_topics, question_display, runner_ipc, topic_links
+from covey.app import butler_asks, butler_tools, butler_topics, collab_checks, proxy_topics, question_display, runner_ipc, topic_links
 from covey.cards.question_cards import SET_ASIDE, SET_ASIDE_KIND, SKIP_ALL_KIND
 from covey.core import butler, topics as core_topics
 from covey.core.jobs import upsert_job_record
@@ -88,6 +88,9 @@ class TopicNumberIndexAndLinksTest(unittest.TestCase):
         ):
             self.assertEqual(butler_topics.numbered_topic(self.state, CHAT, 404), "a" * 32)
             self.assertEqual(butler_topics.numbered_topic(self.state, CHAT, 99999), "")
+            self.assertEqual(butler_asks._numbered_topic(self.state, CHAT, 404), "a" * 32)
+            self.assertEqual(butler_asks._numbered_topic(self.state, "", 404), "a" * 32)
+            self.assertEqual(butler_asks._numbered_topic(self.state, CHAT, 99999), "")
             self.assertIsNone(core_topics.find_topic_by_number(self.state, "T99999"))
             tid, recs = butler_tools.resolve(env, CHAT, "T404")
             self.assertEqual(tid, "a" * 32)
@@ -367,9 +370,8 @@ class TopicNumberScanAstGuardTest(unittest.TestCase):
         self.assertTrue(_is_topic_number_scan(bad_idx))
         self.assertFalse(_is_topic_number_scan(benign))
 
-        # core/topics.py owns the unified cache.
-        # app/butler_asks.py:_numbered_topic is outside W2-D's exclusive whitelist and tracked for the integration batch.
-        allowed = {"core/topics.py", "app/butler_asks.py"}
+        # core/topics.py owns the unified cache; no other module under covey/ may privately scan for topic_number.
+        allowed = {"core/topics.py"}
         offenders = []
         for path in sorted(PACKAGE.rglob("*.py")):
             rel = str(path.relative_to(PACKAGE))

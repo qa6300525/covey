@@ -48,7 +48,7 @@ from covey.core.jobs import context_for_job, find_job_record, job_field
 from covey.core.locks import resource_lock, topic_lock
 from covey.core.state import epoch_seconds, read_object, write_json
 from covey.core.text import cut
-from covey.core.topics import load_topic, remember_topic_message, topic_file, topic_files, topic_label
+from covey.core.topics import load_topic, remember_topic_message, topic_file, topic_label, topic_number_index
 from covey.core.web_sync import PREFIX as WEB_PREFIX
 
 FIELD = "ask_butler"
@@ -342,14 +342,13 @@ def butler_prompt(text, label, whole="", items=(), background="", back=False) ->
 
 
 def _numbered_topic(state: Path, chat: str, number: int) -> str:
-    """Read-only lookup of T<number> in ``chat`` via topic files without importing butler_topics."""
-    for path in topic_files(state):
-        data = read_object(path)
-        if data.get("topic_number") == number and (not chat or str(data.get("chat_id") or "") == chat):
-            tid = str(data.get("topic_id") or path.parent.name)
-            if tid:
-                return tid
-    return ""
+    """Read-only lookup of T<number> in ``chat`` via the shared incremental T-number index."""
+    index = topic_number_index(state)
+    target_chat = str(chat or "")
+    if target_chat:
+        return index.by_chat_num.get((target_chat, int(number)), "")
+    found = index.by_num.get(int(number))
+    return found[0] if found else ""
 
 
 def _resolve_target_token(state: Path, chat: str, token: str) -> str:

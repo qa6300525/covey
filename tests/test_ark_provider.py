@@ -96,7 +96,7 @@ class ArkConfigAndCompatTests(_ArkBaseTestCase):
         self.assertFalse(ark.enabled())
         self.assertIsNone(gateways.named("ark"))
         self.assertEqual(codex_bridge.DEFAULT_MODEL, "gpt-6-astra")
-        self.assertEqual(CLAUDE_DEFAULT, "claude-fable-5")
+        self.assertEqual(CLAUDE_DEFAULT, "opus")
         self.assertIn("doubao/", RETIRED_PREFIXES)
         self.assertEqual(retired_provider("doubao/seed-2.1"), "豆包")
         self.assertEqual(retired_provider("ark/doubao-seed-2.1-pro"), "")
