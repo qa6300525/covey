@@ -38,14 +38,14 @@ from covey.core import butler_requests, butler, butler_settings, devices, princi
 from covey.core.checkpoint import (checkpoint_delivery, checkpoint_steps, current_step, read_checkpoint,
                                             step_words)
 from covey.core.collab import is_channel
-from covey.core.jobs import job_path, jobs_dir, read_job_record, topic_job_records
-from covey.core.store import directory_store, one_scan
+from covey.core.jobs import job_path, read_job_record, topic_job_records
+from covey.core.store import one_scan
 from covey.core.locks import resource_lock
 from covey.core.metrics import step_age
 from covey.core.loops import every
 from covey.core.state import epoch_seconds, read_object, write_json
 from covey.core.statuses import RUNNING
-from covey.core.topics import retired_topic, topic_file, topic_title
+from covey.core.topics import retired_topic, topic_file, topic_number_index, topic_title
 from covey.core.text import cut, last_line, stamp
 from covey.core.workspaces import config_path
 
@@ -264,11 +264,18 @@ def resolve(env, chat, ref):
     match = re.fullmatch(r"[Tt]?(\d+)", ref)
     if match:
         wanted = int(match.group(1))
-        ids = directory_store(jobs_dir(env.state_dir)).values('topic_id', chat_id=chat)
-        ref = next((topic for topic in sorted(t for t in ids if isinstance(t, str))
-                    if not butler.is_butler_topic(topic, chat) and not is_channel(topic) and number(env, topic) == wanted), '')
-        if not ref:
-            raise ValueError(f"主人的私聊里没有话题 T{wanted}")
+        # Resolve T-numbers via the shared incremental index + single-topic job lookup instead of loading every topic in chat.
+        index = topic_number_index(env.state_dir)
+        tid = index.by_chat_num.get((str(chat or ""), wanted), "")
+        if not tid:
+            legacy = index.by_chat_num.get(("", wanted), "")
+            if legacy and topic_data(env, legacy).get("topic_number") == wanted:
+                tid = legacy
+        if tid and not butler.is_butler_topic(tid, chat) and not is_channel(tid):
+            records = topic_job_records(env.state_dir, tid, chat_id=chat)
+            if records:
+                return tid, sorted(records, key=job_number)
+        raise ValueError(f"主人的私聊里没有话题 T{wanted}")
     if ref and not butler.is_butler_topic(ref, chat) and not is_channel(ref):
         records = topic_job_records(env.state_dir, ref, chat_id=chat)
         if records or (re.fullmatch("[0-9a-f]{16,128}", ref) and topic_data(env, ref).get("chat_id") == chat):

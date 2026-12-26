@@ -16,7 +16,9 @@ relay's call it (app/butler_reply.py, app/butler_relay.py).
 """
 from __future__ import annotations
 
+import json
 import logging
+import os
 import re
 import threading
 import time
@@ -27,6 +29,7 @@ from urllib.parse import quote
 from covey.core.jobs import topic_job_records
 from covey.core.locks import resource_lock
 from covey.core.state import read_object, write_json
+from covey.core.topics import retry_transient, topic_number_index
 
 LINKS = "topic-links.json"
 THREAD = "https://applink.feishu.cn/client/thread/open?open_chat_id={chat}&open_thread_id={thread}"
@@ -40,7 +43,17 @@ BUDGET = 5.0  # Seconds one text may spend reading messages (in parallel).
 # underscore beside it makes it part of another word.
 _NUMBER = re.compile(r"(?<![A-Za-z0-9_\[/#])(\*\*)?T(\d{2,6})(\*\*)?(?![A-Za-z0-9_\]])(?!\**[·・.\-][0-9A-Za-z])")
 _CODE = re.compile(r"```.*?```|`[^`\n]*`|\[[^\]\n]*\]\([^)\n]*\)", re.S)
-_index_cache: dict = {}
+_INDEX_LOCK = threading.Lock()
+_INDEX_CACHE_MAX = 128
+_ACTIVE_CACHE_MAX = 8192
+_index_had_entries = False
+_index_cache: OrderedDict = OrderedDict()
+_active_cache: OrderedDict[tuple[str, str], tuple[float, bool]] = OrderedDict()
+_ACTIVE_TTL = 600.0
+_LINKS_LOCK = threading.Lock()
+_LINKS_CACHE_MAX = 16
+# str(topic-links.json) -> ((ino, mtime_ns, size), parsed_dict)
+_LINKS_CACHE: OrderedDict[str, tuple[tuple[int, int, int], dict]] = OrderedDict()
 _MISS_TTL = 300
 _MISS_LIMIT = 2048
 _misses: OrderedDict[tuple, float] = OrderedDict()
@@ -62,9 +75,51 @@ def _path(state_dir) -> Path:
     return Path(state_dir) / LINKS
 
 
+def _read_links_data(state_dir) -> dict:
+    """Read ``topic-links.json`` backed by a multi-process safe ``(ino, mtime_ns, size)`` memory cache."""
+    path = _path(state_dir)
+    key = str(path)
+    try:
+        st = retry_transient(lambda: os.stat(path))
+    except OSError:
+        with _LINKS_LOCK:
+            _LINKS_CACHE.pop(key, None)
+        return {}
+    stamp = (st.st_ino, st.st_mtime_ns, st.st_size)
+    with _LINKS_LOCK:
+        cached = _LINKS_CACHE.get(key)
+        if cached is not None and cached[0] == stamp:
+            _LINKS_CACHE.move_to_end(key)
+            return cached[1]
+
+    def _read_raw() -> tuple[tuple[int, int, int], bytes]:
+        with open(path, "rb") as handle:
+            fst = os.fstat(handle.fileno())
+            return (fst.st_ino, fst.st_mtime_ns, fst.st_size), handle.read()
+
+    try:
+        disk_stamp, raw = retry_transient(_read_raw, retry_enoent=True)
+        parsed = json.loads(raw)
+    except (OSError, ValueError):
+        with _LINKS_LOCK:
+            _LINKS_CACHE.pop(key, None)
+        return {}
+    if not isinstance(parsed, dict):
+        with _LINKS_LOCK:
+            _LINKS_CACHE.pop(key, None)
+        return {}
+    with _LINKS_LOCK:
+        _LINKS_CACHE[key] = (disk_stamp, parsed)
+        _LINKS_CACHE.move_to_end(key)
+        while len(_LINKS_CACHE) > _LINKS_CACHE_MAX:
+            _LINKS_CACHE.popitem(last=False)
+    return parsed
+
+
 def _save(state_dir, topic_id, message_id, where) -> None:
     """Keep what reading ``message_id`` of ``topic_id`` said: its topic's ``messages``, the newest KEPT."""
     path = _path(state_dir)
+    key = str(path)
     with resource_lock("record", path.absolute()):
         data = read_object(path)
         entry = data.get(topic_id) if isinstance(data.get(topic_id), dict) else {}
@@ -73,6 +128,19 @@ def _save(state_dir, topic_id, message_id, where) -> None:
         newest = sorted(messages, key=lambda mid: float((messages[mid] or {}).get("at") or 0), reverse=True)[:KEPT]
         data[topic_id] = {**entry, "messages": {mid: messages[mid] for mid in newest}}
         write_json(path, data, ensure_ascii=False, indent=1)
+        try:
+            st = retry_transient(lambda: os.stat(path), retry_enoent=True)
+            stamp = (st.st_ino, st.st_mtime_ns, st.st_size)
+        except OSError:
+            stamp = None
+        with _LINKS_LOCK:
+            if stamp is not None:
+                _LINKS_CACHE[key] = (stamp, data)
+                _LINKS_CACHE.move_to_end(key)
+                while len(_LINKS_CACHE) > _LINKS_CACHE_MAX:
+                    _LINKS_CACHE.popitem(last=False)
+            else:
+                _LINKS_CACHE.pop(key, None)
 
 
 RECENT = 14 * 86400  # Only topics active this recently link: an old "T13" in a text is more often another bot's.
@@ -88,26 +156,53 @@ def _active(folder, now) -> bool:
     return False
 
 
+def _is_active_cached(base: Path, tid: str, now: float) -> bool:
+    """Cached ``_active`` check keyed per topic so adding one topic does not re-stat thousands of existing topics."""
+    ckey = (str(base), tid)
+    with _INDEX_LOCK:
+        cached = _active_cache.get(ckey)
+        if cached is not None and (now - cached[0]) < _ACTIVE_TTL:
+            _active_cache.move_to_end(ckey)
+            return cached[1]
+    alive = _active(base / tid, now)
+    with _INDEX_LOCK:
+        _active_cache[ckey] = (now, alive)
+        _active_cache.move_to_end(ckey)
+        while len(_active_cache) > _ACTIVE_CACHE_MAX:
+            _active_cache.popitem(last=False)
+    return alive
+
+
 def topic_numbers(state_dir, chat_id) -> dict:
-    """{T number: topic id} of ``chat_id``'s topics active within RECENT (``_active``), read again when a topic is
-    added (the topics directory's mtime changes) or an hour on. A butler answer quotes other bots' topics too
-    (another bot's "T13" must not link to this chat's month-old T13)."""
+    """{T number: topic id} of ``chat_id``'s topics active within RECENT (``_active``), backed by the shared
+    incremental T-number index so adding a topic never re-reads all existing topic records."""
+    global _index_had_entries
     base = Path(state_dir) / "topics"
     try:
-        stamp = base.stat().st_mtime
+        stamp = retry_transient(lambda: base.stat()).st_mtime
     except OSError:
         return {}
     key, now = (str(base), str(chat_id)), time.time()
-    cached = _index_cache.get(key)
-    if cached and cached[0] == stamp and now - cached[2] < 3600:
-        return cached[1]
+    with _INDEX_LOCK:
+        if _index_had_entries and not _index_cache:
+            _active_cache.clear()
+            _index_had_entries = False
+        cached = _index_cache.get(key)
+        if cached and cached[0] == stamp and now - cached[2] < 3600:
+            _index_cache.move_to_end(key)
+            return cached[1]
+    index = topic_number_index(state_dir)
     numbers = {}
-    for path in base.glob("*/topic.json"):
-        data = read_object(path)
-        if (data.get("chat_id") == chat_id and isinstance(data.get("topic_number"), int)
-                and _active(path.parent, now)):
-            numbers[data["topic_number"]] = path.parent.name
-    _index_cache[key] = (stamp, numbers, now)
+    target_chat = str(chat_id)
+    for tid, (num, tchat, _proxy) in index.entries.items():
+        if tchat == target_chat and _is_active_cached(base, tid, now):
+            numbers[num] = tid
+    with _INDEX_LOCK:
+        _index_cache[key] = (stamp, numbers, now)
+        _index_cache.move_to_end(key)
+        _index_had_entries = True
+        while len(_index_cache) > _INDEX_CACHE_MAX:
+            _index_cache.popitem(last=False)
     return numbers
 
 
@@ -134,12 +229,12 @@ def _where(state_dir, topic_id, message_id, profile, fetch) -> dict:
     be read. An older entry (one message a topic, no thread_position) still answers for its message."""
     if not str(message_id).startswith("om_"):
         return {}
-    entry = read_object(_path(state_dir)).get(topic_id) or {}
+    entry = _read_links_data(state_dir).get(topic_id) or {}
     known = (entry.get("messages") or {}).get(message_id) if isinstance(entry.get("messages"), dict) else None
     if known is None and entry.get("message_id") == message_id:
         known = entry
     if known and (known.get("thread_id") or known.get("position")):
-        return known
+        return dict(known)
     key = (str(state_dir), profile, message_id)
     with _miss_lock:
         if _misses.get(key, 0) > time.monotonic():
@@ -219,33 +314,70 @@ def link_for(state_dir, topic_id, *, card="", profile=None, fetch=None) -> str:
     return message_link(chat, root["position"]) if root.get("position") else ""
 
 
-def linkify(text, state_dir, chat_id, *, profile=None, fetch=None, skip=(), cards=None) -> str:
-    """``text`` (card Markdown) with each T number of a topic in ``chat_id`` as a link to it, outside code and
-    links already there; ``skip``: topic ids left plain (the card's own topic); ``cards``: {topic id: the card its
-    T number opens} (a relay's own turn), any other opens at its topic's newest card (``link_for``). The messages of up to FETCHES topics
-    are read at once, in parallel, for at most BUDGET seconds (a status list of eleven T numbers added six seconds
-    one by one)."""
-    if not text or "T" not in text:
-        return text
+def _split_code_parts(text: str) -> list[tuple[bool, str]]:
+    parts, last = [], 0
+    for code in _CODE.finditer(text):
+        parts.append((False, text[last:code.start()]))
+        parts.append((True, code.group(0)))
+        last = code.end()
+    parts.append((False, text[last:]))
+    return parts
+
+
+def _resolve_candidate_numbers(state_dir, chat_id: str, nums: set[int]) -> dict[int, str]:
+    """Resolve only the candidate T numbers mentioned in text to active topic ids without stat-scanning every topic."""
+    if not nums:
+        return {}
+    base = Path(state_dir) / "topics"
+    target_chat = str(chat_id or "")
+    index = topic_number_index(state_dir)
+    now = time.time()
+    resolved: dict[int, str] = {}
+    for num in nums:
+        tid = index.by_chat_num.get((target_chat, num), "")
+        if tid and _active(base / tid, now):
+            resolved[num] = tid
+    return resolved
+
+
+def linkify_many(texts, state_dir, chat_id, *, profile=None, fetch=None, skip=(), cards=None) -> list[str]:
+    """Batch version of ``linkify`` across multiple Markdown strings on the same card: resolves candidate T numbers
+    and fetches missing message links once across all texts instead of repeating the fetch budget per field."""
+    raw_texts = list(texts)
+    if not raw_texts:
+        return []
     try:
-        numbers = topic_numbers(state_dir, chat_id)
-        parts, last = [], 0
-        for code in _CODE.finditer(text):
-            parts.append((False, text[last:code.start()]))
-            parts.append((True, code.group(0)))
-            last = code.end()
-        parts.append((False, text[last:]))
-        wanted = []
-        for is_code, part in parts:
-            if is_code:
+        parsed: list[list[tuple[bool, str]] | None] = []
+        candidate_nums: set[int] = set()
+        for text in raw_texts:
+            if not text or "T" not in text:
+                parsed.append(None)
                 continue
-            for match in _NUMBER.finditer(part):
-                topic = numbers.get(int(match.group(2)))
-                if topic and topic not in skip and topic not in wanted:
-                    wanted.append(topic)
+            parts = _split_code_parts(text)
+            parsed.append(parts)
+            for is_code, part in parts:
+                if not is_code:
+                    for match in _NUMBER.finditer(part):
+                        candidate_nums.add(int(match.group(2)))
+        if not candidate_nums:
+            return raw_texts
+        numbers = _resolve_candidate_numbers(state_dir, chat_id, candidate_nums)
+        if not numbers:
+            return raw_texts
+        wanted: list[str] = []
+        for parts in parsed:
+            if not parts:
+                continue
+            for is_code, part in parts:
+                if is_code:
+                    continue
+                for match in _NUMBER.finditer(part):
+                    topic = numbers.get(int(match.group(2)))
+                    if topic and topic not in skip and topic not in wanted:
+                        wanted.append(topic)
         wanted = wanted[:FETCHES]
         if not wanted:
-            return text
+            return raw_texts
         links = _links(state_dir, wanted, profile, fetch, cards or {})
 
         def replace(match):
@@ -257,9 +389,23 @@ def linkify(text, state_dir, chat_id, *, profile=None, fetch=None, skip=(), card
                 return f"[**{label}**]({url})"
             return f"{match.group(1) or ''}[{label}]({url}){match.group(3) or ''}"
 
-        return "".join(part if is_code else _NUMBER.sub(replace, part) for is_code, part in parts)
-    except (OSError, ValueError):  # a card without links rather than no card
+        return [
+            raw if parts is None else "".join(part if is_code else _NUMBER.sub(replace, part) for is_code, part in parts)
+            for raw, parts in zip(raw_texts, parsed)
+        ]
+    except Exception:  # noqa: BLE001 - a card without links rather than no card
+        return raw_texts
+
+
+def linkify(text, state_dir, chat_id, *, profile=None, fetch=None, skip=(), cards=None) -> str:
+    """``text`` (card Markdown) with each T number of a topic in ``chat_id`` as a link to it, outside code and
+    links already there; ``skip``: topic ids left plain (the card's own topic); ``cards``: {topic id: the card its
+    T number opens} (a relay's own turn), any other opens at its topic's newest card (``link_for``). The messages of up to FETCHES topics
+    are read at once, in parallel, for at most BUDGET seconds (a status list of eleven T numbers added six seconds
+    one by one)."""
+    if not text or "T" not in text:
         return text
+    return linkify_many((text,), state_dir, chat_id, profile=profile, fetch=fetch, skip=skip, cards=cards)[0]
 
 
 def links_for(state_dir, topics, *, cards=None, profile=None, fetch=None) -> dict:

@@ -15,6 +15,7 @@ upload's end and a 重新上传 repaint it whole (``repaint_copy``, app/artifact
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import dataclasses
 import json
 import time
@@ -112,6 +113,52 @@ def question_card_lock(path):
     """Orders the publishing and repainting of one question's card, in this process. It is held
     across the Feishu call; the cross-process record lock is taken inside it only to read and write."""
     return resource_lock('question-card', str(Path(path).absolute()))
+
+
+_STATUS_RANK = {
+    "pending": 0,
+    "submitting": 1,
+    "uncertain": 2,
+    SET_ASIDE: 2,
+    "answered": 3,
+    "cancelled": 4,
+    "superseded": 4,
+}
+_DELIVERY_RANK = {
+    "": 0,
+    "awaiting_ack": 1,
+    "queued": 2,
+    "running": 3,
+    "waiting_user": 3,
+    "done": 4,
+    "failed": 4,
+    "cancelled": 4,
+    "interrupted": 4,
+    "delivered": 4,
+}
+
+
+def _disk_record_newer(record: Mapping, disk: Mapping) -> bool:
+    """Return True when the lock-free disk question record has advanced past ``record``."""
+    if not disk or (record.get("token") and disk.get("token") and disk.get("token") != record.get("token")):
+        return False
+    rec_rev, disk_rev = record.get("revision"), disk.get("revision")
+    if (isinstance(rec_rev, int) and not isinstance(rec_rev, bool)
+            and isinstance(disk_rev, int) and not isinstance(disk_rev, bool)):
+        if disk_rev != rec_rev:
+            return disk_rev > rec_rev
+    rec_rank = _STATUS_RANK.get(str(record.get("status") or ""), -1)
+    disk_rank = _STATUS_RANK.get(str(disk.get("status") or ""), -1)
+    if disk_rank != rec_rank:
+        return disk_rank > rec_rank
+    if disk.get("status") == "answered":
+        rec_deliv = _DELIVERY_RANK.get(str(record.get("delivery_state") or ""), -1)
+        disk_deliv = _DELIVERY_RANK.get(str(disk.get("delivery_state") or ""), -1)
+        if disk_deliv != rec_deliv:
+            return disk_deliv > rec_deliv
+        if disk.get("continuation_job_id") and not record.get("continuation_job_id"):
+            return True
+    return False
 
 
 class QuestionDisplay:
@@ -321,13 +368,26 @@ class QuestionDisplay:
         apart = len(text.encode("utf-8")) > MIRROR_OUTPUT_BYTES
         with question_card_lock(path):
             files, drawn = self.copy_files(ctx, record)
+            fit = None
             if text and not apart:
                 # The copy with the output on it past a card's room: the output goes apart first, before compacting.
                 fit = top_fit(ctx, {**record, "mirror_output": text, **({"mirror_ask": ask} if ask else {})}, files)
                 apart = not (fit.whole and fits(fit.card, cardkit=True))
-            current = update_question(path, lambda r: None if r.get("mirror_state") else
-                                      {**r, "mirror_state": "creating", "mirror_output": "" if apart else text,
-                                       **({"mirror_ask": ask} if ask else {})})
+            before_unchanged = False
+
+            def _mark_creating(r):
+                nonlocal before_unchanged
+                if r.get("mirror_state"):
+                    return None
+                before_unchanged = (
+                    r.get("revision") == record.get("revision")
+                    and r.get("status") == record.get("status")
+                    and bool(r.get("display_pending")) == bool(record.get("display_pending"))
+                )
+                return {**r, "mirror_state": "creating", "mirror_output": "" if apart else text,
+                        **({"mirror_ask": ask} if ask else {})}
+
+            current = update_question(path, _mark_creating)
             if current is None:
                 return ""
             top = dataclasses.replace(ctx, reply_to_message_id=reply_to)
@@ -347,8 +407,12 @@ class QuestionDisplay:
 
             about = CardAbout(QUESTION_COPY, quiet=quiet, where=lambda: answer_where(
                 ctx, record, copy=True, link=lambda words: self.linked(ctx, chat, words)))
+            if before_unchanged and not apart and fit is not None:
+                card = fit.card
+            else:
+                card = top_card(ctx, current, files)
             try:
-                self.messenger.publish_card(top, chat, "question-top-" + token, top_card(ctx, current, files),
+                self.messenger.publish_card(top, chat, "question-top-" + token, card,
                                             on_sent=remember, voice=self.voice, about=about)
             except Exception as exc:  # noqa: BLE001 - as unconfirmed: never sent again
                 self.runtime.log(f"question top-level copy failed token={token[:10]}: {type(exc).__name__}")
@@ -399,17 +463,31 @@ class QuestionDisplay:
         if not mid:
             return False
         path = ctx.state_dir / "browse-cards" / (self.voice.safe_key(mid) + ".json")
+        qpath = ctx.state_dir / "questions" / (str(record.get("token") or "") + ".json")
         files = drawn = None
+        active = record
         try:
+            # Build initial card outside the cross-process card lock so heavy lookups never block card writes.
+            files, drawn = self.copy_files(ctx, active)
+            card = top_card(ctx, active, files)
             with resource_lock("card", record.get("mirror_card_id") or mid):
-                # Read under the card's lock: a repaint racing the upload's end (repaint_copy) goes first or waits,
-                # so the last write shows the ledger as it ends, never 上传中 after the links.
-                files, drawn = self.copy_files(ctx, record)
+                # Lock-free disk re-read prevents a slower cross-process repaint from overwriting a newer revision.
+                disk = read_object(qpath) if record.get("token") else {}
+                record_changed = _disk_record_newer(active, disk)
+                if record_changed:
+                    if OTHERS in active and disk.get("status") in ("answered", SET_ASIDE) and disk.get("response_kind") != "feedback":
+                        disk = {**disk, OTHERS: active[OTHERS]}
+                    active = disk
+                # Re-check upload ledger under the card lock: a repaint racing upload completion still draws the final state.
+                latest_files, latest_drawn = self.copy_files(ctx, active)
+                if record_changed or latest_drawn != drawn or latest_files != files:
+                    files, drawn = latest_files, latest_drawn
+                    card = top_card(ctx, active, files)
                 saved = json.loads(path.read_text())
                 if saved.get("question_token") != record.get("token"):
                     raise ValueError("问题卡片归属不一致")
                 sequence = reserve(file_card(path, saved))
-                result = self.messenger.put_card(ctx.profile, saved["card_id"], top_card(ctx, record, files),
+                result = self.messenger.put_card(ctx.profile, saved["card_id"], card,
                                                  sequence=sequence, key=f"question-top-{record['token']}-{sequence}")
             if result is None:
                 raise RuntimeError("顶层问题卡更新未确认")
@@ -417,7 +495,7 @@ class QuestionDisplay:
             self.runtime.log(f"question top-level copy repaint failed: {type(exc).__name__}: {exc}")
             return False
         if files is not None:
-            self.listed_copy(ctx, record, drawn, check=False)
+            self.listed_copy(ctx, active, drawn, check=False)
         return True
 
     def copy_card(self, ctx, record):
@@ -575,14 +653,23 @@ class QuestionDisplay:
     def paint_standalone(self, ctx, record):
         mid = record['question_message_id']
         path = ctx.state_dir / 'browse-cards' / (self.voice.safe_key(mid) + '.json')
+        qpath = ctx.state_dir / 'questions' / (str(record.get('token') or '') + '.json')
+        # Build the card outside the cross-process card lock so card construction never blocks sequence reservation/delivery.
+        card = standalone_card(ctx, record)
         with resource_lock('card', record['card_id']):
+            # Lock-free disk re-read prevents a slower cross-process repaint from overwriting a newer revision.
+            disk = read_object(qpath) if record.get('token') else {}
+            if _disk_record_newer(record, disk):
+                if OTHERS in record and disk.get('status') in ('answered', SET_ASIDE) and disk.get('response_kind') != 'feedback':
+                    disk = {**disk, OTHERS: record[OTHERS]}
+                card = standalone_card(ctx, disk)
             saved = json.loads(path.read_text())
             if (saved.get('card_id') != record['card_id'] or saved.get('topic_id') != ctx.topic_id
                     or saved.get('chat_id') != record['chat_id'] or saved.get('question_token') != record['token']):
                 raise ValueError('问题卡片归属不一致')
             # Reserve even a failed update's sequence: its network outcome may be unknown.
             sequence = reserve(file_card(path, saved))
-            result = self.messenger.put_card(ctx.profile, saved['card_id'], standalone_card(ctx, record), sequence=sequence,
+            result = self.messenger.put_card(ctx.profile, saved['card_id'], card, sequence=sequence,
                                              key=f"question-{record['token']}-{sequence}")
             if result is None:
                 raise RuntimeError('问题卡片更新未确认')
@@ -598,10 +685,12 @@ class QuestionDisplay:
                     or record.get('continuation_job_id') != job.job_id or record.get('delivery_state') == status):
                 return None
             return {**record, 'delivery_state': status}
-        with question_card_lock(path):
-            with resource_lock('question', path):
-                if not path.exists():
-                    return
-                record = update_question(path, moved_on, expected={'answered'})
-            if record:
-                self.questions.paint_question_state(ctx, record)
+        # Persist the continuation state transition under the short record lock first so card repaints never stall it.
+        with resource_lock('question', path):
+            if not path.exists():
+                return
+            record = update_question(path, moved_on, expected={'answered'})
+        if record:
+            with question_card_lock(path):
+                latest = read_object(path) or record
+                self.questions.paint_question_state(ctx, latest)

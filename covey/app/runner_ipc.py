@@ -30,6 +30,7 @@ from covey.core.trace import RESTART_NOTE
 # Bridge-side imports deferred via PEP 562 so task runners skip card_actions/launch_config/policy_guard at cold start.
 _LAZY_IMPORTS = {
     "BOT_ONLY": ("covey.app.card_actions", "BOT_ONLY"),
+    "CardNotice": ("covey.app.card_actions", "CardNotice"),
     "click_kind": ("covey.app.card_actions", "click_kind"),
     "SUBMIT_PREFIX": ("covey.cards.launch_config", "SUBMIT_PREFIX"),
     "requested": ("covey.app.policy_guard", "requested"),
@@ -323,6 +324,8 @@ def forward_answer(runtime, ctx, chat, token, fields, event_id) -> bool:
     if result.get("local"):
         return False  # The runner had no part in it yet: answer here.
     if not result.get("ok"):
+        if result.get("notice") is True:
+            raise _sym("CardNotice")(result.get("error") or "回答已提交")
         raise ValueError(result.get("error") or "回答未送达当前任务")
     return True
 
@@ -464,6 +467,7 @@ def take_inbox(gateway, app, job, ctx, directory: Path) -> None:
             gateway.runtime.log(f"runner inbox {kind} failed: {type(exc).__name__}")
             if kind in {"steer", "answer", SHOW_QUESTION}:
                 ack(directory, payload["id"], False, str(exc) if isinstance(exc, ValueError) else type(exc).__name__,
-                    refused=isinstance(exc, SteerRefused))
+                    refused=isinstance(exc, SteerRefused),
+                    **({"notice": True} if isinstance(exc, _sym("CardNotice")) else {}))
         finally:
             timing.end(flow)

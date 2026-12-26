@@ -58,7 +58,7 @@ from covey.core.state import read_object, write_json
 from covey.core.history_storage import append_history
 from covey.core.steer import SteerRefused, SteerUncertain
 from covey.core.topics import (claim_area_root, load_topic, message_topic, read_topic, remember_topic_message,
-                               topic_label, retired_topic, topic_file, topic_files, topic_title, workspace_locked)
+                               topic_label, retired_topic, topic_file, topic_number_index, topic_title, workspace_locked)
 from covey.core.workspaces import (RUN_MODES, WorktreeConflictError, add_topic_worktree, load_config,
                                    plan_topic_worktree, remove_topic_worktree, resolve_worktree_base, topic_context,
                                    touch_workspace, worktree_branch_exists)
@@ -285,24 +285,9 @@ def find_topic(env, chat, name):
     return found if isinstance(found, str) else found[1]
 
 
-_numbered = {}  # (state dir, chat, T number) -> topic id: a topic's number never changes once given (numbered_topic).
-
-
 def numbered_topic(state_dir, chat, number) -> str:
-    """The topic id of T``number`` in ``chat``, '' when there is none. One look at every topic.json fills the index for all
-    of them (T1037: a lead's project_checklist naming 43 topics read the 1100 topic.json files once a topic, 836 s on the
-    network disk, while every other call to the Bridge's tools waited); a later name is one read of its topic.json, to
-    make sure it is still that topic, and a number not in the index looks again (a new topic)."""
-    key = (str(state_dir), str(chat or ""), int(number))
-    known = _numbered.get(key)
-    if known and read_object(topic_file(Path(state_dir), known)).get("topic_number") == key[2]:
-        return known
-    for path in topic_files(state_dir):
-        data = read_object(path)
-        seen, topic = data.get("topic_number"), data.get("topic_id") or path.parent.name
-        if type(seen) is int and isinstance(topic, str) and topic:
-            _numbered[(key[0], str(data.get("chat_id") or ""), seen)] = topic
-    return _numbered.get(key, "")
+    """The topic id of T``number`` in ``chat``, '' when there is none, backed by the shared incremental T-number index."""
+    return topic_number_index(state_dir).by_chat_num.get((str(chat or ""), int(number)), "")
 
 
 def topic_ref(env, chat, name):

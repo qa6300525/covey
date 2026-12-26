@@ -266,6 +266,12 @@ MOVED_CARDS.update({(kind, "standing_"): "“以后这类按推荐走”已下�
     "bridge_question_standing", "bridge_standing_save", "bridge_standing_edit", "bridge_standing_cancel")})
 
 
+class CardNotice(ValueError):
+    """A click whose request is already satisfied or in progress (such as a repeat click on an already-submitted
+    question): app/app.py card_action_failed replies with its message directly instead of prefixing "…未完成：".
+    Subclasses ValueError so non-card callers keep catching ValueError uniformly."""
+
+
 def moved_card_text(event) -> str:
     """The notice for a click on a card of a feature that was taken out, else ''."""
     kind, name = action_value(event).get("kind"), str(event.get("action_name") or "")
