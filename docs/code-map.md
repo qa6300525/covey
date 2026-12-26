@@ -217,6 +217,7 @@
 | `app/web_settings.py` | 网页工作台的设置页 (docs/web.md, COVEY_WEB=1 |
 | `app/web_switch.py` | 网页换配置 (docs/web.md, COVEY_WEB=1 |
 | `app/web_sync.py` | 网页工作台同步: pushes the state of the owner's projects, topics, turns and questions to the web page (网页应用) and … |
+| `app/web_terminal.py` | 内嵌直连 Web Terminal 网关与 PTY 生命周期 (COVEY_TERMINAL_LISTEN, default off) |
 | `app/web_turns.py` | What a turn tells the web page beside its words (docs/web.md, COVEY_WEB=1 |
 | `app/weekly_usage.py` | 本周用量: the bot menu's item answered with a card of the last WINDOW_DAYS days' tasks |
 | `app/welcome.py` | The welcome card: sent once per new deployment to the owner's private chat, its examples taken as his messages |
@@ -451,6 +452,7 @@
 | `core/web_ended.py` | Topics the owner ended (终结) on the web page's 看板: `<state>/web/ended.json` {chat: {topic: {at, job}}} |
 | `core/web_profile.py` | 代答's Feishu web login (its browser profile) |
 | `core/web_sync.py` | 网页工作台同步的数据: the config, the four kinds of items pushed to the web page, and the ledger of the operations … |
+| `core/web_terminal.py` | 内嵌直连 Web Terminal 配置与协议工具 |
 | `core/welcome.py` | The welcome card's record and a new deployment's first answer, as the Bridge and ./install read them |
 | `core/workspace_checks.py` | 仓库级验收命令配置（<state>/workspace-checks.json），按真实 Git 根路径匹配验收命令、超时与主干分支。 |
 | `core/workspaces.py` | Local allowlist and immutable topic workspace bindings |

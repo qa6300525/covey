@@ -2,7 +2,7 @@ import React, { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo
 import { createPortal } from 'react-dom';
 import { Link, Outlet, useLocation, useNavigate, useMatch } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
-import { Archive, ArchiveRestore, Bot, ChevronDown, ChevronRight, Compass, FolderOpen, LayoutDashboard, ListTree, Palette, PanelLeft, Pencil, Plus, Search, Settings, Share2, Sparkles } from 'lucide-react';
+import { Archive, ArchiveRestore, Bot, ChevronDown, ChevronRight, Compass, FolderOpen, LayoutDashboard, ListTree, Palette, PanelLeft, Pencil, Plus, Search, Settings, Share2, Sparkles, Terminal } from 'lucide-react';
 import { toast } from 'sonner';
 import { Skeleton } from '@/components/ui/skeleton';
 import type { SnapshotProject, SnapshotResponse, SnapshotTopic } from '@shared/api.interface';
@@ -18,6 +18,9 @@ import { RoleAvatar, TopicBadge } from './RoleAvatar';
 import { MarqueeTitle } from './MarqueeTitle';
 import { subscribeFilePreview } from './filePreview';
 import { QuotaOrb } from './QuotaOrb';
+import { TerminalHost } from './TerminalHost';
+import { terminalCapabilityOf } from './terminalLogic';
+import { openTerminal, useTerminalUi } from './terminalStore';
 
 // T379：按需懒加载 FilePreviewDrawer（阻断 vendor-markdown / Md 泄漏进首屏）与 SearchDialog（阻断 941 行 searchIndex 泄漏进首屏）
 const LazyFilePreviewDrawer = lazy(() => import('./FilePreviewDrawer').then((m) => ({ default: m.FilePreviewDrawer })));
@@ -755,6 +758,8 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
     [data.projects],
   );
   const launchData = settingsQuery.data?.data?.launch;
+  const termCap = terminalCapabilityOf(settingsQuery.data);
+  const termUi = useTerminalUi();
   const peerLaunchEntries = useMemo(
     () => peers.map((peer) => ({ peer, launch: peerSettingsMap?.[peer.url]?.data?.launch })),
     [peers, peerSettingsMap],
@@ -1141,6 +1146,26 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
               </span>
             ) : null}
           </Link>
+          {termCap ? (
+            <button
+              type="button"
+              className={`row a-nav${termUi.open ? ' on' : ''}`}
+              title="内嵌直连终端（直连本机，零过妙搭）"
+              data-testid="sidebar-terminal-btn"
+              onClick={() => {
+                if (drawer) setMenu(false);
+                openTerminal({ cwd: termUi.cwd || termCap.default_cwd });
+              }}
+            >
+              <Terminal className="ic" />
+              {mini ? null : (
+                <>
+                  <span className="t">终端</span>
+                  {termUi.connState === 'connected' ? <span className="r"><em className="a-badge run">已连</em></span> : null}
+                </>
+              )}
+            </button>
+          ) : null}
           {mini ? (
             <MiniTopics hotOnes={miniHotOnes} pins={pins} isOn={isOn} stoppedKeys={stoppedKeys} waitingKeys={waitingKeySet} />
           ) : (
@@ -1871,6 +1896,7 @@ const Shell: React.FC = () => {
       </div>
       <QuotaOrb />
       <FilePreviewHost />
+      <TerminalHost />
       <ProjectMoveConfirm />
       <Suspense fallback={null}>
         {searchOpen ? <SearchDialog onClose={() => setSearchOpen(false)} /> : null}

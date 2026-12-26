@@ -64,7 +64,7 @@ import { WAKE_FALLBACK_MS } from './workbench.wake.logic';
 import { collabOf, turnCollabOf } from '@shared/collab';
 import { arr, asRows, missingTable, nodeName, nodeStateName, num, obj, oneLine, str, unescapeHtml } from './workbench.util';
 import {
-  answeredReviewsOf, answersOf, asksOf, configOf, criteriaOf, deliveryOf, failureOf, gistOf, memoryUndoShape, ownerSendOf, progressOf, projectJoinShape, projectLaneShape, projectMoveShape, projectOpShape, projectPinShape, recoverShape, revisitCancelShape, revisitNowShape, revisitOf, sessionOf, stewardAppendShape, stewardOf, stuckLookShape, topicArchiveShape, topicPinShape,
+  answeredReviewsOf, answersOf, asksOf, configOf, criteriaOf, deliveryOf, failureOf, gistOf, memoryUndoShape, ownerSendOf, progressOf, projectJoinShape, projectLaneShape, projectMoveShape, projectOpShape, projectPinShape, recoverShape, revisitCancelShape, revisitNowShape, revisitOf, sessionOf, stewardAppendShape, stewardOf, stuckLookShape, terminalTicketShape, topicArchiveShape, topicPinShape,
 } from './workbench.v4';
 
 interface ProjectRow {
@@ -2330,6 +2330,14 @@ export class WorkbenchQueryService {
       const shape = stuckLookShape(payload, str(req.topic_key), str(req.project_key));
       if ('error' in shape) throw new BadRequestException(shape.error);
       if (shape.job_id !== undefined) payload.job_id = shape.job_id;
+      return;
+    }
+    if (kind === 'terminal_ticket') {
+      // T536：向本机 Bridge 申请 30s 一次性直连终端握手票据（不含任何终端击键与输出）
+      const shape = terminalTicketShape(payload, str(req.project_key));
+      if ('error' in shape) throw new BadRequestException(shape.error);
+      if (shape.cwd !== undefined) payload.cwd = shape.cwd;
+      if (shape.attach_id !== undefined) payload.attach_id = shape.attach_id;
       return;
     }
     if (kind === 'recover') {

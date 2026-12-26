@@ -1,0 +1,388 @@
+"""Regression tests for direct-connect Web Terminal (COVEY_TERMINAL_LISTEN, default off)."""
+from __future__ import annotations
+
+import base64
+import json
+import os
+from pathlib import Path
+import secrets
+import socket
+import struct
+import tempfile
+import threading
+import time
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+
+from covey.app import web_ops, web_settings, web_sync, web_terminal as app_term
+from covey.core import web_terminal as core_term
+
+
+def _encode_client_frame(opcode: int, payload: bytes = b"") -> bytes:
+    """Encode a masked client-to-server RFC 6455 frame."""
+    first = 0x80 | (opcode & 0x0F)
+    length = len(payload)
+    mask = secrets.token_bytes(4)
+    if length < 126:
+        head = struct.pack("!BB", first, 0x80 | length)
+    elif length < 65536:
+        head = struct.pack("!BBH", first, 0x80 | 126, length)
+    else:
+        head = struct.pack("!BBQ", first, 0x80 | 127, length)
+    masked = core_term.unmask_bytes(payload, mask)
+    return head + mask + masked
+
+
+class _TestWsClient:
+    """Minimal RFC 6455 client for local gateway integration tests (stdlib only)."""
+
+    def __init__(self, port: int, target: str = "/ws/terminal", origin: str | None = "https://app.example.com") -> None:
+        self.sock = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+        self.buf = bytearray()
+        key = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
+        lines = [
+            f"GET {target} HTTP/1.1",
+            f"Host: 127.0.0.1:{port}",
+            "Upgrade: websocket",
+            "Connection: Upgrade",
+            f"Sec-WebSocket-Key: {key}",
+            "Sec-WebSocket-Version: 13",
+        ]
+        if origin is not None:
+            lines.append(f"Origin: {origin}")
+        req = ("\r\n".join(lines) + "\r\n\r\n").encode("ascii")
+        self.sock.sendall(req)
+        self.status_line, self.headers = self._read_http_response()
+
+    def _read_exact(self, n: int, timeout: float = 5.0) -> bytes:
+        self.sock.settimeout(timeout)
+        while len(self.buf) < n:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise EOFError("socket closed")
+            self.buf.extend(chunk)
+        out = bytes(self.buf[:n])
+        del self.buf[:n]
+        return out
+
+    def _read_http_response(self) -> tuple[str, dict[str, str]]:
+        self.sock.settimeout(5.0)
+        while b"\r\n\r\n" not in self.buf:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                break
+            self.buf.extend(chunk)
+        idx = self.buf.find(b"\r\n\r\n")
+        head = bytes(self.buf[:idx]) if idx >= 0 else bytes(self.buf)
+        if idx >= 0:
+            del self.buf[: idx + 4]
+        lines = head.decode("iso-8859-1", errors="replace").split("\r\n")
+        headers: dict[str, str] = {}
+        for line in lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                headers[k.strip().lower()] = v.strip()
+        return (lines[0] if lines else ""), headers
+
+    def send_json(self, obj: dict) -> None:
+        raw = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+        self.sock.sendall(_encode_client_frame(core_term.OP_TEXT, raw))
+
+    def recv_frame(self, timeout: float = 5.0) -> tuple[int, bytes]:
+        head = self._read_exact(2, timeout)
+        opcode = head[0] & 0x0F
+        length = head[1] & 0x7F
+        if length == 126:
+            length = struct.unpack("!H", self._read_exact(2, timeout))[0]
+        elif length == 127:
+            length = struct.unpack("!Q", self._read_exact(8, timeout))[0]
+        payload = self._read_exact(length, timeout) if length else b""
+        return opcode, payload
+
+    def recv_json(self, timeout: float = 5.0) -> dict:
+        deadline = time.monotonic() + timeout
+        while True:
+            rem = max(0.1, deadline - time.monotonic())
+            op, payload = self.recv_frame(rem)
+            if op == core_term.OP_PING:
+                self.sock.sendall(_encode_client_frame(core_term.OP_PONG, payload))
+                continue
+            if op == core_term.OP_TEXT:
+                return json.loads(payload.decode("utf-8"))
+            if op == core_term.OP_CLOSE:
+                code = struct.unpack("!H", payload[:2])[0] if len(payload) >= 2 else 1000
+                raise ConnectionResetError(f"ws close {code}")
+
+    def close(self) -> None:
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+class WebTerminalConfigTest(unittest.TestCase):
+    def test_default_off_zero_threads_zero_capability(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(core_term.enabled())
+            self.assertIsNone(core_term.load_config())
+            rt = SimpleNamespace(log=lambda _m: None, shutdown=threading.Event())
+            wt = app_term.WebTerminal(rt, SimpleNamespace())
+            self.assertFalse(wt.enabled())
+            self.assertEqual(wt.threads(), ())
+            ctx = SimpleNamespace(state_dir=Path(tempfile.gettempdir()), default_workdir=Path(tempfile.gettempdir()))
+            self.assertIsNone(wt.capability(ctx))
+
+    def test_url_and_origin_validation(self) -> None:
+        self.assertTrue(core_term.ws_url_ok("wss://devbox.example.com/ws/terminal"))
+        self.assertTrue(core_term.ws_url_ok("ws://127.0.0.1:9001/ws/terminal"))
+        self.assertFalse(core_term.ws_url_ok("ws://198.51.100.10:9001/ws/terminal"))
+        self.assertFalse(core_term.ws_url_ok("wss://devbox.example.com/ws/terminal?ticket=1"))
+        self.assertEqual(core_term.normalize_origin("https://app.example.com/app/x"), "https://app.example.com")
+        self.assertEqual(core_term.normalize_origin("https://example.com:443"), "https://example.com")
+        self.assertEqual(core_term.normalize_origin("https://example.com:8443/foo"), "https://example.com:8443")
+
+    def test_cwd_validation_rejects_outside_roots(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "ws"
+            sub = root / "sub"
+            outside = Path(td) / "outside"
+            sub.mkdir(parents=True)
+            outside.mkdir(parents=True)
+            self.assertEqual(core_term.validate_cwd(str(sub), [root], root), sub.resolve())
+            self.assertEqual(core_term.validate_cwd("", [root], root), root.resolve())
+            with self.assertRaises(ValueError):
+                core_term.validate_cwd(str(outside), [root], root)
+
+    def test_ops_and_settings_respect_default_off_and_owner_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td)
+            ws_dir = state / "repo"
+            ws_dir.mkdir()
+            access = SimpleNamespace(
+                owner_chat=lambda: "oc_owner",
+                is_owner=lambda uid: uid == "ou_owner",
+                app_id="cli_test",
+            )
+            rt = SimpleNamespace(
+                access=access,
+                owner_open_id="ou_owner",
+                log=lambda _m: None,
+                shutdown=threading.Event(),
+            )
+            app_stub = SimpleNamespace(harness=SimpleNamespace(context=SimpleNamespace(state_dir=state, profile="", default_workdir=ws_dir)))
+            env_obj = SimpleNamespace(runtime=rt, state_dir=state, profile="", topics=SimpleNamespace(default="codex", apps={"codex": app_stub}), settings=None)
+
+            # Disabled by default: terminal_ticket rejected and absent from settings
+            with mock.patch.dict(os.environ, {}, clear=True):
+                wt = app_term.WebTerminal(rt, env_obj)
+                ops = web_ops.Ops(env_obj, web_terminal=wt)
+                st, msg = ops.run({"kind": "terminal_ticket", "payload": {}})
+                self.assertEqual(st, "failed")
+                self.assertIn("未开启", msg)
+                self.assertIn("terminal_ticket", web_sync.WebSync.EPHEMERAL_RESULT_RETRY_ERRORS)
+                self.assertIn("terminal_ticket", web_sync.WebSync.FAST_INBOX_KINDS)
+
+            # Enabled: non-owner rejected; owner gets 30s single-use ticket
+            enabled_env = {
+                "COVEY_TERMINAL_LISTEN": "127.0.0.1:9001",
+                "COVEY_TERMINAL_URL": "wss://devbox.example.com/ws/terminal",
+                "COVEY_TERMINAL_ORIGINS": "https://app.example.com",
+            }
+            with mock.patch.dict(os.environ, enabled_env, clear=True):
+                wt = app_term.WebTerminal(rt, env_obj)
+                ops = web_ops.Ops(env_obj, web_terminal=wt)
+                rt.owner_open_id = "ou_stranger"
+                st_no, _ = ops.run({"kind": "terminal_ticket", "payload": {"cwd": str(ws_dir)}})
+                self.assertEqual(st_no, "failed")
+
+                rt.owner_open_id = "ou_owner"
+                st_ok, raw = ops.run({"kind": "terminal_ticket", "payload": {"cwd": str(ws_dir)}})
+                self.assertEqual(st_ok, "done")
+                issued = json.loads(raw)
+                self.assertEqual(issued["ws_url"], "wss://devbox.example.com/ws/terminal")
+                self.assertGreaterEqual(len(issued["ticket"]), 32)
+                self.assertEqual(issued["cwd"], str(ws_dir.resolve()))
+                # Settings capability present when enabled
+                ws_set = web_settings.WebSettings(env_obj, web_terminal=wt)
+                cap = wt.capability(ws_set.context())
+                self.assertIsNotNone(cap)
+                self.assertTrue(cap["enabled"])
+
+
+class WebTerminalGatewayE2ETest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.cwd = Path(self.tmpdir.name).resolve()
+        self.tickets = app_term.TicketStore(ttl_seconds=30.0)
+        self.cfg = core_term.TerminalConfig(
+            listen="127.0.0.1:0",
+            bind_host="127.0.0.1",
+            bind_port=0,
+            ws_url="ws://127.0.0.1:0/ws/terminal",
+            allowed_origins=frozenset({"https://app.example.com"}),
+            idle_minutes=30,
+            detach_minutes=10,
+        )
+        self.gw = app_term.TerminalGateway(
+            self.cfg,
+            self.tickets,
+            max_sessions=2,
+            auth_timeout=0.8,
+            heartbeat_seconds=25.0,
+            idle_seconds=60.0,
+            detach_seconds=60.0,
+            kill_grace=0.4,
+            shell_argv=["/bin/sh"],
+        )
+        self.port = self.gw.bind()
+        self.stop_ev = threading.Event()
+        self.thread = threading.Thread(target=self.gw.serve, args=(self.stop_ev,), daemon=True)
+        self.thread.start()
+
+    def tearDown(self) -> None:
+        self.stop_ev.set()
+        self.gw.close()
+        self.thread.join(timeout=3.0)
+        self.tmpdir.cleanup()
+
+    def test_origin_and_query_rejected_before_upgrade(self) -> None:
+        # Missing Origin -> 403
+        c1 = _TestWsClient(self.port, origin=None)
+        self.assertIn("403", c1.status_line)
+        c1.close()
+        # Wrong Origin -> 403
+        c2 = _TestWsClient(self.port, origin="https://evil.example.com")
+        self.assertIn("403", c2.status_line)
+        c2.close()
+        # Ticket in query string -> 400
+        c3 = _TestWsClient(self.port, target="/ws/terminal?ticket=leak", origin="https://app.example.com")
+        self.assertIn("400", c3.status_line)
+        c3.close()
+
+    def test_ticket_expiry_and_reuse_rejected(self) -> None:
+        # Expired ticket
+        short_store = app_term.TicketStore(ttl_seconds=0.05)
+        tok_exp, _ = short_store.issue(self.cwd, "ou_owner", now=100.0)
+        self.assertIsNone(short_store.consume(tok_exp, now=100.1))
+
+        # Invalid ticket via WS first frame -> AUTH_FAILED + close 4001, zero PTYs
+        c = _TestWsClient(self.port)
+        self.assertIn("101", c.status_line)
+        c.send_json({"type": "auth", "ticket": "bogus-ticket", "cols": 80, "rows": 24})
+        err = c.recv_json()
+        self.assertEqual(err.get("code"), "AUTH_FAILED")
+        c.close()
+        self.assertEqual(self.gw.active_session_ids(), [])
+
+        # Valid ticket consumed once, second reuse fails
+        tok, _ = self.tickets.issue(self.cwd, "ou_owner")
+        c1 = _TestWsClient(self.port)
+        c1.send_json({"type": "auth", "ticket": tok, "cols": 80, "rows": 24})
+        ready = c1.recv_json()
+        self.assertEqual(ready["type"], "ready")
+
+        c2 = _TestWsClient(self.port)
+        c2.send_json({"type": "auth", "ticket": tok, "cols": 80, "rows": 24})
+        err2 = c2.recv_json()
+        self.assertEqual(err2.get("code"), "AUTH_FAILED")
+        c2.close()
+        c1.send_json({"type": "terminate"})
+        c1.close()
+
+    def test_pty_io_resize_detach_reattach_and_process_group_cleanup(self) -> None:
+        tok1, _ = self.tickets.issue(self.cwd, "ou_owner")
+        c1 = _TestWsClient(self.port)
+        self.assertIn("101", c1.status_line)
+        c1.send_json({"type": "auth", "ticket": tok1, "cols": 80, "rows": 24})
+        ready = c1.recv_json()
+        self.assertEqual(ready["type"], "ready")
+        self.assertFalse(ready["reattached"])
+        sid = ready["session_id"]
+
+        # 1. Real PTY bidirectional I/O + spawn background sleep child to test pgid cleanup
+        c1.send_json({"type": "input", "data": "sleep 60 & printf 'CHILD_PID=%s DONE_%s\\n' \"$!\" \"ALPHA\"\n"})
+        collected = ""
+        deadline = time.monotonic() + 5.0
+        while "DONE_ALPHA" not in collected and time.monotonic() < deadline:
+            msg = c1.recv_json(timeout=2.0)
+            if msg.get("type") == "data":
+                collected += msg["data"]
+        self.assertIn("DONE_ALPHA", collected)
+        child_pid = None
+        for token in collected.split():
+            if token.startswith("CHILD_PID="):
+                raw_pid = token.split("=", 1)[1].strip()
+                if raw_pid.isdigit():
+                    child_pid = int(raw_pid)
+        self.assertIsNotNone(child_pid)
+
+        # 2. Real PTY resize
+        c1.send_json({"type": "resize", "cols": 132, "rows": 42})
+        c1.send_json({"type": "input", "data": "stty size\n"})
+        size_out = ""
+        deadline = time.monotonic() + 5.0
+        while "42 132" not in size_out and time.monotonic() < deadline:
+            msg = c1.recv_json(timeout=2.0)
+            if msg.get("type") == "data":
+                size_out += msg["data"]
+        self.assertIn("42 132", size_out)
+
+        # 3. Detach without terminate -> PTY stays alive; reattach with new single-use ticket replays ring buffer
+        c1.close()
+        time.sleep(0.2)
+        self.assertIn(sid, self.gw.active_session_ids())
+
+        tok2, _ = self.tickets.issue(self.cwd, "ou_owner", attach_id=sid)
+        c2 = _TestWsClient(self.port)
+        c2.send_json({"type": "auth", "ticket": tok2, "cols": 100, "rows": 30})
+        ready2 = c2.recv_json()
+        self.assertEqual(ready2["type"], "ready")
+        self.assertTrue(ready2["reattached"])
+        self.assertEqual(ready2["session_id"], sid)
+        self.assertIn("DONE_ALPHA", ready2["buffer"])
+
+        # 4. Explicit terminate kills the whole process group (including child sleep)
+        c2.send_json({"type": "terminate"})
+        c2.close()
+        deadline = time.monotonic() + 3.0
+        while sid in self.gw.active_session_ids() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertNotIn(sid, self.gw.active_session_ids())
+        # Verify child process in the PTY process group is gone
+        alive = True
+        for _ in range(25):
+            try:
+                os.kill(child_pid, 0)
+                time.sleep(0.05)
+            except ProcessLookupError:
+                alive = False
+                break
+        self.assertFalse(alive, f"child process {child_pid} leaked after PTY terminate")
+
+    def test_max_sessions_enforced(self) -> None:
+        clients = []
+        try:
+            for _ in range(2):
+                tok, _ = self.tickets.issue(self.cwd, "ou_owner")
+                c = _TestWsClient(self.port)
+                c.send_json({"type": "auth", "ticket": tok, "cols": 80, "rows": 24})
+                self.assertEqual(c.recv_json()["type"], "ready")
+                clients.append(c)
+            tok3, _ = self.tickets.issue(self.cwd, "ou_owner")
+            c3 = _TestWsClient(self.port)
+            c3.send_json({"type": "auth", "ticket": tok3, "cols": 80, "rows": 24})
+            err = c3.recv_json()
+            self.assertEqual(err.get("code"), "MAX_SESSIONS")
+            c3.close()
+        finally:
+            for c in clients:
+                try:
+                    c.send_json({"type": "terminate"})
+                except Exception:
+                    pass
+                c.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

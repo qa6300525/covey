@@ -134,13 +134,14 @@ class Ops:
     the owner's top-level message ``event`` as the Feishu consumer would give it and answers why it did not take it ('' when it did);
     None: the butler cannot be spoken to from the page."""
 
-    def __init__(self, env, hear=None, fetch=None, login=None, on_touch=None) -> None:
+    def __init__(self, env, hear=None, fetch=None, login=None, on_touch=None, web_terminal=None) -> None:
         self.env = env
         self.web_login = login  # app/web_login.py WebLogin: the 网页登录确认 card of ``login``; None: ``login`` is refused.
+        self.web_terminal = web_terminal  # app/web_terminal.py WebTerminal (COVEY_TERMINAL_LISTEN, default off).
         self.hear = hear
         self.fetch = fetch  # request(method, path) of the page's /openapi (app/web_push_client.py Client.request): a say's files; None: none taken.
         self.on_touch = on_touch  # Optional callback(topic_key) to wake WebSync immediately on background updates.
-        self.web_settings = WebSettings(env)  # The 设置 page's snapshot (app/web_sync.py) and its changes (``settings``).
+        self.web_settings = WebSettings(env, web_terminal=web_terminal)  # The 设置 page's snapshot (app/web_sync.py) and its changes (``settings``).
         self._stop_forwarded: dict[int, float] = {}  # job_id -> monotonic ts of last forwarded stop (prevents duplicate spam)
         # Idempotency cache for answer attachments: (op_id, topic, file_ids) -> (block, paths), bounded to 128 entries.
         self._answer_attachments: dict[tuple, tuple[str, list[str]]] = {}
@@ -170,7 +171,8 @@ class Ops:
                        "steward_append": self.steward_append,
                        "stuck_look": self.stuck_look,
                        "stop_and_retry": self.stop_and_retry,
-                       "stop_and_switch": self.stop_and_switch}.get(kind)
+                       "stop_and_switch": self.stop_and_switch,
+                       "terminal_ticket": self.terminal_ticket}.get(kind)
             if handler is None:
                 raise ValueError(f"不认识的操作：{kind[:20]}")
             chat = self.runtime.access.owner_chat()
@@ -191,6 +193,33 @@ class Ops:
         if not self.runtime.access.is_owner(self.runtime.owner_open_id):
             raise ValueError("只有机器人主人能改资源额度配置")
         return web_quota.configure(self.fetch, payload)
+
+    def terminal_ticket(self, state, chat, row, payload):
+        """Mint one short-lived single-use in-memory ticket for direct Web Terminal handshake (owner only)."""
+        if not self.runtime.access.is_owner(self.runtime.owner_open_id):
+            raise ValueError("只有机器人主人可以使用内嵌终端")
+        if self.web_terminal is None or not self.web_terminal.enabled():
+            raise ValueError("当前节点未开启内嵌终端")
+        cwd = str(payload.get("cwd") or "").strip()
+        if not cwd and row.get("topic_key"):
+            try:
+                tdata = load_topic(state, str(row.get("topic_key") or ""))
+                if tdata and tdata.get("chat_id") == chat:
+                    ws_name = str(tdata.get("workspace") or "").strip()
+                    if ws_name:
+                        from covey.core import workspaces as ws_core
+                        from covey.core.state import read_json
+                        cfg_path = ws_core.config_path(state)
+                        raw_ws = read_json(cfg_path).get("workspaces", {}) if cfg_path.is_file() else {}
+                        val = raw_ws.get(ws_name) if isinstance(raw_ws, dict) else None
+                        if isinstance(val, str) and ":" not in val.split("/", 1)[0]:
+                            cwd = val
+            except Exception:
+                pass
+        attach_id = str(payload.get("attach_id") or "").strip()
+        ctx = self.web_settings.context()
+        result = self.web_terminal.issue_ticket(ctx, self.runtime.owner_open_id, cwd=cwd, attach_id=attach_id)
+        return json.dumps(result, ensure_ascii=False, separators=(",", ":"))
 
     @staticmethod
     def _butler_family(topic: str, chat: str) -> tuple:

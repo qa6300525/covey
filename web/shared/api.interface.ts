@@ -15,7 +15,7 @@ export const TOPIC_STATES = ['等你', '在做', '做完', '已停止', '失败'
 export type TopicState = (typeof TOPIC_STATES)[number];
 
 /** memory_fix（v31）：三层记忆的纠正（改条件、只限当次、确认长期），见 MemoryFixPayload；topic_pin（v59）：置顶或取消置顶普通话题；stop_and_retry/stop_and_switch（v63）：运行中原子停并重试/停并切模型 */
-export const OUTBOX_KINDS = ['say', 'answer', 'stop', 'reopen', 'seen', 'forget', 'tidy', 'tidy_decide', 'settings', 'dismiss', 'launch', 'switch', 'memory_fix', 'recover', 'project_finish', 'project_stop', 'memory_undo', 'revisit_cancel', 'revisit_now', 'file_preview', 'file_open', 'semantic_search', 'edit_resend', 'end', 'council', 'council_say', 'council_decide', 'council_stop', 'queue_edit', 'queue_remove', 'queue_steer', 'quota_refresh', 'quota_config', 'project_join', 'project_move', 'project_pin', 'project_lane', 'project_expire', 'topic_pin', 'topic_archive', 'steward_append', 'stuck_look', 'stop_and_retry', 'stop_and_switch'] as const;
+export const OUTBOX_KINDS = ['say', 'answer', 'stop', 'reopen', 'seen', 'forget', 'tidy', 'tidy_decide', 'settings', 'dismiss', 'launch', 'switch', 'memory_fix', 'recover', 'project_finish', 'project_stop', 'memory_undo', 'revisit_cancel', 'revisit_now', 'file_preview', 'file_open', 'semantic_search', 'edit_resend', 'end', 'council', 'council_say', 'council_decide', 'council_stop', 'queue_edit', 'queue_remove', 'queue_steer', 'quota_refresh', 'quota_config', 'project_join', 'project_move', 'project_pin', 'project_lane', 'project_expire', 'topic_pin', 'topic_archive', 'steward_append', 'stuck_look', 'stop_and_retry', 'stop_and_switch', 'terminal_ticket'] as const;
 export type OutboxKind = (typeof OUTBOX_KINDS)[number];
 export const isOutboxKind = (v: string): v is OutboxKind =>
   (OUTBOX_KINDS as readonly string[]).includes(v);
@@ -1907,6 +1907,35 @@ export interface SettingsAutoFallback {
   source?: 'settings' | 'env';
 }
 
+export interface TerminalWorkspaceOption {
+  name: string;
+  path: string;
+}
+
+export interface TerminalCapability {
+  enabled: boolean;
+  ws_url: string;
+  default_cwd: string;
+  workspaces?: TerminalWorkspaceOption[];
+  idle_minutes?: number;
+  detach_minutes?: number;
+  max_sessions?: number;
+}
+
+export interface TerminalTicketResult {
+  ws_url: string;
+  ticket: string;
+  expires_at: number;
+  cwd: string;
+  attach_id?: string;
+  idle_minutes?: number;
+  detach_minutes?: number;
+}
+
+export interface SettingsCapabilities {
+  terminal?: TerminalCapability;
+}
+
 export interface SettingsData {
   launch?: LaunchData;
   /** v34：要你处理的权威计数 */
@@ -1915,6 +1944,8 @@ export interface SettingsData {
   feishu: string;
   /** v34：这个 Covey 认的网页操作；有 project_finish、project_stop、memory_undo 才画收尾、停止和记忆的「不对」，有 revisit_cancel（v35）才画定时回看的「取消」，有 project_join（v38）才能把话题拖进专项、手机上才有「移到专项」 */
   ops?: string[];
+  /** 按节点显式开启的可选能力（未配置时缺失） */
+  capabilities?: SettingsCapabilities;
   /** 本地 auto_fallback.py 当前只读配置态（供设置页只读展示） */
   auto_fallback?: SettingsAutoFallback;
   /** 后台 worker 连续出错退避中的只读诊断态（仅存在异常时携带） */

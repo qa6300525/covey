@@ -591,7 +591,8 @@ export class WorkbenchSyncService {
         where state in ('done', 'failed')
           and op_id not in ('web-archived-topics', 'web-topic-titles', 'web-seen-topics')
           and (
-            (kind = 'file_preview' and _updated_at < now() - interval '1 hour')
+            (kind = 'terminal_ticket' and _updated_at < now() - interval '2 minutes')
+            or (kind = 'file_preview' and _updated_at < now() - interval '1 hour')
             or _updated_at < now() - interval '14 days'
           )`);
     } catch {

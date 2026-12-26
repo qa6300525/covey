@@ -20,6 +20,7 @@ export const VENDOR: readonly [string, RegExp][] = [
     /[\\/]node_modules[\\/](@tiptap[\\/][^\\/]+|prosemirror-[^\\/]+|orderedmap|rope-sequence|w3c-keyname|linkifyjs|marked)[\\/]/u,
   ],
   ['vendor-echarts', /[\\/]node_modules[\\/](echarts|zrender)[\\/]/u],
+  ['vendor-xterm', /[\\/]node_modules[\\/]@xterm[\\/]/u],
 ];
 
 /** 返回模块所属的稳定 vendor chunk 名称；业务代码与其它零散依赖返回 undefined，交给打包器自行拆分 */

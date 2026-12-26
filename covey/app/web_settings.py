@@ -106,8 +106,9 @@ class WebSettings:
     """The 设置 card's tabs for the page (``snapshot``) and the page's changes (``change``). ``env``: app/butler_env.py ButlerEnv, whose
     ``settings`` is the 设置 card (app/settings_hub.py SettingsHub: its panels draw and write)."""
 
-    def __init__(self, env) -> None:
+    def __init__(self, env, web_terminal=None) -> None:
         self.env = env
+        self.web_terminal = web_terminal
         self.names = {}  # chat id -> (name, when asked)
         self._usage_cache = None  # (cached_now, store_version, quota_flag, result_dict)
 
@@ -194,6 +195,8 @@ class WebSettings:
             out.append(turns_path(state).stat().st_mtime_ns)
         except OSError:
             out.append(0)
+        term_cfg = self.web_terminal.config() if self.web_terminal is not None else None
+        out.append((bool(term_cfg), term_cfg.ws_url if term_cfg else ""))
         return tuple(out)
 
     # -- the snapshot ------------------------------------------------------------------------------------------------------------
@@ -211,7 +214,12 @@ class WebSettings:
         # for what is done (收尾、停止 of a project, 不对 on a memory line) and an older Covey's page stays as it was.
         from covey.app import auto_fallback
         from covey.core import lanes, loops, project_memory
-        ops = [k for k in web_sync.KINDS if k != "project_lane" or lanes.enabled()]
+        term_cap = self.web_terminal.capability(ctx) if self.web_terminal is not None else None
+        ops = [
+            k for k in web_sync.KINDS
+            if (k != "project_lane" or lanes.enabled())
+            and (k != "terminal_ticket" or term_cap is not None)
+        ]
         degraded = loops.degraded_workers(self.env.runtime)
         memory_health = None
         try:
@@ -226,6 +234,7 @@ class WebSettings:
             "feishu": self.feishu(),
             "ops": ops,
             "auto_fallback": fallback_status,
+            **({"capabilities": {"terminal": term_cap}} if term_cap is not None else {}),
             **({"worker_health": degraded} if degraded else {}),
             **({"project_memory_health": memory_health} if memory_health else {}),
         }

@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
-import { Archive, ArchiveRestore, PanelRight, Pencil, Server, Share2 } from 'lucide-react';
+import { Archive, ArchiveRestore, PanelRight, Pencil, Server, Share2, Terminal } from 'lucide-react';
 import { toast } from 'sonner';
 import { topicPlace } from './workspaceView';
 import type { SnapshotProject, SnapshotTopic, TurnView } from '@shared/api.interface';
@@ -25,6 +25,8 @@ import { lastAgent, listTone, stopPressing } from './topicText';
 import { MoveToProjectButton, MoveToProjectSheet } from './ProjectJoin';
 import { PinButton, useCanPin } from './PinBits';
 import { isPinned } from '@client/src/data/topicPins';
+import { terminalCapabilityOf } from './terminalLogic';
+import { toggleTerminal, useTerminalUi } from './terminalStore';
 
 /** 页头：T 号、标题、状态和轮次；右边一行小字（Harness · 模型 · 工作区 · 几号起）。token 总数这类挪进每轮的“过程” */
 export const TopicHead: React.FC<{
@@ -41,6 +43,7 @@ export const TopicHead: React.FC<{
   const desktop: boolean = useIsDesktop();
   const peers = usePeers();
   const { data: settings } = useSettings();
+  const termUi = useTerminalUi();
   const canPin: boolean = useCanPin(t?.key);
   const archiveMut = useArchiveTopic();
   const renameMut = useRenameTopic();
@@ -148,6 +151,21 @@ export const TopicHead: React.FC<{
       {desktop ? (archived ? '取消归档' : '归档') : null}
     </button>
   ) : null;
+  const termCap = !nodeInfo.isPeer ? terminalCapabilityOf(settings) : null;
+  const matchedTermCwd: string = termCap?.workspaces?.find((w) => w.name === workspace)?.path || termCap?.default_cwd || '';
+  const termBtn = termCap ? (
+    <button
+      type="button"
+      className={`btn sm${termUi.open ? ' on' : ''}`}
+      onClick={() => toggleTerminal({ cwd: matchedTermCwd, topicKey: t.key })}
+      title="在此工作目录打开内嵌直连终端（零过妙搭）"
+      aria-label="打开终端"
+      data-testid="topic-terminal-btn"
+    >
+      <Terminal style={{ width: 13, height: 13 }} />
+      {desktop ? (termUi.open ? '收起终端' : '终端') : null}
+    </button>
+  ) : null;
   const titleNode: React.ReactNode = editing ? (
     <input
       ref={inpRef}
@@ -195,6 +213,7 @@ export const TopicHead: React.FC<{
           <span className="a-hmeta">
             <span title={meta}>{meta}</span>
             <MoveToProjectButton t={t} onOpen={() => setMoving(true)} />
+            {termBtn}
             {pin}
             {archiveBtn}
             {t.project_key ? (
@@ -218,6 +237,7 @@ export const TopicHead: React.FC<{
           </span>
         ) : (
           <span className="topic-actions">
+            {termBtn}
             {renameBtn}
             {pin}
             <MoveToProjectButton t={t} onOpen={() => setMoving(true)} />

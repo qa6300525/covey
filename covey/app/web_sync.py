@@ -314,7 +314,7 @@ class WebSync:
     web_message, how the owner's words to the butler get in (None: none can); ``login``: app/web_login.py WebLogin, which the ``login`` operation hands its card to (None: it is ``failed``)."""
     name = "web-sync"
 
-    def __init__(self, runtime, env, hear=None, login=None) -> None:
+    def __init__(self, runtime, env, hear=None, login=None, web_terminal=None) -> None:
         self.runtime, self.env = runtime, env
         self.client = Client(shutdown=runtime.shutdown)
         self.shared = Shared()  # The caches and what the page has, shared by the two collectors and kept by a new one (start_over).
@@ -327,7 +327,7 @@ class WebSync:
         self._last_sync_seq = int(time.time() * 1_000_000)  # Cross-restart monotonic microsecond sequence (< 2^53).
         self._sent_seq: dict[tuple[str, str], int] = {}  # (type, key) -> highest sync_seq recorded in self.sent.
         self.images_ready()
-        self.ops = Ops(env, hear, fetch=self.client.request, login=login, on_touch=self._touch_topic)
+        self.ops = Ops(env, hear, fetch=self.client.request, login=login, on_touch=self._touch_topic, web_terminal=web_terminal)
         self.sent = {}  # (type, key) -> the rev pushed last.
         self.topic_items = collections.OrderedDict()  # Bounded LRU: topic id -> the topic item last posted (its ``sent`` rev).
         self._topic_items_max = 256
@@ -1390,7 +1390,7 @@ class WebSync:
     SLOW_INBOX_KINDS = frozenset({"settings", "tidy", "tidy_decide", "quota_refresh", "quota_config", "semantic_search", "stuck_look"})
     PROBE_INBOX_KINDS = frozenset({"quota_refresh", "semantic_search", "stuck_look"})
     PROBE_OP_TIMEOUT_SECONDS = 25.0
-    FAST_INBOX_KINDS = frozenset({"file_preview", "file_open"})
+    FAST_INBOX_KINDS = frozenset({"file_preview", "file_open", "terminal_ticket"})
     # Operations whose full JSON body must not be persisted in the local inbox ledger:
     # the initial online ack sends the raw JSON directly, while ledger retries report an explicit retryable failure
     # (which the server's conditional WHERE state='new' update ignores if the original JSON was already committed).
@@ -1398,6 +1398,7 @@ class WebSync:
         "semantic_search": "语义搜索结果回传中断，未保存原文，请重新搜索",
         "file_preview": "文件预览结果回传中断，未保存原文，请重新预览",
         "stuck_look": "卡死诊断结果回传中断，未保存原文，请重新查看",
+        "terminal_ticket": "终端票据回传中断，未保存票据，请重新连接",
     }
 
     @classmethod

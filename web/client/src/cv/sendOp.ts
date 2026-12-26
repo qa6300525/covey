@@ -163,6 +163,7 @@ const SHORT_OP_KINDS: ReadonlySet<string> = new Set([
   'stop_and_switch',
   'council_say',
   'council_decide',
+  'terminal_ticket',
 ]);
 export const shortOpWaitMs = (kind: string): number => (SHORT_OP_KINDS.has(kind) ? SHORT_OP_WAIT_MS : 0);
 

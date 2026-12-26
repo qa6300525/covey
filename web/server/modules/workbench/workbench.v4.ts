@@ -490,6 +490,30 @@ export function stuckLookShape(
   return {};
 }
 
+/** T536：内嵌直连 Web Terminal 一次性握手票据；topic_key 可选，不带 project_key，payload 仅允许可选 cwd / attach_id */
+export function terminalTicketShape(
+  payload: Record<string, unknown>,
+  projectKey: string,
+): { cwd?: string; attach_id?: string } | { error: string } {
+  if (projectKey) return { error: 'terminal_ticket 不带 project_key' };
+  const extra = Object.keys(payload).filter((k: string) => k !== 'cwd' && k !== 'attach_id' && k !== '_node');
+  if (extra.length) return { error: `terminal_ticket 不认识 ${extra[0]}` };
+  const out: { cwd?: string; attach_id?: string } = {};
+  if (payload.cwd !== undefined && payload.cwd !== null && payload.cwd !== '') {
+    if (typeof payload.cwd !== 'string') return { error: 'terminal_ticket 的 cwd 要是文字' };
+    const cwd = payload.cwd.trim();
+    if (cwd.length > 512 || cwd.includes('\0')) return { error: 'terminal_ticket 的 cwd 不合法' };
+    if (cwd) out.cwd = cwd;
+  }
+  if (payload.attach_id !== undefined && payload.attach_id !== null && payload.attach_id !== '') {
+    if (typeof payload.attach_id !== 'string') return { error: 'terminal_ticket 的 attach_id 要是文字' };
+    const aid = payload.attach_id.trim();
+    if (aid.length > 64 || !/^[A-Za-z0-9_-]+$/u.test(aid)) return { error: 'terminal_ticket 的 attach_id 不合法' };
+    out.attach_id = aid;
+  }
+  return out;
+}
+
 /** v34：Covey 算好的要你处理 {waiting, stopped, stuck}（settings 类条目 asks）：三个都是非负整数才认；v63 兼容可选透传去重 waiting_keys */
 export function asksOf(v: unknown): SettingsAsks | undefined {
   if (!isObj(v)) return undefined;

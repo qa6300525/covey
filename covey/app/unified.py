@@ -168,7 +168,7 @@ class UnifiedBridgeApp(CardRouting, JobDispatch):
              'weekly_usage', 'group_manager', 'redaction_panel', 'butler_panel',
              'settings_hub', 'overview', 'butler_env', 'butler_tools', 'butler_search', 'memguard_alerts', 'digest',
              'topic_seen', 'app_setup', 'dispatch_cards', 'project_cards', 'projects', 'project_tidy',
-             'project_loop', 'patrol', 'devices', 'nodes', 'web_sync', 'web_login', 'source_watch', 'extension_features', 'features', 'menu', 'group_menu', 'group_boards',
+             'project_loop', 'patrol', 'devices', 'nodes', 'web_sync', 'web_terminal', 'web_login', 'source_watch', 'extension_features', 'features', 'menu', 'group_menu', 'group_boards',
              'welcome', 'revisits', 'scheduled_topics', 'review', 'collab', 'council_cards', 'council_after')
 
     def __init__(self, *, script_path, component_factory=components, task_runner=False, only_harness=None):
@@ -387,7 +387,10 @@ class UnifiedBridgeApp(CardRouting, JobDispatch):
             # The 网页登录确认 card (app/web_login.py): the page's ``login`` operation, and the owner's 允许 / 不是我 told back to it.
             self.web_login = WebLogin(self.runtime, self.messenger, self.voice,
                                       lambda *args, **kwargs: self.web_sync.client.request(*args, **kwargs))
-            self.web_sync = WebSync(self.runtime, self.butler_env, self.web_message, login=self.web_login)
+            from covey.app.web_terminal import WebTerminal
+            self.web_terminal = WebTerminal(self.runtime, self.butler_env)
+            self.web_sync = WebSync(self.runtime, self.butler_env, self.web_message, login=self.web_login,
+                                    web_terminal=self.web_terminal)
             self.butler_env.web_client = self.web_sync.client
             self.butler_env.web_archive = WebArchive(self.runtime, self.topics, on_touch=self.web_sync._touch_topic)
             self.digest.archiver = self.butler_env.web_archive
@@ -417,7 +420,7 @@ class UnifiedBridgeApp(CardRouting, JobDispatch):
                         self.group_manager, self.overview, self.topic_seen, self.butler_tools,
                         self.butler_search, self.settings_hub, self.butler, self.digest, self.app_setup, self.welcome,
                         self.dispatch_cards, self.project_cards, self.projects, self.project_tidy,
-                        self.project_loop, self.patrol, self.devices, self.nodes, self.web_sync, self.source_watch,
+                        self.project_loop, self.patrol, self.devices, self.nodes, self.web_terminal, self.web_sync, self.source_watch,
                         self.revisits, self.scheduled_topics, self.collab, *self.extension_features)
             # The bot menu's items (app/bot_menu.py): each answers in the owner's private chat, its card
             # replacing the one it sent before, or folding and unfolding it while it is the newest (``menu_folds()``).
@@ -494,6 +497,7 @@ class UnifiedBridgeApp(CardRouting, JobDispatch):
                     # start runs it) before this process goes, rather than leaving that card wrong.
                     lambda: self.card_lanes is not None and self.card_lanes.drain(queues=self.runtime.card_queues),
                     lambda: self.runtime.jobs.cancel_all(),
+                    lambda: hasattr(self, 'web_terminal') and self.web_terminal.close(),
                     lambda: self.stop_children(),
                     lambda: scheduler is not None and scheduler.join(timeout=15),
                     lambda: remove_pid(pid_path),
