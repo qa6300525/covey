@@ -27,6 +27,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from covey.core.attachments import without_original
 from covey.core.locks import resource_lock
 from covey.core.process_env import env_flag
 from covey.core.run_dir import ACKS, EXIT, INBOX, OP
@@ -246,7 +247,7 @@ REPLY_CONTEXT = re.compile(r"\n[ \t]*(?:回复上下文|话题起始消息（背
 
 
 def shown_preview(record_or_text) -> str:
-    """``shown_text`` of a delivery record (or a text) without the reply context after it: what a card's one-line
-    preview of a supplement shows."""
+    """``shown_text`` of a delivery record (or a text) without the reply context after it, nor where a merged forward is kept:
+    what a card's one-line preview of a supplement shows."""
     text = shown_text(record_or_text) if isinstance(record_or_text, dict) else str(record_or_text or "")
-    return REPLY_CONTEXT.split(text, 1)[0]
+    return without_original(REPLY_CONTEXT.split(text, 1)[0])

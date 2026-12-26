@@ -12,6 +12,7 @@ from covey.core.deliveries import (CHECK, INTERRUPT, REQUEUE, WITHDRAW, offers, 
                                    unread as unread_now)
 from covey.cards.ui import font
 from covey.core import look
+from covey.core.attachments import without_original
 from covey.core.butler import worded
 from covey.core.text import literal
 
@@ -190,7 +191,7 @@ def receipt_card(record, *, source=""):
         details.append("任务开始接收补充后自动送入，只送一次；送入前可以撤回。任务在那之前结束时显示“没有发出”。")
     # The butler is no topic: its receipts say so (the owner's own words below stay as written).
     details = [worded(line, record) for line in details]
-    details.append("补充内容：\n" + "\n".join("> " + line for line in str(shown_text(record)).splitlines()[:40]))
+    details.append("补充内容：\n" + "\n".join("> " + line for line in without_original(shown_text(record)).splitlines()[:40]))
     todo = None
     if (unread or status in {"refused", "uncertain"}) and not handled:
         again_too = "重新排队，或" if REQUEUE in offers(record) else ""  # Only where the button is.
