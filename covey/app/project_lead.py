@@ -1423,6 +1423,17 @@ def asks_block(state_dir, record) -> str:
     return "\n".join(lines)
 
 
+def memory_waterline_notice(count: int, bucket: str) -> str:
+    """Gentle compacting reminder appended at the tail of ``state_pack`` when an active project exceeds the waterline."""
+    if not bucket:
+        return ""
+    return (
+        f"记忆水位提醒（当前有效条目 {count} 条，处于 {bucket} 档，高于 {project_memory.LEAD_WATERLINE_LIMIT} 条水位）："
+        "本专项有效记忆偏多，适时用 project_memory_revise（retire 收进历史 / supersede 合并替代 / update 精简）"
+        "压实已过期或重复的条目（主人的长期约定和限制不要擅改）。"
+    )
+
+
 def state_pack(state_dir, record, key, *, full, receipts=None, since=None, redacted=False, delta=None) -> str:
     """The pack at the head of the lead's turn ``key``. ``full``: the whole of it (a new session); else the parts that
     change between turns (members, memory, style, inbox, decisions), the goal being in the session already.
@@ -1503,7 +1514,8 @@ def state_pack(state_dir, record, key, *, full, receipts=None, since=None, redac
                        "查旧尝试用 search，首次可用 import_job 按任务号补录本专项交付。\n" + recent)
         except (OSError, ValueError, KeyError, TypeError):
             pass
-    view = core_memory.project_view(project_memory.entries(state_dir, record), record["id"], redacted=redacted,
+    mem_entries = project_memory.entries(state_dir, record)
+    view = core_memory.project_view(mem_entries, record["id"], redacted=redacted,
                                     since=None if full else since)
     if delta is not None:
         for room in view["parts"].values():
@@ -1549,6 +1561,13 @@ def state_pack(state_dir, record, key, *, full, receipts=None, since=None, redac
     if health:
         out.append(health)
     out.append(inbox_block(state_dir, receipts, record))
+    if record.get("state") == projects.ACTIVE and "coordinating" not in record:
+        mem_count = project_memory.effective_count(state_dir, record, rows=mem_entries)
+        waterline = project_memory.waterline_bucket(mem_count)
+    else:
+        mem_count, waterline = 0, ""
+    if include("memory_waterline", waterline) and waterline:
+        out.append(memory_waterline_notice(mem_count, waterline))
     return "\n\n".join(out)
 
 

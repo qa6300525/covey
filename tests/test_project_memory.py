@@ -353,5 +353,114 @@ class WaterlineDiagnoseTest(unittest.TestCase):
         self.assertEqual(before, self._snapshot_tree())
 
 
+class ArchiveOnEndTest(Case):
+    """Idempotent end-archiving and reopen restore (IMP-018)."""
+
+    def test_archive_on_end_moves_live_entries_keeps_style_tombstones_answers_and_is_idempotent(self):
+        rule, _ = memory.add(self.state, PID, "发布前必须跑全量", "constraint", "owner",
+                             now=NOW, origin={"message_id": "om_rule", "quote": "发布前必须跑全量"})
+        memory.fix(self.state, PID, rule["id"], "scope", applies="仅限生产分支",
+                   origin={"message_id": "om_fix"}, now=NOW + 1)
+        memory.add(self.state, PID, "敏感脱敏记录", "fact", "lead", now=NOW + 2, redacted=True)
+        token = "a" * 16
+        memory.note_answers(
+            self.state, PID,
+            {"token": token, "topic_id": "t1", "job_id": 1, "questions": [{"id": "q1"}], "answers": {"q1": {"answers": ["同意"]}}},
+            [{"index": 1, "item": "q1", "text": "主人答：同意上线"}],
+            now=NOW + 3,
+        )
+        deleted, _ = memory.add(self.state, PID, "主人删过的旧规则", "fact", "lead", now=NOW + 4)
+        memory.delete(self.state, PID, deleted["id"], now=NOW + 5)
+        memory.set_style(self.state, PID, "汇报风格：report=milestones；detail=简", now=NOW + 6)
+        projects.update(self.state, PID, lambda r: r.update(
+            state=projects.DONE,
+            state_reason="交付完成",
+            memory=[{"id": "leg1", "kind": "pitfall", "text": "旧版遗留坑位", "at": NOW - 10}],
+        ))
+
+        moved = memory.archive_on_end(self.state, PID, reason="project_done", now=NOW + 20)
+        self.assertEqual(moved, 4)  # rule, redacted fact, owner_answer, legacy pitfall
+        self.assertEqual(memory.effective_count(self.state, self.record()), 0)
+        self.assertEqual(memory.diagnose_waterline(self.state, now=NOW + 20)["needs_archive_count"], 0)
+        self.assertNotIn("memory", self.record())
+
+        # Style line and tombstone stay in memory.json; answers/<token>.json stays intact.
+        self.assertEqual([r["kind"] for r in memory.live(self.state, self.record())], ["style"])
+        self.assertEqual([r["id"] for r in memory.tombstones(self.state, self.record(), now=NOW + 20)], [deleted["id"]])
+        self.assertEqual(memory.answer_record(self.state, PID, token)["token"], token)
+
+        # Archive keeps full entries, archive_reason and meta.
+        arch = memory.archived(self.state, PID)
+        self.assertEqual(len(arch), 4)
+        self.assertTrue(all(item.get("archive_reason") == "project_done" and item["archived"] == NOW + 20 for item in arch))
+        rule_arch = next(item for item in arch if item["id"] == rule["id"])
+        self.assertEqual(rule_arch["meta"]["applies"], "仅限生产分支")
+        self.assertEqual(rule_arch["meta"]["origin"]["message_id"], "om_rule")
+        redacted_arch = next(item for item in arch if item["text"] == "敏感脱敏记录")
+        self.assertTrue(redacted_arch.get("redacted"))
+
+        # Idempotent repeat does not write or duplicate archive entries.
+        self.assertEqual(memory.archive_on_end(self.state, PID, reason="project_done", now=NOW + 30), 0)
+        self.assertEqual(len(memory.archived(self.state, PID)), 4)
+
+    def test_archive_on_end_skips_active_project_and_preserves_memory_on_archive_io_error(self):
+        memory.add(self.state, PID, "活跃中的重要约束", "constraint", "owner", now=NOW)
+        self.assertEqual(memory.archive_on_end(self.state, PID, reason="project_done", now=NOW + 1), 0)
+        self.assertEqual(memory.effective_count(self.state, self.record()), 1)
+        self.assertEqual(memory.archive_on_end(self.state, "ffffffffffff", reason="project_done"), 0)
+
+        projects.update(self.state, PID, lambda r: r.update(state=projects.DONE, state_reason="完成"))
+        memory.archive_path(self.state, PID).mkdir()
+        before = self.stored()
+        with self.assertRaises(OSError):
+            memory.archive_on_end(self.state, PID, reason="project_done", now=NOW + 2)
+        self.assertEqual(self.stored(), before)
+
+    def test_restore_archived_recovers_end_archived_entries_with_meta_and_respects_tombstones(self):
+        # Seed a capacity-evicted entry (no archive_reason) so we verify restore_archived leaves it alone by default.
+        memory.archive_path(self.state, PID).parent.mkdir(parents=True, exist_ok=True)
+        memory.archive_path(self.state, PID).write_text(json.dumps({
+            "schema_version": memory.SCHEMA,
+            "entries": [{"id": "cap1", "text": "满容淘汰的陈年条", "kind": "fact", "source": "lead", "at": NOW - 50,
+                         "deleted": 0, "archived": NOW - 40}],
+        }, ensure_ascii=False), encoding="utf-8")
+
+        keep, _ = memory.add(self.state, PID, "只在周六窗口发布", "constraint", "owner",
+                             now=NOW, origin={"message_id": "om_sat"})
+        memory.fix(self.state, PID, keep["id"], "scope", applies="线上环境", origin={"message_id": "om_s2"}, now=NOW + 1)
+        dup, _ = memory.add(self.state, PID, "已由重开后新记替代", "fact", "lead", now=NOW + 2)
+        projects.update(self.state, PID, lambda r: r.update(state=projects.DONE, state_reason="结项"))
+        self.assertEqual(memory.archive_on_end(self.state, PID, reason="project_done", now=NOW + 5), 2)
+
+        # Simulate reopen + new note with same text as dup.
+        projects.update(self.state, PID, lambda r: r.update(state=projects.ACTIVE, state_reason=""))
+        memory.add(self.state, PID, "已由重开后新记替代", "fact", "lead", now=NOW + 10)
+        restored = memory.restore_archived(self.state, PID, now=NOW + 11)
+        self.assertEqual(restored, 1)  # Only `keep` restored; `dup` skipped (already live); `cap1` untouched.
+        live = {row["id"]: row for row in memory.entries(self.state, self.record()) if not row["deleted"]}
+        self.assertIn(keep["id"], live)
+        self.assertEqual(live[keep["id"]]["applies"], "线上环境")
+        self.assertEqual(live[keep["id"]]["origin"]["message_id"], "om_sat")
+        self.assertNotIn("cap1", live)
+        # Archive keeps cap1 and the skipped duplicate; repeating restore is a no-op.
+        arch_ids = {row["id"] for row in memory.archived(self.state, PID)}
+        self.assertEqual(arch_ids, {"cap1", dup["id"]})
+        self.assertEqual(memory.restore_archived(self.state, PID, now=NOW + 12), 0)
+
+
+class WaterlineBucketTest(unittest.TestCase):
+    def test_waterline_bucket_thresholds(self):
+        self.assertEqual(memory.LEAD_WATERLINE_LIMIT, 60)
+        self.assertEqual(memory.waterline_bucket(0), "")
+        self.assertEqual(memory.waterline_bucket(50), "")
+        self.assertEqual(memory.waterline_bucket(60), "")
+        self.assertEqual(memory.waterline_bucket(61), "60+")
+        self.assertEqual(memory.waterline_bucket(79), "60+")
+        self.assertEqual(memory.waterline_bucket(80), "80+")
+        self.assertEqual(memory.waterline_bucket(99), "80+")
+        self.assertEqual(memory.waterline_bucket(100), "100+")
+        self.assertEqual(memory.waterline_bucket(114), "100+")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -16,7 +16,7 @@ import dataclasses
 from pathlib import Path
 from types import SimpleNamespace
 
-from covey.core import projects
+from covey.core import project_memory, projects
 from covey.core.checkpoint import read_checkpoint, release_user_wait
 from covey.core.jobs import checkpoint_file
 from covey.core.locks import resource_lock
@@ -32,9 +32,9 @@ ENDS = frozenset({projects.DONE, projects.CANCELLED})
 
 def end(state_dir, project_id, to, reason="", *, also=None, topics=None, app=None, ctx=None, spare="", log=None) -> tuple:
     """Project ``project_id`` moved to ``to`` (done or cancelled) with ``reason`` (its ``state_reason``), ``also(record)``
-    editing the same write (no I/O in it: the record's lock is held), then ``put_away``: (the record, the questions put
-    away). ValueError (nothing written, nothing put away) when the record's state machine does not allow it, KeyError when
-    there is no record."""
+    editing the same write (no I/O in it: the record's lock is held), then ``put_away`` and best-effort memory archiving:
+    (the record, the questions put away). ValueError (nothing written, nothing put away, nothing archived) when the record's
+    state machine does not allow it, KeyError when there is no record."""
     if to not in ENDS:
         raise ValueError(f"a project ends done or cancelled, not {to}")
 
@@ -43,7 +43,16 @@ def end(state_dir, project_id, to, reason="", *, also=None, topics=None, app=Non
         if also is not None:
             also(record)
     record = projects.update(state_dir, project_id, change)
-    return record, put_away(state_dir, record, topics=topics, app=app, ctx=ctx, spare=spare, log=log)
+    retired = put_away(state_dir, record, topics=topics, app=app, ctx=ctx, spare=spare, log=log)
+    say = log or (lambda line: None)
+    archive_reason = cause(record) or str(to)
+    try:
+        archived_count = project_memory.archive_on_end(state_dir, project_id, reason=archive_reason)
+        if archived_count:
+            say(f"project end archived memory={archived_count} project={str(project_id)[:8]} reason={archive_reason}")
+    except Exception as exc:  # noqa: BLE001 - best-effort: an end that happened stays one
+        say(f"project end memory not archived project={str(project_id)[:8]}: {type(exc).__name__}")
+    return record, retired
 
 
 def cause(record) -> str:
