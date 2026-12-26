@@ -25,7 +25,7 @@ import { mergeCollabs } from '@client/src/cv/collab';
 import { adaptivePollMs, ASIDE_TURNS_MS, createPollBackoffController, subagentPollMs, type PollBackoffController, type TurnsUse } from '@client/src/cv/pollPlan';
 import { applyPendingJoins } from '@client/src/cv/joinPlan';
 import { askCounts, asks } from '@client/src/cv/projectData';
-import { mergeOlderRoom, mergeRoomResponse, mergeTopicTurns, olderRoomBefore, type RoomWithFloor } from '@client/src/data/roomFloor';
+import { mergeOlderRoom, mergeRoomCatchUp, mergeRoomResponse, mergeTopicTurns, olderRoomBefore, roomNeedsCatchUp, type RoomWithFloor } from '@client/src/data/roomFloor';
 import { isTopicSseConnected } from './use-turn-stream';
 import { loadCachedSnapshot, saveCachedSnapshot } from '@client/src/data/snapCache';
 import { dropOptimistic, postOutboxReconciled, putOptimistic, recheckAwaitingOps, shortOpWaitMs, trackOp, waitOutbox, watchAwaitingOps } from '@client/src/cv/sendOp';
@@ -401,6 +401,29 @@ export const ROOM_KEY = ['room'] as const;
  */
 export const roomKey = (project?: string | null): readonly unknown[] => (project ? [...ROOM_KEY, 'project', project] : ROOM_KEY);
 
+/** 拉取房间（首屏或增量），当增量被服务端截断且可能存在中间缺段时自动补拉最近一页对齐防断层 */
+async function fetchAndMergeRoom(
+  qc: QueryClient,
+  key: readonly unknown[],
+  project: string | null,
+  signal?: AbortSignal,
+): Promise<RoomWithFloor> {
+  const prev: RoomWithFloor | undefined = qc.getQueryData<RoomWithFloor>(key);
+  const after: string | null = prev?.cursor ?? null;
+  const res: RoomResponse = await fetchRoom(after, after ? { project, signal } : { limit: ROOM_FIRST, project, signal });
+  const cur: RoomWithFloor | undefined = qc.getQueryData<RoomWithFloor>(key) ?? prev;
+  if (after && cur && typeof roomNeedsCatchUp === 'function' && roomNeedsCatchUp(cur, res)) {
+    const full: RoomResponse = await fetchRoom(null, { limit: ROOM_FIRST, project, signal });
+    const latest: RoomWithFloor | undefined = qc.getQueryData<RoomWithFloor>(key) ?? cur;
+    return typeof mergeRoomCatchUp === 'function'
+      ? mergeRoomCatchUp(latest, res, full)
+      : mergeRoomResponse(latest, full);
+  }
+  return after
+    ? mergeRoomResponse(cur, res)
+    : mergeRoomResponse(cur, res, { full: true });
+}
+
 /** 大厅的几路轮次：按 cursor 增量取，按 key 合并（同一轮的新内容覆盖旧的），发件取最新的。第一次只取最近 ROOM_FIRST 条（K3），往上翻再取。
  * project：专项页的负责人对话只取这个专项的（T1144） */
 export function useRoomTurns(enabled = true, project: string | null = null) {
@@ -410,12 +433,10 @@ export function useRoomTurns(enabled = true, project: string | null = null) {
   return useQuery<RoomWithFloor>({
     queryKey: key,
     queryFn: async ({ signal }): Promise<RoomWithFloor> => {
-      const prev: RoomWithFloor | undefined = qc.getQueryData<RoomWithFloor>(key);
-      const after: string | null = prev?.cursor ?? null;
       try {
-        const res: RoomResponse = await fetchRoom(after, after ? { project, signal } : { limit: ROOM_FIRST, project, signal });
+        const merged: RoomWithFloor = await fetchAndMergeRoom(qc, key, project, signal);
         getChannelPollCtrl('room')?.recordFetchAt();
-        return mergeRoomResponse(qc.getQueryData<RoomWithFloor>(key) ?? prev, res);
+        return merged;
       } catch (err) {
         getChannelPollCtrl('room')?.recordFailure();
         throw err;
@@ -473,12 +494,7 @@ export function loadOlderRoom(qc: QueryClient, project: string | null = null): P
 export function prefetchRoom(qc: QueryClient): void {
   void qc.prefetchQuery({
     queryKey: ROOM_KEY,
-    queryFn: async ({ signal }): Promise<RoomWithFloor> => {
-      const prev: RoomWithFloor | undefined = qc.getQueryData<RoomWithFloor>(ROOM_KEY);
-      const after: string | null = prev?.cursor ?? null;
-      const res: RoomResponse = await fetchRoom(after, after ? { signal } : { limit: ROOM_FIRST, signal });
-      return mergeRoomResponse(qc.getQueryData<RoomWithFloor>(ROOM_KEY) ?? prev, res);
-    },
+    queryFn: ({ signal }): Promise<RoomWithFloor> => fetchAndMergeRoom(qc, ROOM_KEY, null, signal),
     staleTime: 5000,
     gcTime: KEEP_MS,
   });
@@ -490,12 +506,7 @@ export function prefetchProjectRoom(qc: QueryClient, project: string): void {
   const key: readonly unknown[] = roomKey(project);
   void qc.prefetchQuery({
     queryKey: key,
-    queryFn: async ({ signal }): Promise<RoomWithFloor> => {
-      const prev: RoomWithFloor | undefined = qc.getQueryData<RoomWithFloor>(key);
-      const after: string | null = prev?.cursor ?? null;
-      const res: RoomResponse = await fetchRoom(after, after ? { project, signal } : { limit: ROOM_FIRST, project, signal });
-      return mergeRoomResponse(qc.getQueryData<RoomWithFloor>(key) ?? prev, res);
-    },
+    queryFn: ({ signal }): Promise<RoomWithFloor> => fetchAndMergeRoom(qc, key, project, signal),
     staleTime: 5000,
     gcTime: KEEP_MS,
   });

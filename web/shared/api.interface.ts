@@ -1044,6 +1044,8 @@ export interface RoomResponse {
   collabs?: CollabView[];
   /** K3（T1082）：不带 after 时才有；大厅更早处还有没有轮次 */
   has_more?: boolean;
+  /** 可选（保持 v63 契约兼容）：增量（after）查询命中某路行数上限被截断；前端据以补拉最近一页对齐防缺段 */
+  truncated?: boolean;
   /** v63：本批次涉及话题在库中最新 max(seq)，用于在 seq 整体前移删除尾部旧行后清理已删轮次 */
   topic_max_seq?: Record<string, number>;
 }

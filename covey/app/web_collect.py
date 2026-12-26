@@ -64,7 +64,7 @@ EXTRA_KEPT = 1024  # Ended turns whose process and plan are kept (Collector.ende
 HOT_PRINTS_KEPT = 64  # Bounded hot-topic payload cache.
 PRINTS_KEPT = 512  # Bounded pass-input fingerprint cache.
 FILES_GOING, FILES_SETTLED = 15.0, 300.0  # Seconds a turn's 产物 are kept before they are read again: while one goes up, and after.
-RECEIPTS_KEPT = 200  # The newest receipts of a project's inbox that are looked at.
+MEMBER_ENDS_KEPT = 256  # Max projects kept in _member_ends_cache / receipts to bound memory while preserving all receipts per project.
 EDIT_PREFIX = "edit-"  # The message id of the owner's edit sent into a running task (app/source_watch.py): edit-<message id>-<stamp>.
 UNSTARTED_WORDS = "没开工，已取消"  # The line under the owner's words whose task was cancelled before it started (its record's reason after it).
 # The line under the owner's words whose task waits for 开始 on its launch card (``start_turn``); the page puts 等你： before it.
@@ -1749,23 +1749,39 @@ class Collector:
         return out
 
     def member_ends(self, state, project) -> list:
-        """[(time, "T34 做完了")] of the project's inbox: only the receipts of a member's end, which the owner reads as they are."""
+        """[(time, "T34 做完了")] of the project's inbox: every receipt of a member's end, ordered stably.
+
+        Never slices to a fixed tail (dropping older receipts would shift every later lead line's seq and overwrite
+        older rows on the web page). On transient OSError or missing folder stamp, keeps any previously cached ends
+        without refreshing the cache clock so the next pass retries while seq stays stable."""
         pid = project["id"]
         folder = project_lead.inbox_dir(state, pid)
         stamp = file_stamp(folder)
         clock = time.monotonic()
         cached = self._member_ends_cache.get(pid)
+        last = list(cached[3]) if cached is not None else []
+        if stamp is None:
+            return last
         if cached is not None and cached[0] == stamp and cached[2] and clock - cached[1] < FOLDER_SECONDS:
-            return cached[3]
+            return last
         try:
-            names = sorted(path.name for path in folder.glob("*.json"))[-RECEIPTS_KEPT:]
+            names = sorted(path.name for path in folder.glob("*.json"))
         except OSError:
-            return []
+            return last
         seen = self.receipts.setdefault(pid, {})
         for name in names:
             if name not in seen:
-                row = read_object(folder / name)
-                seen[name] = row if row.get("kind") == "thread_end" else {}
+                try:
+                    raw = (folder / name).read_text(encoding="utf-8")
+                except OSError:
+                    if cached is not None:
+                        return last
+                    continue
+                try:
+                    row = fast_json.loads(raw)
+                except ValueError:
+                    row = {}
+                seen[name] = row if isinstance(row, dict) and row.get("kind") == "thread_end" else {}
         for name in set(seen) - set(names):
             seen.pop(name, None)
         found = []
@@ -1774,7 +1790,13 @@ class Collector:
             words = web_turns.event_words(row.get("text"))
             if words:
                 found.append((float(row.get("at") or 0), words))
-        self._member_ends_cache[pid] = (stamp, clock, settled(stamp), found)
+        found.sort(key=lambda pair: pair[0])
+        self._member_ends_cache.pop(pid, None)
+        self._member_ends_cache[pid] = (stamp, clock, settled(stamp), tuple(found))
+        while len(self._member_ends_cache) > MEMBER_ENDS_KEPT:
+            evicted = next(iter(self._member_ends_cache))
+            self._member_ends_cache.pop(evicted, None)
+            self.receipts.pop(evicted, None)
         return found
 
     # -- a running turn -----------------------------------------------------------------------------------------------------

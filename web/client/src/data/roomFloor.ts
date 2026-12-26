@@ -188,13 +188,69 @@ function isRelocatedStaleTurn(
   return false;
 }
 
+function isRoomPinnedTurn(t: TurnView): boolean {
+  return t.status === 'running' || t.status === 'waiting';
+}
+
+function regularMinAt(ts: readonly TurnView[]): number | undefined {
+  let min = Infinity;
+  for (const t of ts) {
+    if (isRoomPinnedTurn(t)) continue;
+    const at: number = turnAt(t);
+    if (at > 0 && at < min) min = at;
+  }
+  return Number.isFinite(min) ? min : undefined;
+}
+
+/**
+ * 手里那份和刚取到的最近一页之间缺了一段：这一页前面还有更早的（has_more），手里最新的常规轮次却比这一页的起点（pageFloor）还早。
+ * 两份直接并在一起，中间那段既不画，往上翻也取不到（下界沿用手里那份的）。
+ */
+export function roomPageGap(
+  prevTurns: readonly TurnView[],
+  res: RoomResponse,
+  pageFloor: number | undefined,
+): boolean {
+  if (res.has_more !== true || pageFloor === undefined) return false;
+  return !prevTurns.some((t: TurnView) => !isRoomPinnedTurn(t) && turnAt(t) >= pageFloor);
+}
+
+/**
+ * 增量被服务端截断（truncated=true）时，中间会不会缺一段、要不要另取最近一页补：
+ * 每一路都从最新的往回取，超过上限才截断，被截掉的只会比带回来的更早。
+ * 带回来的常规轮次手里都有（或比往上翻的下界还早，翻得到），就没缺；60s 游标重叠期间不会每次多取一页。
+ */
+export function roomNeedsCatchUp(prev: RoomWithFloor | undefined, inc: RoomResponse): boolean {
+  if (!prev || !inc.truncated) return false;
+  const held = new Set<string>(prev.turns.map((t: TurnView) => t.key));
+  const floor: number = floorOf(prev) ?? regularMinAt(prev.turns) ?? minAt(prev.turns) ?? 0;
+  return inc.turns.some((t: TurnView) => !isRoomPinnedTurn(t) && !held.has(t.key) && turnAt(t) >= floor);
+}
+
+function stripTransientRoomFlags(res: RoomResponse): RoomResponse {
+  if (!('truncated' in res)) return res;
+  const { truncated: _truncated, ...rest } = res;
+  return rest;
+}
+
+export interface MergeRoomOptions {
+  /** 整页刷新（无 after 游标或截断补拉后的最新一页）：若与手里旧数据接不上（存在中间断层），整份替换为新页 */
+  full?: boolean;
+}
+
 /** 首次拉取或增量（after）合并：首次记下首屏下界，增量沿用旧下界不被重推的更早旧行拉低；
  *  服务端 /api/room 增量查询在未触及对应桶上限时始终带回仍在库中的 status='running' 及更新过的轮次，
  *  未截断且未出现在本次响应中的旧 running 行已被服务端按 last_seq 清理（如负责人静默唤醒被停止/结束），必须移除；
  *  若响应携带 topic_max_seq（或检出同任务/重排迁移），同步清理因 seq 整体前移已被服务端删除的尾部旧行，防止双气泡残留；
- *  触及桶上限被截断时不误删仍在库中的历史记录。 */
-export function mergeRoomResponse(prev: RoomWithFloor | undefined, res: RoomResponse): RoomWithFloor {
-  if (!prev || prev.butler_key !== res.butler_key) return withFloor(res, minAt(res.turns));
+ *  触及桶上限被截断时不误删仍在库中的历史记录；整页刷新与旧数据接不上时整份替换防中间永久缺段。 */
+export function mergeRoomResponse(
+  prev: RoomWithFloor | undefined,
+  res: RoomResponse,
+  opts: MergeRoomOptions = {},
+): RoomWithFloor {
+  const cleanRes: RoomResponse = stripTransientRoomFlags(res);
+  const pageFloor: number | undefined = regularMinAt(cleanRes.turns) ?? minAt(cleanRes.turns);
+  if (!prev || prev.butler_key !== cleanRes.butler_key) return withFloor(cleanRes, pageFloor);
   const nextKeys = new Set<string>();
   const topicCounts = new Map<string, number>();
   const maxFinishedAgentSeqByTopic = new Map<string, number>();
@@ -205,7 +261,7 @@ export function mergeRoomResponse(prev: RoomWithFloor | undefined, res: RoomResp
   };
   let relayedCount = 0;
   for (const t of prev.turns) noteFinishedAgent(t);
-  for (const t of res.turns) {
+  for (const t of cleanRes.turns) {
     nextKeys.add(t.key);
     noteFinishedAgent(t);
     if (t.relayed_at) {
@@ -215,8 +271,8 @@ export function mergeRoomResponse(prev: RoomWithFloor | undefined, res: RoomResp
       topicCounts.set(topicKey, (topicCounts.get(topicKey) ?? 0) + 1);
     }
   }
-  const relocated = buildRelocatedMaps(prev.turns, res.turns);
-  const topicMaxSeq = res.topic_max_seq;
+  const relocated = buildRelocatedMaps(prev.turns, cleanRes.turns);
+  const topicMaxSeq = cleanRes.topic_max_seq;
   const protectedKeys = new Set<string>(prev.truncatedKeys ?? []);
   for (const key of nextKeys) protectedKeys.delete(key);
   const byKey = new Map<string, TurnView>();
@@ -233,7 +289,7 @@ export function mergeRoomResponse(prev: RoomWithFloor | undefined, res: RoomResp
     }
     if (t.status === 'running' && !nextKeys.has(t.key)) {
       const keepProtected: boolean = protectedKeys.has(t.key);
-      const truncatedNow: boolean = !keepProtected && isRoomBucketTruncated(prev, res, t, topicCounts, relayedCount);
+      const truncatedNow: boolean = !keepProtected && (res.truncated === true || isRoomBucketTruncated(prev, res, t, topicCounts, relayedCount));
       if (keepProtected || truncatedNow) {
         const topicKey: string = t.topic_key ?? '';
         const superseded: boolean = t.role === 'agent' && (maxFinishedAgentSeqByTopic.get(topicKey) ?? 0) > t.seq;
@@ -252,21 +308,51 @@ export function mergeRoomResponse(prev: RoomWithFloor | undefined, res: RoomResp
     }
     byKey.set(t.key, t);
   }
-  for (const t of res.turns) byKey.set(t.key, mergeRunningTurnPair(byKey.get(t.key), t));
+  if (opts.full && roomPageGap([...byKey.values()], cleanRes, pageFloor)) {
+    return withFloor(cleanRes, pageFloor);
+  }
+  for (const t of cleanRes.turns) byKey.set(t.key, mergeRunningTurnPair(byKey.get(t.key), t));
   for (const key of protectedKeys) {
     if (!byKey.has(key)) protectedKeys.delete(key);
   }
   const turns: TurnView[] = [...byKey.values()];
-  const collabs = prev.collabs || res.collabs ? mergeCollabs(prev.collabs, res.collabs) : undefined;
+  const collabs = prev.collabs || cleanRes.collabs ? mergeCollabs(prev.collabs, cleanRes.collabs) : undefined;
   const { has_more: _hm, ...rest } = {
-    ...res,
+    ...cleanRes,
     turns,
-    cursor: res.cursor ?? prev.cursor,
+    cursor: cleanRes.cursor ?? prev.cursor,
     ...(collabs?.length ? { collabs } : {}),
   };
-  const floor: number | undefined = turns.length ? (floorOf(prev) ?? minAt(turns) ?? minAt(res.turns)) : undefined;
+  const floor: number | undefined = turns.length ? (floorOf(prev) ?? minAt(turns) ?? pageFloor) : undefined;
   const merged: RoomResponse = prev.has_more === undefined ? rest : { ...rest, has_more: prev.has_more };
   return withFloor(merged, floor, protectedKeys.size > 0 ? [...protectedKeys] : undefined);
+}
+
+/**
+ * 增量被截断、中间可能缺一段（roomNeedsCatchUp）时，用随后另取的最近一页 page 补齐：
+ * - 先判断 page 与手里原来那份 prev 是否接得上：接不上只留最近一页（整份换掉清断层）；
+ * - 接得上则先并增量 inc、再并更新的最近一页 page，避免 inc 的旧水位/旧发件盖掉这中间新到的轮次。
+ */
+export function mergeRoomCatchUp(
+  prev: RoomWithFloor,
+  inc: RoomResponse,
+  page: RoomResponse,
+): RoomWithFloor {
+  const cleanPage: RoomResponse = stripTransientRoomFlags(page);
+  const pageFloor: number | undefined = regularMinAt(cleanPage.turns) ?? minAt(cleanPage.turns);
+  const topicMaxSeq = inc.topic_max_seq ?? cleanPage.topic_max_seq;
+  const trimmedPrev: TurnView[] = topicMaxSeq
+    ? prev.turns.filter((t: TurnView) => {
+        const tk: string = t.topic_key ?? '';
+        const serverMax = tk in topicMaxSeq ? topicMaxSeq[tk] : undefined;
+        return typeof serverMax !== 'number' || !Number.isFinite(serverMax) || t.seq <= serverMax;
+      })
+    : prev.turns;
+  if (roomPageGap(trimmedPrev, cleanPage, pageFloor)) {
+    return mergeRoomResponse(prev, cleanPage, { full: true });
+  }
+  const afterInc: RoomWithFloor = mergeRoomResponse(prev, inc);
+  return mergeRoomResponse(afterInc, cleanPage, { full: true });
 }
 
 const TURNS_INCREMENTAL_LIMIT = 500;

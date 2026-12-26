@@ -1217,19 +1217,19 @@ export class WorkbenchQueryService {
       if (scope) {
         return this.db.execute(sql`select ${cols} from ${butlerToLead(butler, scope.lead)}
           ${since ? sql`where (u._updated_at > ${since}::timestamptz or ans.at > ${since}::timestamptz or u.status = 'running')` : sql``}
-          order by u.seq desc limit ${ROOM_BUTLER}`);
+          order by u.seq desc limit ${ROOM_BUTLER + 1}`);
       }
-      return this.db.execute(sql`select * from (select ${cols} from turns u where u.topic_key = ${butler} and ${onNode('u', '')} ${fresh} order by u.seq desc limit ${ROOM_BUTLER}) x`);
+      return this.db.execute(sql`select * from (select ${cols} from turns u where u.topic_key = ${butler} and ${onNode('u', '')} ${fresh} order by u.seq desc limit ${ROOM_BUTLER + 1}) x`);
     };
-    const [mine, leads, relayed, outRes, collabRes, cursorRes] = await Promise.all([
+    const [mineRes, leadsRes, relayedRes, outRes, collabRes, cursorRes] = await Promise.all([
       butlerTurns(),
       scope
         ? this.db.execute(sql`select ${cols} from turns u where u.topic_key = ${scope.lead} and ${onNode('u', '')} and u.role <> 'event' ${fresh}
-            order by u.seq desc limit ${ROOM_LEAD}`)
+            order by u.seq desc limit ${ROOM_LEAD + 1}`)
         : this.db.execute(sql`select * from (select ${cols}, row_number() over (partition by u.topic_key order by u.seq desc) as rn
-            from turns u where u.topic_key in (select key from topics t where t.data->>'kind' = 'lead' and ${onNode('t', '')}) and ${onNode('u', '')} ${fresh}) x where x.rn <= ${ROOM_LEAD}`),
+            from turns u where u.topic_key in (select key from topics t where t.data->>'kind' = 'lead' and ${onNode('t', '')}) and ${onNode('u', '')} ${fresh}) x where x.rn <= ${ROOM_LEAD + 1}`),
       this.db.execute(sql`select ${cols} from turns u
-          where ${RELAYED} and ${onNode('u', '')}${scope ? sql` and ${inKeys(sql`u.topic_key`, scope.topics)}` : sql``} ${fresh} order by ${RELAYED_AT} desc limit ${ROOM_RELAYED}`),
+          where ${RELAYED} and ${onNode('u', '')}${scope ? sql` and ${inKeys(sql`u.topic_key`, scope.topics)}` : sql``} ${fresh} order by ${RELAYED_AT} desc limit ${ROOM_RELAYED + 1}`),
       this.db.execute(sql`select seq::int as seq, op_id, kind, topic_key, project_key, ${OUT_PAYLOAD}, state, message, _created_at as created_at
           from outbox o where o.kind = 'say' and coalesce(o.payload->>'_node', '') = ''
             and (o.topic_key is null or o.topic_key = '' or not exists (
@@ -1242,7 +1242,30 @@ export class WorkbenchQueryService {
         .catch((e: unknown) => { if (missingTable(e)) return []; throw e; }),
       this.db.execute(sql`select now() - make_interval(secs => ${CURSOR_OVERLAP_S}) as c`),
     ]);
-    const rows: RoomRow[] = [...asRows<RoomRow>(mine), ...asRows<RoomRow>(leads), ...asRows<RoomRow>(relayed)];
+    // 多查一条判断截断：刚好取满上限不算截断，真正超过才置 truncated=true
+    let truncated = false;
+    const rawMine: RoomRow[] = asRows<RoomRow>(mineRes);
+    const mine: RoomRow[] = rawMine.length > ROOM_BUTLER ? (truncated = true, rawMine.slice(0, ROOM_BUTLER)) : rawMine;
+    const rawLeads: (RoomRow & { rn?: number | string })[] = asRows<RoomRow & { rn?: number | string }>(leadsRes);
+    let leads: RoomRow[];
+    if (scope) {
+      leads = rawLeads.length > ROOM_LEAD ? (truncated = true, rawLeads.slice(0, ROOM_LEAD)) : rawLeads;
+    } else {
+      const leadCounts = new Map<string, number>();
+      leads = [];
+      for (const r of rawLeads) {
+        const c: number = (leadCounts.get(r.topic_key) ?? 0) + 1;
+        leadCounts.set(r.topic_key, c);
+        if (c > ROOM_LEAD) {
+          truncated = true;
+        } else {
+          leads.push(r);
+        }
+      }
+    }
+    const rawRelayed: RoomRow[] = asRows<RoomRow>(relayedRes);
+    const relayed: RoomRow[] = rawRelayed.length > ROOM_RELAYED ? (truncated = true, rawRelayed.slice(0, ROOM_RELAYED)) : rawRelayed;
+    const rows: RoomRow[] = [...mine, ...leads, ...relayed];
     const { turns } = this.roomTurns(rows, since);
     const maxSeqKeys: string[] = [...new Set<string>([
       ...rows.map((r: RoomRow) => r.topic_key),
@@ -1270,6 +1293,7 @@ export class WorkbenchQueryService {
       turns,
       outbox: asRows<OutboxView>(outRes),
       cursor,
+      ...(since && truncated ? { truncated: true } : {}),
       ...(collabs.length ? { collabs } : {}),
       ...(Object.keys(topicMaxSeq).length ? { topic_max_seq: topicMaxSeq } : {}),
     };
