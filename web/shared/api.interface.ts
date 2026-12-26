@@ -1480,9 +1480,32 @@ export interface SettingsConfigPage {
   council?: SettingsConfigCouncil;
   /** 主副线静默免打扰配置（开了 COVEY_SIDE_QUIET 才有）：静默开关、开始/结束时间、生效星期与时区 */
   lane_quiet?: SettingsLaneQuiet;
+  /** 外部脚本、环境变量或 settings.json 固定/钉死 Claude Code 模型版本时的只读提醒与解除步骤 */
+  model_overrides?: SettingsModelOverrides;
   more: SettingsRow[];
   more_note: string;
   locked: string;
+}
+export interface SettingsModelOverrideItem {
+  harness: string;
+  tier: string;
+  var: string;
+  source: 'bridge_env' | 'manager_env' | 'shell_env' | 'claude_settings' | 'wrapper' | string;
+  source_label: string;
+  path?: string;
+  pinned: string;
+  pinned_display: string;
+  native: string;
+  native_display: string;
+  stale: boolean;
+  summary: string;
+}
+export interface SettingsModelOverrides {
+  status: 'stale' | 'pinned';
+  headline: string;
+  detail: string;
+  items: SettingsModelOverrideItem[];
+  steps: string[];
 }
 export interface SettingsWorkspaceItem {
   name: string;

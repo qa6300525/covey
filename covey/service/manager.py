@@ -23,7 +23,7 @@ import time
 from urllib.parse import urlsplit
 
 from covey.core import env as cenv
-from covey.core import keychain
+from covey.core import keychain, model_overrides
 from covey.core.paths import entry_script, service_root
 from covey.core.file_lock import file_lock
 from covey.service import memguard, web_selfhost
@@ -116,10 +116,12 @@ def runtime_environment(environ=None):
 
 
 def service_environment(base, saved):
-    """The environment of a service's process: ``base`` (the Manager's own) with the manifest's settings over it under
+    """The environment of a service's process: ``base`` (the Manager's own, with stale model override variables
+    stripped so a Bridge restart never inherits old pinned models) with the manifest's settings over it under
     either spelling, the Manager's marker, and both spellings of every setting (a task process of an older release
     reads only the LARK_BRIDGE_ names)."""
     env = dict(base)
+    model_overrides.strip_model_override_env(env)
     for name in saved:
         for spelling in cenv.spellings(name):
             env.pop(spelling, None)
@@ -632,6 +634,9 @@ class Manager:
         signal.signal(signal.SIGINT, lambda *_: self.stop.set())
         threading.Thread(target=self.health_server, args=(lock,), daemon=True).start()
         say(f"manager started pid={os.getpid()} release={Path(__file__).resolve().parents[2].name}")
+        dropped_models = model_overrides.strip_model_override_env(os.environ)
+        if dropped_models:
+            say(f"manager environment: stale model override {', '.join(dropped_models)} left out")
         try:
             while not self.stop.is_set():
                 required_mount = cenv.get('COVEY_REQUIRED_MOUNT')
@@ -694,16 +699,20 @@ LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
 def outside_turn(environ):
-    """``environ`` for a Manager to start from, and so its Bridges: in a shell of a turn (it has a task directory),
-    without what that turn alone had (TURN_ONLY_ENV, AGY_LLM_GATEWAY_*, an ANTHROPIC_BASE_URL on this machine and the
-    keys beside it). Kept, every Harness of every service went on sending to a relay that ended with that turn.
-    Anywhere else, as it is: the owner's own settings (an upstream ANTHROPIC_BASE_URL) stay."""
-    if TASK_DIR_ENV not in environ:  # A task runner sets both spellings; one of an older release only the old one.
-        return dict(environ)
-    relay = urlsplit(environ.get("ANTHROPIC_BASE_URL") or "").hostname in LOOPBACK_HOSTS
-    return {name: value for name, value in environ.items()
-            if name not in TURN_ONLY_ENV and not name.startswith("AGY_LLM_GATEWAY_")
-            and not (relay and name in TURN_RELAY_ENV)}
+    """``environ`` for a Manager to start from, and so its Bridges: in a shell of a turn (it has a task directory, in
+    either spelling: a task runner of an older release set only the old one), without what that turn alone had
+    (TURN_ONLY_ENV, AGY_LLM_GATEWAY_*, an ANTHROPIC_BASE_URL on this machine and the keys beside it). Kept, every Harness
+    of every service went on sending to a relay that ended with that turn. Anywhere else the owner's own settings (an
+    upstream ANTHROPIC_BASE_URL) stay. Either way without stale Claude model override variables
+    (ANTHROPIC_MODEL / ANTHROPIC_DEFAULT_*_MODEL / ANTHROPIC_SMALL_FAST_MODEL)."""
+    kept = dict(environ)
+    if TASK_DIR_ENV in environ:  # A task runner sets both spellings; one of an older release only the old one.
+        relay = urlsplit(environ.get("ANTHROPIC_BASE_URL") or "").hostname in LOOPBACK_HOSTS
+        kept = {name: value for name, value in environ.items()
+                if name not in TURN_ONLY_ENV and not name.startswith("AGY_LLM_GATEWAY_")
+                and not (relay and name in TURN_RELAY_ENV)}
+    model_overrides.strip_model_override_env(kept)
+    return kept
 
 
 def manager_environment(root):

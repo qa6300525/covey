@@ -100,6 +100,34 @@
 .cv .st-warn{font-size:12.5px;color:var(--wait)}
 .cv .st-login{display:flex;align-items:center;gap:8px;margin:0 2px 10px;flex-wrap:wrap}
 .cv .st-problems{margin:0 0 12px;padding:8px 14px 8px 28px;border:1px solid color-mix(in srgb,var(--wait) 35%,transparent);border-radius:10px;background:color-mix(in srgb,var(--wait) 8%,transparent);color:var(--wait);font-size:12.5px;line-height:1.6}
+/* 外部模型覆写只读提醒条（设置 → 模型顶部；仅使用 settings.css / themes.css 既有 CSS 变量 token） */
+.cv .st-ov{margin:0 0 16px;padding:12px 16px;border:1px solid var(--line);border-radius:12px;background:var(--s2);color:var(--t1)}
+.cv .st-ov.stale{border-color:color-mix(in srgb,var(--wait) 38%,var(--line));background:color-mix(in srgb,var(--wait) 8%,var(--s1))}
+.cv .st-ov-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.cv .st-ov-title{display:inline-flex;align-items:center;gap:8px;min-width:0}
+.cv .st-ov-ico{width:16px;height:16px;flex:none;color:var(--t2)}
+.cv .st-ov.stale .st-ov-ico{color:var(--wait)}
+.cv .st-ov-h{font-size:13.5px;font-weight:600;line-height:1.45;color:var(--t1)}
+.cv .st-ov.stale .st-ov-h{color:var(--wait)}
+.cv .st-ov-toggle{display:inline-flex;align-items:center;gap:4px;min-height:28px;padding:2px 8px;border:1px solid var(--line2);border-radius:8px;background:var(--s1);color:var(--t2);font-size:12px;font-weight:500;line-height:1.4;cursor:pointer;transition:background-color .15s,color .15s}
+@media (hover:hover){.cv .st-ov-toggle:hover{background:var(--hover);color:var(--t1)}}
+.cv .st-ov-toggle:focus-visible{outline:2px solid var(--a1);outline-offset:2px}
+.cv .st-ov-chev{width:14px;height:14px;flex:none;transition:transform .15s}
+.cv .st-ov-chev.open{transform:rotate(180deg)}
+.cv .st-ov-desc{margin:6px 0 0;font-size:12px;line-height:1.55;color:var(--t2)}
+.cv .st-ov-list{list-style:none;margin:12px 0 0;padding:0;border-top:1px solid var(--line)}
+.cv .st-ov-row{display:flex;flex-direction:column;gap:4px;padding:8px 0;border-bottom:1px solid var(--line)}
+.cv .st-ov-row:last-child{border-bottom:0;padding-bottom:0}
+.cv .st-ov-main{display:flex;align-items:baseline;flex-wrap:wrap;gap:6px 8px}
+.cv .st-ov-tier{display:inline-block;padding:1px 6px;border-radius:6px;background:var(--s1);border:1px solid var(--line2);font-size:12px;font-weight:600;color:var(--t1)}
+.cv .st-ov-val{font-size:13px;font-weight:500;color:var(--t1);overflow-wrap:anywhere}
+.cv .st-ov-arrow{font-weight:600;color:var(--wait)}
+.cv .st-ov-meta{display:flex;align-items:center;flex-wrap:wrap;gap:4px 8px;font-size:12px;line-height:1.45;color:var(--t3)}
+.cv .st-ov-code{padding:1px 6px;border-radius:4px;background:var(--s1);color:var(--t2);font:11px/1.4 var(--mono);overflow-wrap:anywhere}
+.cv .st-ov-guide{margin-top:12px;padding-top:8px;border-top:1px solid var(--line)}
+.cv .st-ov-gh{font-size:12px;font-weight:600;color:var(--t2);margin-bottom:4px}
+.cv .st-ov-steps{list-style:decimal;margin:0;padding-left:20px;font-size:12px;line-height:1.6;color:var(--t2);overflow-wrap:anywhere}
+.cv .st-ov-steps li+li{margin-top:4px}
 .cv .st-form{display:flex;flex-direction:column;gap:10px;padding:12px 16px}
 .cv .st-fl{display:grid;grid-template-columns:72px minmax(0,1fr);align-items:center;gap:10px;font-size:13px;color:var(--t2)}
 .cv .st-bar-in{margin:2px -16px -12px;border-top:1px solid var(--line)}
@@ -190,6 +218,8 @@
   .cv .st-time-inp{height:38px;font-size:14px}
   .cv .st-num-inp{height:38px}
   .cv .st-top{flex-wrap:wrap;align-items:center}
+  .cv .st-ov{padding:12px}
+  .cv .st-ov-toggle{min-height:40px;padding:6px 12px;font-size:13px}
 }
 .cv .st-list,.cv .lx-panel{container-type:inline-size}
 .cv .st-in.wide{max-width:1000px}

@@ -200,6 +200,22 @@ def serve(sock, snapshot, stop, log=None):
                 emit(f'health connection close failed: {type(exc).__name__}: {exc}')
 
 
+def _manager_env(environ, mountpoint):
+    """Environment for the Manager launched by the boot watchdog: strips stale ANTHROPIC_* model override pins
+    while keeping upstream URLs, credentials and runtime settings."""
+    env = {
+        k: v for k, v in environ.items()
+        if k not in ('ANTHROPIC_MODEL', 'ANTHROPIC_SMALL_FAST_MODEL')
+        and not (k.startswith('ANTHROPIC_DEFAULT_') and k.endswith('_MODEL'))
+    }
+    env.update({
+        'PYTHONDONTWRITEBYTECODE': '1',
+        'COVEY_REQUIRED_MOUNT': mountpoint,
+        'LARK_BRIDGE_REQUIRED_MOUNT': mountpoint,
+    })
+    return env
+
+
 class _ManagerWatch:
     """What the boot watchdog remembers between ticks about the Manager it keeps alive."""
 
@@ -255,9 +271,7 @@ class _ManagerWatch:
         try:
             self.child = subprocess.Popen(cfg['command'], stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                                           start_new_session=True,
-                                          env={**os.environ, 'PYTHONDONTWRITEBYTECODE': '1',
-                                               'COVEY_REQUIRED_MOUNT': cfg['mountpoint'],
-                                               'LARK_BRIDGE_REQUIRED_MOUNT': cfg['mountpoint']})
+                                          env=_manager_env(os.environ, cfg['mountpoint']))
         finally:
             if log != subprocess.DEVNULL:
                 closing, log = log, subprocess.DEVNULL

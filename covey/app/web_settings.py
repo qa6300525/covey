@@ -25,6 +25,7 @@ itself draws and writes with. Nothing here is a second copy of a rule.
 from __future__ import annotations
 
 import hashlib
+import os
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -40,7 +41,7 @@ from covey.cards.settings_hub import (ABOUT, CONFIG, DOCTOR, GROUPS, LABELS, MEM
 from covey.cards.workspace_manager import list_entries, tag_words, tail
 from covey.app import web_launch, web_panels
 from covey.app.access import free_talk_on
-from covey.core import butler, butler_settings, projects, web_sync
+from covey.core import butler, butler_settings, claude_retention, model_overrides, projects, web_sync
 from covey.core.state import Unreadable
 from covey.core.workspaces import add_workspace, load_config, missing_workspaces, remove_workspaces
 
@@ -137,11 +138,16 @@ class WebSettings:
         from covey.core.redaction import config_path as terms_path
         from covey.app.web_panels import joins_path
         catalogs = (state / "launch-models" / f"{name}.json" for name in self.apps())
-        for path in (butler_settings.path(state), config_path(state), terms_path(state), joins_path(state), *catalogs):
+        override_paths = (
+            state / "native-models" / model_overrides.OVERRIDE_CACHE_FILE,
+            claude_retention.settings_path(),
+        )
+        for path in (butler_settings.path(state), config_path(state), terms_path(state), joins_path(state), *catalogs, *override_paths):
             try:
                 out.append(path.stat().st_mtime_ns)
             except OSError:
                 out.append(0)
+        out.append(tuple(sorted(model_overrides.extract_model_override_env(os.environ).items())))
         health_dir = state / "backend-health"
         try:
             health_stamp = max((p.stat().st_mtime_ns for p in health_dir.glob("*.json")), default=0) if health_dir.is_dir() else 0
@@ -343,8 +349,21 @@ class WebSettings:
         from covey.core import lanes, placement
         if lanes.enabled():
             found["lane_quiet"] = lanes.load_config(ctx.state_dir, feishu_default=placement.feishu_quiet_env())
-        return {**found, "more": rows_of([cards.subagent_setting(settings)]), "more_note": cards.SUBAGENT_NOTE,
+        overrides = self.model_overrides_view(ctx)
+        return {**found,
+                **({"model_overrides": overrides} if overrides is not None else {}),
+                "more": rows_of([cards.subagent_setting(settings)]), "more_note": cards.SUBAGENT_NOTE,
                 "locked": cards.LOCKED if on else ""}
+
+    def model_overrides_view(self, ctx) -> dict | None:
+        """Read-only report of external Claude model pins for the web Settings Model tab; None when clean."""
+        if "claude" not in self.apps():
+            return None
+        try:
+            return model_overrides.report(ctx.state_dir, environ=os.environ, bridge_env=os.environ)
+        except Exception as exc:  # noqa: BLE001 - diagnostic banner never blocks settings snapshot
+            self.env.runtime.log(f"web settings model overrides unreadable: {type(exc).__name__}")
+            return None
 
     def council(self, settings) -> dict:
         """配置's 多模型讨论室 defaults (core/butler_settings.py CouncilDefaults)."""

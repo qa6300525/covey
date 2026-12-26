@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from covey.core.harness import backend_capabilities
-from covey.core.model_names import readable_model
+from covey.core.model_names import claude_version_name, readable_model
 from covey.core import gateways, model_health
 from covey.core.providers import RETIRED_PREFIXES, menu_name, provider_of
 from covey.core.roster import NAMES
@@ -201,7 +201,9 @@ def refresh_catalog(app, ctx, background: bool = False):
         recommendation = recommend(ctx, model, levels) if callable(recommend) else ''
         clean[model] = {'display_name': row.get('display_name') or model,
                         'levels': levels, 'default': row.get('default_reasoning_level') or '', 'recommended': recommendation,
-                        **({'family': family} if family else {})}
+                        **({'family': family} if family else {}),
+                        **({'resolved_model': row['resolved_model']} if row.get('resolved_model') else {}),
+                        **({'override_pinned': True} if row.get('override_pinned') else {})}
     write_json(ctx.state_dir / 'launch-models' / (app.spec.name + '.json'), {'updated_at': time.time(), 'models': clean},
                ensure_ascii=False)
     model_health.clear_unavailable_if_listed(ctx.state_dir, app.spec.name, clean.keys())
@@ -280,9 +282,8 @@ def shown_model(state_dir, harness, model):
             if ' · ' not in disp and disp.startswith('Claude ') and not disp.startswith(('Claude Share ', 'Claude Code ')):
                 disp = disp.removeprefix('Claude ')
             return disp
-    family = re.fullmatch(r"claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?:-\d{8})?", bare)
-    if family:
-        return f"{family[1].capitalize()} {family[2]}" + (f".{family[3]}" if family[3] else "")
+    if claude_name := claude_version_name(bare):
+        return claude_name
     return bare.rsplit('/', 1)[-1]
 
 

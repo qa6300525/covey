@@ -18,6 +18,7 @@ from covey.core.paths import service_root
 from covey.core import claude_retention
 from covey.core import env as cenv
 from covey.core import keychain
+from covey.core import model_overrides
 from covey.core.ignored_env import loosened
 from covey.core.switches import shown as switches_set
 from covey.service import doctor_words, web_selfhost
@@ -226,6 +227,30 @@ def retention_row(manifest):
     return row
 
 
+def model_overrides_row(manifest, identity=None, manager=None) -> dict | None:
+    """External model-pinning variables, Claude settings overrides, or wrapper pins for ``manifest``.
+
+    Independent advisory row: read-only, never modifies external configs, and never makes the service degraded.
+    """
+    try:
+        if not claude_enabled(manifest):
+            return None
+        manifest_env = manifest.get('environment') or {}
+        merged_env = {**os.environ, **manifest_env}
+        bridge_pid = identity.get('pid') if isinstance(identity, dict) and is_owned(identity) else None
+        mgr_proc = (manager or {}).get('process') if isinstance(manager, dict) else None
+        manager_pid = mgr_proc.get('pid') if isinstance(mgr_proc, dict) and is_owned(mgr_proc) else None
+        return model_overrides.report(
+            manifest.get('state_dir'),
+            environ=merged_env,
+            bridge_env=model_overrides.read_proc_model_overrides(bridge_pid),
+            manager_env=model_overrides.read_proc_model_overrides(manager_pid),
+            shell_env=os.environ,
+        )
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return None
+
+
 def diagnose(root, *, check_events=True, probe=False):
     manager = manager_health(str(root))
     manager_ok = bool(manager and is_owned(manager.get('process')) and manager.get('lag', 999) < 120)
@@ -249,6 +274,8 @@ def diagnose(root, *, check_events=True, probe=False):
         if (found := project_memory_row(manifest['state_dir'])) is not None:
             row['project_memory'] = found  # Project memory waterline diagnostics: read-only, never makes the service degraded.
         if manifest['desired_state'] != 'running':
+            if (found := model_overrides_row(manifest, manager=manager)) is not None:
+                row['model_overrides'] = found  # External model pins: said, never makes the service degraded.
             row['status'] = 'stopped'
             services.append(row)
             continue
@@ -265,6 +292,8 @@ def diagnose(root, *, check_events=True, probe=False):
             row['devices'] = found
         if (found := web_selfhost_row(manifest)) is not None:
             row['web_selfhost'] = found  # Like devices: said, never makes the service degraded.
+        if (found := model_overrides_row(manifest, identity=identity, manager=manager)) is not None:
+            row['model_overrides'] = found  # External model pins: said, never makes the service degraded.
         if check_events and (health or {}).get('event_transport') == 'sdk':
             # COVEY_EVENT_TRANSPORT=sdk: there is no lark-cli bus; the Bridge's own consumers say whether they are up.
             consumers = (health or {}).get('consumers') or {}

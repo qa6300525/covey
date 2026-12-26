@@ -39,24 +39,38 @@ def readable_model(model_id):
 
 
 BRANDS = {'deepseek': 'DeepSeek'}
+_CLAUDE_VERSION_RE = re.compile(r'claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?:-\d{8})?$', re.I)
+
+
+def claude_version_name(model_id):
+    """Readable Claude tier and version from a full model id, or '' when it is not a versioned Claude id.
+    claude-opus-5-6 -> Opus 5.6, claude-opus-5-10 -> Opus 5.10, claude-haiku-4-5-20251001 -> Haiku 4.5."""
+    text = str(model_id or '').strip().rsplit('/', 1)[-1]
+    text = re.sub(r'\[[^\]]*\]$', '', text).strip()
+    match = _CLAUDE_VERSION_RE.fullmatch(text)
+    if not match:
+        return ''
+    return f'{match[1].capitalize()} {match[2]}' + (f'.{match[3]}' if match[3] else '')
 
 
 def model_name(model_id):
     """A job's recorded model as every page names it: the route a provider puts before it, the budget a preset ends with, a
-    context window in brackets and the brand the Harness already says left out; a version of single numbers joined by
-    dots. claude-opus-5-5 → Opus 5.5, router/claude-opus-5-5 → Opus 5.5, opus → Opus, opus[1m] → Opus,
-    acme/gpt-6-astra → GPT-6 Astra, gpt56_sol_reasoning_max → GPT-5.6 Sol; '' for none or the backend's own
-    default."""
+    context window in brackets and the brand the Harness already says left out; a version of single or two-digit numbers
+    joined by dots. claude-opus-5-5 → Opus 5.5, claude-opus-5-10 → Opus 5.10, router/claude-opus-5-5 → Opus 5.5,
+    opus → Opus, opus[1m] → Opus, acme/gpt-6-astra → GPT-6 Astra, gpt56_sol_reasoning_max → GPT-5.6 Sol; '' for none or
+    the backend's own default."""
     text = str(model_id or '').strip().rsplit('/', 1)[-1]
     text = re.sub(r'\[[^\]]*\]$', '', text).strip()
     preset = PRESET_RE.fullmatch(text)
     text = preset['base'] if preset else text
     if not text or text.lower() == 'default':
         return ''
+    if claude_name := claude_version_name(text):
+        return claude_name
     parts = [word for word in re.split('[-_]', text) if word]
     if parts[:1] == ['claude'] and len(parts) > 1:
         parts = parts[1:]
-    while len(parts) > 2 and re.fullmatch(r'\d', parts[-1]) and re.fullmatch(r'\d+', parts[-2]):
+    while len(parts) > 2 and re.fullmatch(r'\d{1,2}', parts[-1]) and re.fullmatch(r'\d+', parts[-2]):
         parts[-2:] = [parts[-2] + '.' + parts[-1]]
     return readable_model('-'.join(parts))
 
