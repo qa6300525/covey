@@ -35,6 +35,8 @@ from covey.core.usage import TurnTokens
 SESSION_RE = re.compile(r"session-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 # The dsh provider route is the gateway's name; dsh's own routes are deepseek-official and the pi-ai catalog.
 NO_GATEWAY = "没有配置给 dsh 用的模型网关（扩展的 GATEWAYS 或 harnesses.json 的 gateways），DeepSeek Harness 不可用"
+DEFAULT_MODEL = ""
+DEFAULT_REASONING_EFFORT = "high"
 # Native error codes the model service reports in turn_end (dsh 0.2.2's LLM_FAILURE_CODES, @deepseek-ai/dsh-llm). A
 # 401 or 403 is AUTH there, a gateway's spent daily quota too (headless_outcome tells that one by its words).
 AUTH_CODES = frozenset({"MISSING_CREDENTIAL", "INVALID_CREDENTIAL", "AUTH", "ACCOUNT_SIGN_IN_REQUIRED",
@@ -179,8 +181,8 @@ class DshBackend(BackendRuntime):
     def add_cli_args(self, parser):
         parser.add_argument("--dsh-cmd", default="dsh")
         parser.add_argument("--dsh-timeout", type=int, default=0)
-        parser.add_argument("--model", default="ali-deepseek-v4.1-flash")
-        parser.add_argument("--reasoning-effort", default="high")
+        parser.add_argument("--model", default=DEFAULT_MODEL)
+        parser.add_argument("--reasoning-effort", default=DEFAULT_REASONING_EFFORT)
 
     def build_config(self, args):
         return BackendConfig(args.model, args.reasoning_effort, args.dsh_timeout, shlex.split(args.dsh_cmd), True,
@@ -200,6 +202,35 @@ class DshBackend(BackendRuntime):
             raise ValueError(NO_GATEWAY)
         return found
 
+    def catalog_fingerprint(self, ctx):
+        """Stat-only fingerprint of the configured dsh gateway; changes wake background catalog refresh."""
+        found = gateways.dsh_gateway()
+        if found is None:
+            return (None,)
+        try:
+            key_present = bool(connection.api_key(found))
+        except ValueError:
+            key_present = False
+        try:
+            st = found.key_path().stat()
+            key_mark = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            key_mark = None
+        return (
+            found.name,
+            found.url(),
+            tuple(sorted(found.header_dict().items())),
+            found.default_protocol,
+            found.models,
+            found.key_env,
+            key_present,
+            key_mark,
+        )
+
+    def catalog_refresh_skip(self, ctx) -> bool:
+        """Skip periodic background refresh while no gateway is configured; explicit refresh still raises."""
+        return gateways.dsh_gateway() is None
+
     def model_catalog(self, ctx):
         found = gateways.dsh_gateway()
         return connection.cached_catalog(found, ctx.state_dir, connection.MESSAGES) if found else {}
@@ -214,7 +245,10 @@ class DshBackend(BackendRuntime):
     def normalize_model_settings(self, ctx, model, effort):
         found = self.gateway()
         if not model:
-            raise ValueError(f"dsh 必须选择 {found.display} 模型")
+            catalog = self.model_catalog(ctx)
+            if not catalog:
+                raise ValueError(f"dsh 必须选择 {found.display} 模型")
+            model = next(iter(catalog))
         connection.check_model(found, ctx.state_dir, connection.MESSAGES, model, effort)
         return model, effort
 
@@ -258,7 +292,7 @@ class DshBackend(BackendRuntime):
         return "dsh 权限模式：danger-full-access"
 
     def startup_lines(self, ctx):
-        return [f"dsh_cmd={ctx.backend_cmd} model={ctx.model} reasoning_effort={ctx.effort} home={native_home()}"]
+        return [f"dsh_cmd={ctx.backend_cmd} model={ctx.model or '(gateway first)'} reasoning_effort={ctx.effort} home={native_home()}"]
 
     def on_startup(self, ctx):
         ensure_private_dir(ctx.state_dir / "tmp")

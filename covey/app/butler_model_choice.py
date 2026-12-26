@@ -148,12 +148,39 @@ def resolve(topics, state_dir, chat, defaults, args=None, choices=None, *, probe
             model, sources["model"] = key.partition(":")[2], LAST
     if not model:
         model, sources["model"] = base.model, BRIDGE
-    key = key or (f"{name}:{model}" if f"{name}:{model}" in choices else "")
+    if not key and model:
+        found = find_choice(choices, f"{name}:{model}")
+        if found and found[0] in listed:
+            key = found[0]
+    backend = getattr(app, "backend", None)
+    resolver = getattr(backend, "resolve_default_settings", None)
     if model in ("", NATIVE):
-        # Whatever the Harness picks itself is no model its cards can name (T716 read 默认模型 on Antigravity).
+        # Whatever the Harness picks itself is no model its cards can name (T716 read 默认模型 on Antigravity):
+        # fall back to the Harness's first explicit catalog model (menu first, else resolver / local catalog).
         named = next(iter(explicit(listed)), "")
         if named:
             key, model = named, named.partition(":")[2]
+        elif callable(resolver):
+            resolved_model = resolver(base, "" if sources.get("model") == BRIDGE else model, "")[0]
+            if resolved_model:
+                model = resolved_model
+                found = find_choice(choices, f"{name}:{model}")
+                if found and found[0] in listed:
+                    key = found[0]
+        else:
+            catalog_fn = getattr(backend, "model_catalog", None)
+            if callable(catalog_fn):
+                try:
+                    cached = catalog_fn(base) or {}
+                except Exception:  # noqa: BLE001
+                    cached = {}
+                if isinstance(cached, dict) and cached:
+                    first_id = next((m for m in cached if m and m != NATIVE), "")
+                    if first_id:
+                        model = first_id
+                        found = find_choice(choices, f"{name}:{model}")
+                        if found and found[0] in listed:
+                            key = found[0]
     choice = choices.get(key)
     fallback_from = None
     if model:

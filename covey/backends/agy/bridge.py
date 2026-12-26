@@ -1398,25 +1398,74 @@ class AntigravityBackend(BackendRuntime):
                         **({"default_reasoning_level": row["default"]} if row.get("default") else {})}
                 for model, row in saved.items() if isinstance(row, dict)}
 
+    def _native_catalog_env(self, ctx, base=None):
+        """Native environment and selected account name for catalog probing and fingerprinting."""
+        env = native_env(self.environment(ctx)) if base is None else base
+        account = ""
+        try:
+            loaded = accounts.load(env)
+            if loaded:
+                records = accounts.Records(ctx.state_dir)
+                picked = accounts.pick(records.read(), loaded, "gemini", time.time(), agy_home.real_home(env))
+                if picked is not None:
+                    account = picked.name
+                    if picked.home is not None:
+                        env = {**env, "HOME": str(picked.home)}
+        except Exception:  # noqa: BLE001 - fingerprint/probe falls back to base env
+            pass
+        return env, account
+
+    def _login_held_fingerprint(self, ctx, base: dict) -> tuple | None:
+        """Auth-fingerprint tuple across every enabled account when all are held out for login or unsigned-in
+        with unchanged token file marks; None otherwise."""
+        if device_of(ctx):
+            return None
+        try:
+            listed = accounts.load(base)
+        except ValueError:
+            return None
+        if not listed:
+            return None
+        state = accounts.Records(ctx.state_dir).read()
+        logins = state.get("login")
+        logins = logins if isinstance(logins, dict) else {}
+        real = agy_home.real_home(base)
+        entries = []
+        for account in listed:
+            acc_env = base if account.home is None else {**base, "HOME": str(account.home)}
+            fp = agy_home.auth_fingerprint(acc_env)
+            row = logins.get(account.name)
+            held_by_record = (
+                isinstance(row, dict)
+                and row.get("reason") != "eligibility"
+                and row.get("mark", False) == accounts.login_mark(account, real)
+            )
+            if not held_by_record and agy_home.signed_in(acc_env):
+                return None
+            entries.append((account.name, fp))
+        return tuple(entries)
+
+    def _single_account_unlogged_fingerprint(self, ctx, base: dict):
+        """Auth fingerprint when running in single-account mode with no local agy login (token file or env); None otherwise."""
+        if device_of(ctx):
+            return None
+        try:
+            if accounts.load(base):
+                return None
+        except ValueError:
+            pass
+        if not agy_home.signed_in(base):
+            return agy_home.auth_fingerprint(base)
+        return None
+
     def catalog_fingerprint(self, ctx):
-        """Stat-only fingerprint of the active native Antigravity login, account, CLI binary, and refresh hint."""
+        """Stat-only fingerprint of the active native Antigravity login, account, CLI binary, refresh hint, and login-hold state."""
         if device_of(ctx):
             return None
         from covey.core.model_settings import binary_fingerprint
-        env = self.environment(ctx)
-        account = ""
-        try:
-            if accounts.configured():
-                loaded = accounts.load()
-                if loaded:
-                    records = accounts.Records(ctx.state_dir)
-                    picked = accounts.pick(records.read(), loaded, "gemini", time.time())
-                    if picked is not None:
-                        account = picked.name
-                        if picked.home is not None:
-                            env = {**env, "HOME": str(picked.home)}
-        except Exception:  # noqa: BLE001 - fingerprint falls back to base env
-            pass
+        base = native_env(self.environment(ctx))
+        env, account = self._native_catalog_env(ctx, base)
+        held_fp = self._login_held_fingerprint(ctx, base)
         cmd = ctx.backend_cmd[0] if getattr(ctx, "backend_cmd", None) else "agy"
         hint_mtime = 0
         if getattr(ctx, "state_dir", None):
@@ -1424,12 +1473,59 @@ class AntigravityBackend(BackendRuntime):
                 hint_mtime = (Path(ctx.state_dir) / "launch-models" / REFRESH_HINT_FILE).stat().st_mtime_ns
             except OSError:
                 hint_mtime = 0
-        return account, agy_home.auth_fingerprint(env), binary_fingerprint(cmd), hint_mtime
+        return account, agy_home.auth_fingerprint(env), binary_fingerprint(cmd), hint_mtime, held_fp
 
-    def refresh_model_catalog(self, ctx):
+    def catalog_refresh_skip(self, ctx) -> bool:
+        """Skip periodic background refresh while native agy is unsigned-in or all enabled accounts stay login-held
+        with an unchanged auth fingerprint; explicit manual refresh still probes and raises clearly."""
+        if device_of(ctx):
+            return False
+        base = native_env(self.environment(ctx))
+        held_fp = self._login_held_fingerprint(ctx, base)
+        if held_fp is not None:
+            skip_key = (str(ctx.state_dir), "held", held_fp)
+            last_skip = getattr(self, "_native_catalog_skip_fp", None)
+            last_fail = getattr(self, "_native_catalog_auth_fail_fp", None)
+            prev_env_flags = (
+                {name: fp[0] for name, fp in last_skip[2]}
+                if (last_skip is not None and last_skip[0] == str(ctx.state_dir) and last_skip[1] == "held") else {}
+            )
+            env_changed = any(name in prev_env_flags and prev_env_flags[name] != fp[0] for name, fp in held_fp)
+            has_env_auth = any(any(fp[0]) for _name, fp in held_fp)
+            if not (env_changed or (has_env_auth and last_fail != skip_key and last_skip != skip_key)):
+                if last_skip != skip_key:
+                    self._native_catalog_skip_fp = skip_key
+                    names = ", ".join(name for name, _fp in held_fp)
+                    logging.getLogger(__name__).warning(
+                        "agy models native probe skipped (all enabled accounts held out for login: %s)",
+                        names,
+                    )
+                return True
+        single_fp = self._single_account_unlogged_fingerprint(ctx, base)
+        if single_fp is not None:
+            skip_key = (str(ctx.state_dir), "single_unsigned", single_fp)
+            if getattr(self, "_native_catalog_skip_fp", None) != skip_key:
+                self._native_catalog_skip_fp = skip_key
+                logging.getLogger(__name__).warning(
+                    "agy models native probe skipped (not signed in; waiting for auth fingerprint change)",
+                )
+            return True
+        env, _account = self._native_catalog_env(ctx, base)
+        fail_key = (str(ctx.state_dir), "auth_fail", agy_home.auth_fingerprint(env))
+        if getattr(self, "_native_catalog_auth_fail_fp", None) == fail_key:
+            return True
+        self._native_catalog_skip_fp = None
+        return False
+
+    def refresh_model_catalog_background(self, ctx):
+        """Background periodic catalog refresh; records auth failure fingerprints to avoid repeated log spam."""
+        return self.refresh_model_catalog(ctx, background=True)
+
+    def refresh_model_catalog(self, ctx, background: bool = False):
         """The models ``agy models`` lists for the signed-in account; none (not signed in, not installed) raises.
         Runs inside ``ScratchHome`` (login only, no conversations) so non-topic invocations never touch conversation DBs."""
-        env = native_env(self.environment(ctx))
+        base = native_env(self.environment(ctx))
+        env, account = self._native_catalog_env(ctx, base)
         if not agy_home.signed_in(env):
             raise ValueError(NOT_LOGGED_IN)
         try:
@@ -1443,12 +1539,31 @@ class AntigravityBackend(BackendRuntime):
             raise ValueError(f"agy 不能运行：{exc.strerror or exc}") from None
         if done.returncode != 0:
             if AUTH_RE.search(done.stderr + done.stdout):
+                if background:
+                    held_fp = self._login_held_fingerprint(ctx, base)
+                    if held_fp is not None:
+                        self._native_catalog_auth_fail_fp = (str(ctx.state_dir), "held", held_fp)
+                    else:
+                        self._native_catalog_auth_fail_fp = (
+                            str(ctx.state_dir), "auth_fail", agy_home.auth_fingerprint(env),
+                        )
                 raise ValueError(NOT_LOGGED_IN)
             # A command failure yielded no list. Let the launch menu keep the last verified catalog temporarily.
             raise RuntimeError(f"agy models 失败（退出码 {done.returncode}）")
         catalog = models_from_listing(done.stdout)
         if not catalog:
             raise ValueError("agy models 没有列出模型")
+        self._native_catalog_auth_fail_fp = None
+        self._native_catalog_skip_fp = None
+        if account:
+            records = accounts.Records(ctx.state_dir)
+            if account in (records.read().get("login") or {}):
+                try:
+                    records.change(lambda s: s["login"].pop(account, None))
+                except (OSError, ValueError) as exc:
+                    logging.getLogger(__name__).warning(
+                        "agy login hold clear failed for %s: %s", account, type(exc).__name__,
+                    )
         return catalog
 
     def normalize_model_settings(self, ctx, model, effort):

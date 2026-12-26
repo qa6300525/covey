@@ -47,7 +47,7 @@ class DshTests(unittest.TestCase):
             ["--workdir", str(self.root), "--state-dir", str(self.root / "state"), "--profile", "unit"]))
         self.backend = self.app.apps["dsh"].backend
         self.ctx = dataclasses.replace(self.app.harnesses["dsh"].context, backend_cmd=[sys.executable, "-I", str(FAKE)],
-                                       effort="max")
+                                       model="ali-deepseek-v4.1-flash", effort="max")
         path = connection.cache_path(acme_gateway(), self.ctx.state_dir)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps({"updated_at": time.time(), "rows": catalog_rows()}))
@@ -232,6 +232,12 @@ class DshTests(unittest.TestCase):
         self.assertFalse(result.outcome.resume_allowed)
 
     def test_unlisted_model_effort_or_missing_key_never_starts_dsh(self):
+        self.assertEqual(self.app.harnesses["dsh"].context.model, "")
+        self.assertEqual(self.backend.normalize_model_settings(self.ctx, "", "high"),
+                         ("ali-deepseek-v4.1-flash", "high"))
+        with mock.patch.object(self.backend, "model_catalog", return_value={}), \
+                self.assertRaisesRegex(ValueError, "dsh 必须选择"):
+            self.backend.normalize_model_settings(self.ctx, "", "high")
         for change in ({"model": "gone"}, {"effort": "xhigh"}):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 self.backend.run(RunRequest(dataclasses.replace(self.ctx, **change), "x"))
