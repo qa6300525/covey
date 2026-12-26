@@ -598,6 +598,22 @@ class WebLive:
             delay = min(LIVE_MAX_BACKOFF, max(delay, floor))
         return delay
 
+    def _shared_cooldown_remaining(self) -> float:
+        """Remaining seconds in the shared Client congestion window (safe with fake/mock clients)."""
+        getter = getattr(self.client, "cooldown_remaining", None)
+        if callable(getter):
+            try:
+                val = getter()
+            except Exception:  # noqa: BLE001
+                return 0.0
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                return min(LIVE_MAX_BACKOFF, max(0.0, float(val)))
+            return 0.0
+        until = getattr(self.client, "_cooldown_until", None)
+        if isinstance(until, (int, float)) and not isinstance(until, bool) and until > 0.0:
+            return min(LIVE_MAX_BACKOFF, max(0.0, float(until) - self._clock()))
+        return 0.0
+
     def push_once(self) -> int:
         """One fast-channel tick: read active live files, push deltas to ``POST /sync/turn-live``. Returns items sent."""
         chat = self.runtime.access.owner_chat()
@@ -607,6 +623,10 @@ class WebLive:
             return 0
         now_mono = self._clock()
         if now_mono < self._backoff_until:
+            return 0
+        shared_rem = self._shared_cooldown_remaining()
+        if shared_rem > 0.0:
+            self._backoff_until = max(self._backoff_until, now_mono + shared_rem)
             return 0
         state = Path(self.env.state_dir)
         try:
@@ -638,13 +658,15 @@ class WebLive:
                 self._mark_unsupported()
                 return 0
             self._down += 1
-            self._backoff_until = self._clock() + self._backoff_delay(exc, self._down)
+            delay = max(self._backoff_delay(exc, self._down), self._shared_cooldown_remaining())
+            self._backoff_until = self._clock() + min(LIVE_MAX_BACKOFF, delay)
             if self._down == 1 or self._down % 10 == 0:
                 self.runtime.log(f"web live push failed ({self._down}): {type(exc).__name__}: {str(exc)[:80]}")
             return 0
         except Exception as exc:  # noqa: BLE001 - never crash fast-channel thread
             self._down += 1
-            self._backoff_until = self._clock() + self._backoff_delay(exc, self._down)
+            delay = max(self._backoff_delay(exc, self._down), self._shared_cooldown_remaining())
+            self._backoff_until = self._clock() + min(LIVE_MAX_BACKOFF, delay)
             if self._down == 1 or self._down % 10 == 0:
                 self.runtime.log(f"web live push error ({self._down}): {type(exc).__name__}")
             return 0
@@ -704,9 +726,12 @@ class WebLive:
                 self.push_once()
             except Exception as exc:  # noqa: BLE001 - isolate tick failure
                 self.runtime.log(f"web live loop error: {type(exc).__name__}")
-            if self._down > 0:
+            backoff_rem = max(self._backoff_until - self._clock(), self._shared_cooldown_remaining())
+            if self._down > 0 or backoff_rem > 0.0:
+                if backoff_rem > 0.0:
+                    self._backoff_until = max(self._backoff_until, self._clock() + min(LIVE_MAX_BACKOFF, backoff_rem))
                 while not self.runtime.shutdown.is_set() and not self._stopped.is_set():
-                    remaining = self._backoff_until - self._clock()
+                    remaining = max(self._backoff_until - self._clock(), self._shared_cooldown_remaining())
                     if remaining <= 0.0:
                         break
                     self._stopped.wait(min(0.1, remaining))
