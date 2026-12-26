@@ -21,12 +21,17 @@ import signal
 import threading
 import time
 
-from covey.core import procfs
+from covey.core import env as cenv, procfs
 
 TASK_DIR_ENV = "COVEY_TASK_DIR"
 OLD_TASK_DIR_ENV = "LARK_BRIDGE_TASK_DIR"  # What a task runner of an older release sets (the new one sets both).
+# Internal process-ownership markers inherited by task runners so the watchdog can attribute shared-disk
+# spikes back to a topic and job from /proc alone without touching the shared disk.
+OWNER_TOPIC_ENV = "COVEY_OWNER_TOPIC"
+OWNER_JOB_ENV = "COVEY_OWNER_JOB"
+OWNER_ENVS = (OWNER_TOPIC_ENV, OWNER_JOB_ENV)
 # Process names (comm) of read-only search and listing tools.
-SEARCH_TOOLS = frozenset({"rg", "grep", "egrep", "fgrep", "zgrep", "find", "fd", "fdfind", "ag", "ack", "ugrep",
+SEARCH_TOOLS = frozenset({"rg", "grep", "egrep", "fgrep", "zgrep", "find", "bfs", "fd", "fdfind", "ag", "ack", "ugrep",
                           "tree", "du", "locate"})
 # A find with one of these acts on what it finds: it is reported, not stopped.
 FIND_ACTIONS = frozenset({"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls"})
@@ -77,6 +82,22 @@ def _read_bounded(path: str, slow: list) -> bytes | None:
     if thread.is_alive():
         slow.append(path)
     return box[0] if box else None
+
+
+def format_owner_job(job_id) -> str:
+    """Human-readable job ownership tag: ``#<id>`` when valid, else ''."""
+    text = str(job_id or "").strip()
+    if not text or text == "0":
+        return ""
+    return text if text.startswith("#") else f"#{text}"
+
+
+def owner_tags(environ=None) -> dict[str, str]:
+    """Read internal process-ownership markers (``topic``, ``job``) from ``environ`` via ``core/env.py``."""
+    return {
+        "topic": str(cenv.get(OWNER_TOPIC_ENV, "", environ) or "").strip(),
+        "job": str(cenv.get(OWNER_JOB_ENV, "", environ) or "").strip(),
+    }
 
 
 def is_search(name: str, argv: list[str] | None, search=SEARCH_TOOLS) -> bool:

@@ -49,6 +49,9 @@ CONFIG = HOME / '.config/lark-bridge-service/memguard.json'
 GUIDE = 'harness-bridge docs/operations.md 内存看门狗'
 TASK_DIR_ENV = 'COVEY_TASK_DIR'  # core/task_processes.py; this file imports nothing of the package.
 TASK_DIR_ENVS = (TASK_DIR_ENV, 'LARK_BRIDGE_TASK_DIR')  # The second is what a task runner of an older release sets.
+OWNER_TOPIC_ENV = 'COVEY_OWNER_TOPIC'
+OWNER_JOB_ENV = 'COVEY_OWNER_JOB'
+OWNER_ENVS = (OWNER_TOPIC_ENV, OWNER_JOB_ENV)
 WRAPPER_MARK = 'memory-guard rg wrapper'
 
 MIB = 1 << 20
@@ -56,14 +59,41 @@ GIB = 1 << 30
 PAGE = os.sysconf('SC_PAGE_SIZE')
 HZ = os.sysconf('SC_CLK_TCK')
 
-SEARCH_NAMES = ['rg', 'grep', 'egrep', 'fgrep', 'zgrep', 'find', 'fd', 'fdfind', 'ag', 'ack',
+SEARCH_NAMES = ['rg', 'grep', 'egrep', 'fgrep', 'zgrep', 'find', 'bfs', 'fd', 'fdfind', 'ag', 'ack',
                 'ugrep', 'tree', 'du', 'locate']
+HARD_PROTECTED_COMMS = frozenset({'init', 'systemd', 'sshd', 'tmux', 'tmux: server', 'dockerd', 'containerd', 'login'})
+SHELL_COMMS = frozenset({'bash', 'zsh', 'fish'})
+# Why a group off the whitelist is named in the alert and not stopped -> what the alert says of it.
+HOLD_TAGS = {'unreadable': '【读不到进程信息，只告警不限速】'}
+GROUP_PROTECTED_CMD_PATTERNS = [
+    'covey_bridge.py',
+    'covey_service.py',
+    'covey_runner.py',
+    'covey_workspace_reader.py',
+    'covey_butler_mcp.py',
+    'covey_state.py',
+    'covey_browser.py',
+    'covey_browser_mcp.py',
+    'covey_hub.py',
+    'server/selfhost/main.js',
+    'egress_failover_proxy.py',
+    'memguard.py',
+]
+DISK_WCHANS = ('lookup_slow', 'path_openat', 'nfs_', 'rpc_wait', 'rpc_', 'inode_lock', 'iterate_dir', 'vfs_', 'fuse_')
+NETWORK_FSTYPES = frozenset({'nfs', 'nfs4', 'cifs', 'smb3', 'fuse', 'ceph', 'lustre', 'glusterfs', 'gpfs', 'beegfs', '9p'})
 TEST_ORPHAN_MARKERS = (
     ('scripts/test_map.py', 'child'),
     ('tests/support/fake_app_server.py', ''),
     ('tests/fixtures/harness/agy_stream.py', ''),
 )
-PROTECTED_SERVICE_SCRIPTS = ('covey_bridge.py', 'covey_runner.py', 'covey_service.py', 'covey_workspace_reader.py')
+PROTECTED_SERVICE_SCRIPTS = (
+    'covey_bridge.py',
+    'covey_runner.py',
+    'covey_service.py',
+    'covey_workspace_reader.py',
+    'server/selfhost/main.js',
+    'egress_failover_proxy.py',
+)
 FIND_ACTIONS = {'-exec', '-execdir', '-ok', '-okdir', '-delete', '-fprint', '-fprint0', '-fprintf', '-fls'}
 STATUS_KEYS = {'State', 'PPid', 'Threads', 'VmPeak', 'VmSize', 'VmHWM', 'VmRSS', 'RssAnon', 'RssFile',
                'RssShmem', 'VmSwap', 'voluntary_ctxt_switches', 'nonvoluntary_ctxt_switches'}
@@ -77,6 +107,7 @@ DEFAULTS = {
     'interval_seconds': 2.0,
     'search_names': SEARCH_NAMES,
     'find_names': ['find'],
+    'group_protected_cmd_patterns': GROUP_PROTECTED_CMD_PATTERNS,
     'only_comms': None,
     'kill_enabled': False,
     # Thresholds in MiB; None: these shares of the container's memory limit, or the fixed values without a limit.
@@ -93,6 +124,24 @@ DEFAULTS = {
     'capture_max_mib': 256,
     'outbox_max_files': 200,
     'self_as_mib': 1024,
+    # Shared-disk latency watchdog (5 s lightweight read probe, yellow >20 ms for 30 s, red >50 ms -> pulse throttle,
+    # auto-release after <5 ms for 60 s).
+    'disk_probe_enabled': True,
+    'disk_probe_path': None,
+    'disk_probe_interval_seconds': 5.0,
+    'disk_yellow_ms': 20.0,
+    'disk_yellow_hold_seconds': 30.0,
+    'disk_red_ms': 50.0,
+    'disk_red_hold_seconds': 10.0,
+    'disk_recover_ms': 5.0,
+    'disk_recover_hold_seconds': 60.0,
+    'disk_alert_cooldown_seconds': 180.0,
+    'disk_throttle_enabled': True,
+    'disk_throttle_min_d_procs': 8,
+    'disk_high_io_ops_per_s': 500.0,
+    'disk_attribution_budget_seconds': 1.5,
+    'disk_throttle_stop_seconds': 0.8,
+    'disk_throttle_run_seconds': 0.2,
     'rg_guard': {'enabled': False, 'target': None, 'as_mib': 4096, 'check_seconds': 60,
                  'settle_seconds': 120, 'max_reinstalls_per_hour': 3},
 }
@@ -418,8 +467,277 @@ def short_cmd(argv, limit=300):
     return text if len(text) <= limit else text[:limit] + '…'
 
 
+def is_network_fstype(fstype):
+    name = str(fstype or '').strip().lower()
+    if not name:
+        return False
+    return name in NETWORK_FSTYPES or name.startswith(('nfs', 'fuse.', 'ceph', 'smb', 'cifs'))
+
+
+def is_disk_wchan(wchan):
+    name = str(wchan or '').strip()
+    if not name or name == '0':
+        return False
+    return any(name.startswith(prefix) or prefix in name for prefix in DISK_WCHANS)
+
+
+def _ensure_disk_probe_file(path, create_parent=False):
+    """Return the concrete probe file for ``path``, creating it when its parent exists (or with ``create_parent``)."""
+    target = Path(path)
+    if target.is_dir():
+        probe = target / '.memguard-probe'
+    else:
+        probe = target
+        if not probe.parent.is_dir():
+            if not create_parent:
+                return None
+            probe.parent.mkdir(parents=True, exist_ok=True)
+    if not probe.exists():
+        try:
+            fd = os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, 'wb') as f:
+                f.write(b'covey-probe\n')
+        except FileExistsError:
+            pass
+    return probe
+
+
+def probe_shared_disk_once(path):
+    """Single lightweight stat + 64-byte read on ``path``; auto-creates missing probe file when parent exists."""
+    t0 = time.monotonic()
+    try:
+        probe = _ensure_disk_probe_file(path, create_parent=False)
+        if probe is None:
+            return None
+        st = os.stat(probe)
+        if st.st_size >= 0:
+            with open(probe, 'rb') as f:
+                f.read(64)
+    except OSError:
+        return None
+    return round((time.monotonic() - t0) * 1000.0, 2)
+
+
+class DiskProbe:
+    """Non-blocking shared-disk latency probe: runs at most one probe thread so a wedged NAS never stalls heartbeats."""
+
+    def __init__(self, path, interval_seconds=5.0):
+        self.path = Path(path) if path else None
+        self.interval = max(0.5, float(interval_seconds))
+        self._lock = threading.Lock()
+        self._inflight_since = None
+        self._last_started = -1e9
+        self._last_ms = None
+        self._samples = collections.deque(maxlen=24)
+
+    def _run_once(self, started):
+        ms = probe_shared_disk_once(self.path)
+        done = time.monotonic()
+        with self._lock:
+            self._inflight_since = None
+            if ms is not None:
+                self._last_ms = ms
+                self._samples.append((done, ms))
+
+    def poll(self, now=None):
+        """Kick off a probe if due and return ``(effective_ms, in_flight)`` without blocking the scan thread."""
+        if self.path is None:
+            return None, False
+        now = time.monotonic() if now is None else float(now)
+        start_thread = False
+        with self._lock:
+            if self._inflight_since is not None:
+                elapsed_ms = round((now - self._inflight_since) * 1000.0, 2)
+                return max(elapsed_ms, self._last_ms or 0.0), True
+            if now - self._last_started >= self.interval:
+                self._inflight_since = now
+                self._last_started = now
+                start_thread = True
+        if start_thread:
+            t = threading.Thread(target=self._run_once, args=(now,), name='disk-probe', daemon=True)
+            t.start()
+            # Give a fast local/healthy NAS (~2 ms) a tiny window so the fresh reading is available immediately.
+            t.join(0.08)
+        with self._lock:
+            if self._inflight_since is not None:
+                elapsed_ms = round((time.monotonic() - self._inflight_since) * 1000.0, 2)
+                return max(elapsed_ms, self._last_ms or 0.0), True
+            return self._last_ms, False
+
+    def summary(self):
+        with self._lock:
+            recent = [ms for _, ms in self._samples]
+            inflight = self._inflight_since is not None
+            last = self._last_ms
+        if not recent:
+            return {'last_ms': last, 'p50_ms': None, 'p95_ms': None, 'samples': 0, 'in_flight': inflight}
+        ordered = sorted(recent)
+        p50 = ordered[len(ordered) // 2]
+        p95 = ordered[min(len(ordered) - 1, int(len(ordered) * 0.95))]
+        return {'last_ms': last, 'p50_ms': p50, 'p95_ms': p95, 'samples': len(ordered), 'in_flight': inflight}
+
+
+class PulseThrottler:
+    """Duty-cycle SIGSTOP / SIGCONT pulse throttler for runaway shared-disk scan process groups.
+
+    Preserves computation progress without killing processes; always sends SIGCONT on release or worker shutdown, and
+    re-checks the core-daemon whitelist before every SIGSTOP pulse.
+    """
+
+    def __init__(self, guard, stop_seconds=0.8, run_seconds=0.2):
+        self.guard = guard
+        self.stop_seconds = max(0.02, float(stop_seconds))
+        self.run_seconds = max(0.02, float(run_seconds))
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._stop = False
+        self._version = 0
+        self._targets = {}
+        self._thread = None
+
+    def active_pgrps(self):
+        with self._lock:
+            return {pgrp: dict(info) for pgrp, info in self._targets.items()}
+
+    def engage(self, pgrp, member_keys, label):
+        """Start pulsing ``pgrp``; returns True when newly engaged, False when already active."""
+        with self._cond:
+            if self._stop:
+                return False
+            if self._thread is None:
+                self._thread = threading.Thread(target=self._loop, name='pulse-throttler', daemon=True)
+                self._thread.start()
+            if pgrp in self._targets:
+                self._targets[pgrp]['members'] = set(member_keys)
+                return False
+            self._targets[pgrp] = {
+                'pgrp': pgrp,
+                'members': set(member_keys),
+                'label': label,
+                'started_at': now_iso(),
+                'pulses': 0,
+                'stopped_now': False,
+            }
+            self._version += 1
+            self._cond.notify_all()
+            return True
+
+    def release(self, pgrp):
+        with self._cond:
+            info = self._targets.pop(pgrp, None)
+            if info is None:
+                return None
+            self._version += 1
+            self._cond.notify_all()
+        try:
+            os.killpg(pgrp, signal.SIGCONT)
+        except OSError:
+            pass
+        return info
+
+    def release_all(self):
+        with self._cond:
+            items = list(self._targets.items())
+            self._targets.clear()
+            self._version += 1
+            self._cond.notify_all()
+        for pgrp, _ in items:
+            try:
+                os.killpg(pgrp, signal.SIGCONT)
+            except OSError:
+                pass
+        return [info for _, info in items]
+
+    def stop(self, timeout=3.0):
+        with self._cond:
+            self._stop = True
+            items = list(self._targets.items())
+            self._targets.clear()
+            self._version += 1
+            self._cond.notify_all()
+            thread = self._thread
+        for pgrp, _ in items:
+            try:
+                os.killpg(pgrp, signal.SIGCONT)
+            except OSError:
+                pass
+        if thread is not None:
+            thread.join(timeout)
+
+    def _pgrp_still_valid(self, pgrp, recorded_members):
+        live = []
+        try:
+            names = os.listdir('/proc')
+        except OSError:
+            return False
+        for name in names:
+            if not name.isdigit():
+                continue
+            st = proc_stat(int(name))
+            if st and st['state'] != 'Z' and st['pgrp'] == pgrp:
+                live.append(st)
+        if not live:
+            return False
+        if recorded_members and not any((st['pid'], st['starttime']) in recorded_members for st in live):
+            return False
+        return not self.guard.is_pgrp_protected(pgrp, live)
+
+    def _wait_slice(self, seconds, version):
+        deadline = time.monotonic() + seconds
+        with self._cond:
+            while not self._stop and self._version == version:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return
+                self._cond.wait(left)
+
+    def _loop(self):
+        while True:
+            with self._cond:
+                while not self._stop and not self._targets:
+                    self._cond.wait(0.5)
+                if self._stop:
+                    return
+                pgrps = [(p, dict(info)) for p, info in self._targets.items()]
+                ver = self._version
+            stopped_batch = []
+            for pgrp, info in pgrps:
+                if self._stop:
+                    break
+                if not self._pgrp_still_valid(pgrp, info['members']):
+                    self.release(pgrp)
+                    continue
+                try:
+                    os.killpg(pgrp, signal.SIGSTOP)
+                except OSError:
+                    self.release(pgrp)
+                    continue
+                with self._lock:
+                    cur = self._targets.get(pgrp)
+                    if cur is not None:
+                        cur['stopped_now'] = True
+                        cur['pulses'] += 1
+                stopped_batch.append(pgrp)
+            if not stopped_batch:
+                continue
+            self._wait_slice(self.stop_seconds, ver)
+            for pgrp in stopped_batch:
+                try:
+                    os.killpg(pgrp, signal.SIGCONT)
+                except OSError:
+                    pass
+                with self._lock:
+                    cur = self._targets.get(pgrp)
+                    if cur is not None:
+                        cur['stopped_now'] = False
+            if self._stop:
+                return
+            self._wait_slice(self.run_seconds, ver)
+
+
 class Reader:
-    """Reads files that take the target's mmap lock (cmdline) in a helper thread with a deadline."""
+    """Reads files that take the target's mmap lock (cmdline), or lie on a disk that may hang, in a helper thread with a
+    deadline."""
 
     def __init__(self, max_inflight=4):
         self.lock = threading.Lock()
@@ -427,6 +745,10 @@ class Reader:
         self.max_inflight = max_inflight
 
     def read(self, path, limit=8192, timeout=1.5):
+        return self.call(lambda: read_bytes(path, limit), timeout)
+
+    def call(self, func, timeout):
+        """What ``func()`` returns; None when it takes longer than ``timeout``, or every slot is still held by such a one."""
         with self.lock:
             if self.inflight >= self.max_inflight:
                 return None
@@ -435,7 +757,7 @@ class Reader:
 
         def work():
             try:
-                box['value'] = read_bytes(path, limit)
+                box['value'] = func()
             finally:
                 with self.lock:
                     self.inflight -= 1
@@ -653,14 +975,18 @@ class Guard:
         self.cfg = cfg
         self.search = set(cfg['search_names'])
         self.find_names = set(cfg['find_names'])
+        self.group_protected_patterns = list(cfg.get('group_protected_cmd_patterns') or ())
         # Tests restrict the per-process rules to their own throwaway command names.
         self.only = set(cfg['only_comms']) if cfg.get('only_comms') is not None else None
         self.kill_mib, levels = thresholds(cfg, read_cgroup().get('limit'))
         self.kill_bytes = self.kill_mib * MIB
         self.levels = [level * MIB for level in levels]
         self.protected = {1, os.getpid(), os.getppid()}
+        self.own_pgrp = os.getpgrp()
         self.reapers = set(cfg['orphan_reaper_pids'])
         self.reader = Reader()
+        # Separate slots: a shared disk that hangs its readers must not starve /proc reads or hide a daemon.
+        self.file_reader = Reader()
         self.writer = Writer(cfg['data_dir'], cfg['capture_max_files'], cfg['capture_max_mib'], cfg.get('data_mount'),
                              cfg['outbox_max_files'])
         self.writer.start()
@@ -675,6 +1001,42 @@ class Guard:
         self.last_error = None
         self.rg = {'state': None, 'checked': -1e9, 'reinstalls': collections.deque(), 'broken_alerted': False}
         self.last_status_write = -1e9
+        self.io_prev = {}
+        probe_path = self._resolve_disk_probe_path(cfg)
+        self.disk_probe = (
+            DiskProbe(probe_path, cfg.get('disk_probe_interval_seconds', 5.0))
+            if cfg.get('disk_probe_enabled', True) and probe_path else None
+        )
+        self.disk_probe_mount = mount_of(probe_path) if probe_path else None
+        self.disk_state = 'normal'
+        self.disk_yellow_since = None
+        self.disk_red_since = None
+        self.disk_recover_since = None
+        self.disk_last_alert = -1e9
+        self.disk_last_ms = None
+        self.disk_throttle_min_d = max(1, int(cfg.get('disk_throttle_min_d_procs') or 8))
+        self.disk_high_io_ops = float(cfg.get('disk_high_io_ops_per_s') or 500.0)
+        self.disk_attribution_budget = max(0.01, float(cfg.get('disk_attribution_budget_seconds') or 1.5))
+        self.throttler = PulseThrottler(
+            self,
+            stop_seconds=float(cfg.get('disk_throttle_stop_seconds') or 0.8),
+            run_seconds=float(cfg.get('disk_throttle_run_seconds') or 0.2),
+        )
+
+    def shutdown(self):
+        """Release all active pulse throttles (sending SIGCONT) and flush the background writer."""
+        self.throttler.stop()
+        self.writer.stop()
+
+    def _resolve_disk_probe_path(self, cfg):
+        explicit = str(cfg.get('disk_probe_path') or '').strip()
+        if explicit:
+            return explicit
+        data_dir = str(cfg.get('data_dir') or '').strip()
+        data_mount = cfg.get('data_mount')
+        if data_dir and isinstance(data_mount, (list, tuple)) and len(data_mount) >= 2 and is_network_fstype(data_mount[1]):
+            return str(Path(data_dir) / '.disk-probe')
+        return None
 
     # --- evidence ---
 
@@ -781,16 +1143,167 @@ class Guard:
         self.counters[f'{kind}:{rule}'] += 1
         self.writer.put('line', 'events.jsonl', ev)
 
+    def env_markers(self, pid):
+        """Extract ONLY allowlisted Covey ownership markers from ``/proc/<pid>/environ`` (never retains other env)."""
+        raw = self.reader.read(f'/proc/{pid}/environ', limit=1 << 20, timeout=0.5)
+        found = {'task_dir': None, 'topic': None, 'job': None, 'topic_id': None}
+        if not raw:
+            return found
+        key_map = {
+            b'COVEY_TASK_DIR=': 'task_dir',
+            b'COVEY_OWNER_TOPIC=': 'topic',
+            b'COVEY_OWNER_JOB=': 'job',
+            b'COVEY_TOPIC=': 'topic_id',
+        }
+        legacy_prefix = b'LARK_BRIDGE_TASK_DIR='
+        legacy_task_dir = None
+        for entry in raw.split(b'\0'):
+            if entry.startswith(legacy_prefix):
+                if legacy_task_dir is None:
+                    legacy_task_dir = entry[len(legacy_prefix):].decode('utf-8', 'replace').strip() or None
+                continue
+            for prefix, field in key_map.items():
+                if entry.startswith(prefix) and not found[field]:
+                    val = entry[len(prefix):].decode('utf-8', 'replace').strip()
+                    if val:
+                        found[field] = val
+                    break
+        if not found['task_dir'] and legacy_task_dir:
+            found['task_dir'] = legacy_task_dir
+        return found
+
     def task_dir(self, pid):
         """The task marker in ``pid``'s environment (the run directory of the Bridge task that started it), the only
         entry of it read; None without one or when it cannot be read in time."""
-        raw = self.reader.read(f'/proc/{pid}/environ', limit=1 << 20)
-        prefixes = [(name + '=').encode() for name in TASK_DIR_ENVS]
-        for entry in (raw or b'').split(b'\0'):
-            for prefix in prefixes:
-                if entry.startswith(prefix):
-                    return entry[len(prefix):].decode('utf-8', 'replace')
-        return None
+        return self.env_markers(pid)['task_dir']
+
+    def _lookup_attribution_files(self, info):
+        """Best-effort bounded lookup in ``handoff.json`` / ``topic.json`` when env markers are partial. They lie on the
+        shared disk: nothing here touches it outside ``file_reader``, and a red light does not come here at all."""
+        task_dir = info.get('task_dir')
+        if not task_dir:
+            return
+        tdir = Path(task_dir)
+        state_dir = tdir.parents[1] if tdir.parent.name == 'runs' else None
+        if not info.get('job') or not info.get('topic_id'):
+            raw = self.file_reader.read(str(tdir / 'handoff.json'), limit=65536, timeout=0.4)
+            if raw:
+                try:
+                    fields = (json.loads(raw.decode('utf-8', 'replace')).get('job') or {}).get('fields') or {}
+                    if not info.get('job') and fields.get('job_id'):
+                        info['job'] = f"#{fields['job_id']}"
+                    if not info.get('topic_id') and fields.get('topic_id'):
+                        info['topic_id'] = str(fields['topic_id'])
+                except (ValueError, AttributeError):
+                    pass
+        if not info.get('topic') and info.get('topic_id') and state_dir is not None:
+            raw = self.file_reader.read(str(state_dir / 'topics' / info['topic_id'] / 'topic.json'), limit=16384, timeout=0.3)
+            if raw:
+                try:
+                    num = json.loads(raw.decode('utf-8', 'replace')).get('topic_number')
+                    if type(num) is int and num > 0:
+                        info['topic'] = f'T{num}'
+                except (ValueError, AttributeError):
+                    pass
+
+    @staticmethod
+    def attribution(pgrp):
+        return {'task_dir': None, 'topic': None, 'job': None, 'topic_id': None, 'label': f'pgid={pgrp}'}
+
+    @staticmethod
+    def _owner_conflicts(info, task_dir):
+        """Whether an ancestor's ``task_dir`` belongs to a different task than ``info``."""
+        if info['task_dir'] and task_dir and os.path.normpath(info['task_dir']) != os.path.normpath(task_dir):
+            return True
+        return False
+
+    def attribute_pgrp(self, pgrp, members, deadline=None, read_files=True):
+        """Attribute process group ``pgrp`` to ``Txxx / job-#xxx`` via member /proc env markers first, falling back to
+        same-owner ancestors and, only with ``read_files`` (never on red light), the task's files."""
+        info = self.attribution(pgrp)
+        ordered = sorted(members, key=lambda s: (s['pid'] != pgrp, s['pid']))
+        for st in ordered[:4]:
+            if deadline is not None and time.monotonic() >= deadline:
+                break
+            marks = self.env_markers(st['pid'])
+            for k, v in marks.items():
+                if v and not info[k]:
+                    info[k] = v
+            if info['topic'] and info['job'] and info['task_dir']:
+                break
+        if read_files and info['task_dir'] and not (info['topic'] and info['job']):
+            if deadline is None or time.monotonic() < deadline:
+                self._lookup_attribution_files(info)
+        if not (info['topic'] and info['job'] and info['task_dir']) and ordered:
+            pid = ordered[0]['ppid']
+            for _ in range(8):
+                if pid <= 1 or (deadline is not None and time.monotonic() >= deadline):
+                    break
+                pst = proc_stat(pid)
+                if not pst:
+                    break
+                marks = self.env_markers(pid)
+                if not marks['task_dir'] and (not info['task_dir'] or marks['topic'] or marks['job'] or marks['topic_id']):
+                    argv = self.cmdline(pid)
+                    if argv and '--run-dir' in argv[:-1]:
+                        marks['task_dir'] = argv[argv.index('--run-dir') + 1]
+                if self._owner_conflicts(info, marks['task_dir']):
+                    break
+                for k, v in marks.items():
+                    if v and not info[k]:
+                        info[k] = v
+                if info['topic'] and info['job'] and info['task_dir']:
+                    break
+                pid = pst['ppid']
+            if read_files and info['task_dir'] and not (info['topic'] and info['job']):
+                if deadline is None or time.monotonic() < deadline:
+                    self._lookup_attribution_files(info)
+        parts = []
+        topic = info.get('topic') or (info['topic_id'][:8] if info.get('topic_id') else '')
+        if topic:
+            parts.append(topic)
+        if info.get('job'):
+            job_val = info['job']
+            parts.append(job_val if job_val.startswith('job-') else f'job-{job_val}')
+        info['label'] = ' / '.join(parts) if parts else f'pgid={pgrp}'
+        return info
+
+    def cmd_whitelisted(self, st, memo):
+        """Whether ``st``'s command line is on the configured whitelist; None while it cannot be read. That is asked again the
+        next time and never kept as a no: a daemon asked about while the readers hang would stay unprotected for good."""
+        if 'group_protected' not in memo:
+            argv = self.cmdline(st['pid'], st)
+            if argv is None:
+                return None
+            cmd = ' '.join(argv)
+            memo['group_protected'] = any(pat in cmd for pat in self.group_protected_patterns)
+        return memo['group_protected']
+
+    def is_pgrp_protected(self, pgrp, members):
+        """Why ``pgrp`` must not be throttled, '' when nothing speaks against it: 'whitelist' (it contains ANY core
+        service/daemon) or 'unreadable' (it may contain one: a running member's command line cannot be read now)."""
+        if pgrp <= 1 or pgrp == self.own_pgrp:
+            return 'whitelist'
+        unreadable = False
+        non_shell_d = 0
+        has_shell = False
+        for st in members:
+            if st['pid'] in self.protected or st['comm'] in HARD_PROTECTED_COMMS:
+                return 'whitelist'
+            if self.group_protected_patterns:
+                listed = self.cmd_whitelisted(st, self.seen.setdefault((st['pid'], st['starttime']), {}))
+                if listed:
+                    return 'whitelist'
+                if listed is None:  # Unless it has just exited.
+                    if (proc_stat(st['pid']) or {}).get('starttime') == st['starttime']:
+                        unreadable = True
+            if st['comm'] in SHELL_COMMS:
+                has_shell = True
+            elif st['state'] == 'D':
+                non_shell_d += 1
+        if has_shell and non_shell_d < self.disk_throttle_min_d:
+            return 'whitelist'
+        return 'unreadable' if unreadable else ''
 
     def alert(self, rule, text, st=None, task=None):
         """alerts.jsonl keeps every alert; the outbox file is the Bridge's to send (to the task's topic if any).
@@ -860,7 +1373,10 @@ class Guard:
             self.reap_orphans(orphans, procs, cg)
         for key in [k for k in self.seen if k not in live]:
             del self.seen[key]
+        for key in [k for k in self.io_prev if k not in live]:
+            del self.io_prev[key]
         self.check_container(cg, procs)
+        self.check_shared_disk(procs)
         self.scans += 1
         self.last_scan = {'time': now_iso(), 'procs': len(procs), 'ms': round((time.monotonic() - t0) * 1000, 1),
                           'container_anon_ratio': None if cg_ratio(cg) is None else round(cg_ratio(cg), 4)}
@@ -914,6 +1430,8 @@ class Guard:
         outcome = {'rss_before_signal': cur['rss'] if cur else None}
         if not self.cfg['kill_enabled']:
             outcome['result'] = 'not_enabled'
+        elif cap.get('argv') and any(pat in ' '.join(cap['argv']) for pat in self.group_protected_patterns):
+            outcome['result'] = 'protected'
         elif not cur or cur['starttime'] != st['starttime'] or cur['state'] == 'Z':
             outcome['result'] = 'exited_before_kill'
         else:
@@ -928,7 +1446,9 @@ class Guard:
         cap['kill'] = outcome
         path = self.save_capture(cap, st['comm'])
         self.record('kill', rule, st, {'result': outcome['result'], 'capture': path, 'cmd': cap['cmd']})
-        if outcome['result'] == 'not_enabled':
+        if outcome['result'] == 'protected':
+            title = '【内存看门狗】进程命中白名单保护，未终止'
+        elif outcome['result'] == 'not_enabled':
             if rule == 'search_rss':
                 title = '【内存看门狗】发现失控搜索进程，没有终止（本机没有开启终止）'
             elif rule == 'test_orphan':
@@ -1015,6 +1535,239 @@ class Guard:
         self.alert('container', f'【内存看门狗】容器匿名内存已达 {ratio:.0%}（{gib(cg["anon"])} / {gib(cg["limit"])}）\n'
                    f'占用最多：' + '；'.join(lines) + f'\n现场：{path}')
 
+    def _sample_proc_io_rates(self, procs, now):
+        """Compute per-process ``syscr + syscw`` ops/s since last sample without blocking."""
+        rates = {}
+        for st in procs:
+            if self.only is not None and st['comm'] not in self.only:
+                continue
+            io_kv = parse_kv(read_text(f'/proc/{st["pid"]}/io', 1024))
+            if not io_kv:
+                continue
+            ops = int(io_kv.get('syscr') or 0) + int(io_kv.get('syscw') or 0)
+            key = (st['pid'], st['starttime'])
+            prev = self.io_prev.get(key)
+            self.io_prev[key] = (now, ops)
+            if prev is not None and now > prev[0]:
+                rates[st['pid']] = max(0.0, (ops - prev[1]) / (now - prev[0]))
+        return rates
+
+    def analyze_disk_culprits(self, procs, now, level='red'):
+        """Group live user processes by ``pgrp``, filter to real pressure candidates, and attribute within a time budget. On a
+        red light /proc alone is read: the tasks' files are on the disk that does not answer."""
+        rates = self._sample_proc_io_rates(procs, now)
+        by_pgrp = {}
+        for st in procs:
+            if st['pgrp'] > 1 and st['pgrp'] != self.own_pgrp:
+                by_pgrp.setdefault(st['pgrp'], []).append(st)
+        mount_root = self.disk_probe_mount[0] if self.disk_probe_mount else None
+        prelim = []
+        for pgrp, members in by_pgrp.items():
+            if self.only is not None and not any(st['comm'] in self.only for st in members):
+                continue
+            d_count = 0
+            disk_d_count = 0
+            wchans = collections.Counter()
+            io_ops = 0.0
+            search_count = 0
+            on_mount = False
+            for st in members:
+                if st['comm'] in self.search:
+                    search_count += 1
+                io_ops += rates.get(st['pid'], 0.0)
+                if st['state'] == 'D':
+                    d_count += 1
+                    wc = (read_text(f'/proc/{st["pid"]}/wchan', 128) or '').strip()
+                    if wc:
+                        wchans[wc] += 1
+                    if is_disk_wchan(wc):
+                        disk_d_count += 1
+                if mount_root and not on_mount:
+                    cwd = readlink(f'/proc/{st["pid"]}/cwd') or ''
+                    if cwd == mount_root or cwd.startswith(mount_root.rstrip('/') + '/'):
+                        on_mount = True
+            has_pressure = d_count >= 1 or io_ops >= self.disk_high_io_ops
+            if not (has_pressure or (search_count > 0 and on_mount)):
+                continue
+            prelim.append((pgrp, members, d_count, disk_d_count, wchans, io_ops, search_count, on_mount, has_pressure))
+        prelim.sort(key=lambda r: (-r[3], -r[2], -r[5], -r[6], -len(r[1])))
+        attr_deadline = time.monotonic() + self.disk_attribution_budget
+        candidates = []
+        for pgrp, members, d_count, disk_d_count, wchans, io_ops, search_count, on_mount, has_pressure in prelim:
+            if time.monotonic() < attr_deadline:
+                attr = self.attribute_pgrp(pgrp, members, deadline=attr_deadline, read_files=level != 'red')
+            else:
+                attr = self.attribution(pgrp)
+            spared = self.is_pgrp_protected(pgrp, members)
+            protected = spared == 'whitelist'
+            hold = 'unreadable' if spared == 'unreadable' else ''
+            throttle_eligible = (not protected) and (not hold) and (
+                d_count >= self.disk_throttle_min_d
+                or (search_count >= 1 and has_pressure)
+            )
+            top_st = max(members, key=lambda s: (s['state'] == 'D', rates.get(s['pid'], 0.0), s['rss']))
+            argv = self.cmdline(top_st['pid'], top_st)
+            candidates.append({
+                'pgrp': pgrp,
+                'count': len(members),
+                'member_keys': {(st['pid'], st['starttime']) for st in members},
+                'd_count': d_count,
+                'disk_d_count': disk_d_count,
+                'top_wchans': wchans.most_common(3),
+                'io_ops_per_s': round(io_ops, 1),
+                'search_count': search_count,
+                'on_mount': on_mount,
+                'protected': protected,
+                'throttle_eligible': throttle_eligible,
+                'hold': hold,
+                'attribution': attr,
+                'sample_comm': top_st['comm'],
+                'sample_pid': top_st['pid'],
+                'sample_cmd': short_cmd(argv, 240) if argv is not None else '?',
+            })
+        candidates.sort(key=lambda c: (c['protected'], -c['disk_d_count'], -c['d_count'], -c['io_ops_per_s'], -c['count']))
+        return candidates
+
+    def check_shared_disk(self, procs, now=None):
+        """Poll the 5 s shared-disk latency probe; alert on yellow/red, pulse-throttle culprits on red, auto-recover."""
+        if self.disk_probe is None:
+            return
+        now = time.monotonic() if now is None else float(now)
+        latency_ms, in_flight = self.disk_probe.poll(now=now)
+        if latency_ms is None:
+            return
+        self.disk_last_ms = latency_ms
+        yellow_ms = float(self.cfg.get('disk_yellow_ms') or 20.0)
+        yellow_hold = float(self.cfg.get('disk_yellow_hold_seconds') or 30.0)
+        red_ms = float(self.cfg.get('disk_red_ms') or 50.0)
+        red_hold = float(self.cfg.get('disk_red_hold_seconds') or 10.0)
+        recover_ms = float(self.cfg.get('disk_recover_ms') or 5.0)
+        recover_hold = float(self.cfg.get('disk_recover_hold_seconds') or 60.0)
+        cooldown = float(self.cfg.get('disk_alert_cooldown_seconds') or 180.0)
+
+        if latency_ms > red_ms:
+            if self.disk_red_since is None:
+                self.disk_red_since = now
+            if self.disk_yellow_since is None:
+                self.disk_yellow_since = now
+            self.disk_recover_since = None
+        elif latency_ms > yellow_ms:
+            if self.disk_yellow_since is None:
+                self.disk_yellow_since = now
+            self.disk_red_since = None
+            self.disk_recover_since = None
+        else:
+            self.disk_yellow_since = None
+            self.disk_red_since = None
+            if latency_ms < recover_ms:
+                if self.disk_recover_since is None:
+                    self.disk_recover_since = now
+            else:
+                self.disk_recover_since = None
+
+        # Auto-release all active throttles once latency stays below 5 ms for 60 s continuously.
+        if (self.disk_recover_since is not None
+                and now - self.disk_recover_since >= recover_hold
+                and (self.disk_state != 'normal' or self.throttler.active_pgrps())):
+            released = self.throttler.release_all()
+            prev_state = self.disk_state
+            self.disk_state = 'normal'
+            self.record('recover', 'disk_slow', None, {
+                'prev_state': prev_state,
+                'latency_ms': latency_ms,
+                'released_pgrps': [item['pgrp'] for item in released],
+                'released_labels': [item['label'] for item in released],
+            })
+            if released:
+                labels = '、'.join(item['label'] for item in released[:5])
+                if len(released) > 5:
+                    labels += f' 等共 {len(released)} 个进程组'
+                self.alert(
+                    'disk_recovered',
+                    f'【共享盘看门狗】共享盘延迟已回落至 {latency_ms:.1f} ms（持续 {int(recover_hold)} 秒 < {recover_ms:g} ms），'
+                    f'已自动解除脉冲限速并恢复全速。\n已恢复进程组：{labels}',
+                )
+            return
+
+        red_due = self.disk_red_since is not None and (now - self.disk_red_since >= red_hold)
+        yellow_due = self.disk_yellow_since is not None and (now - self.disk_yellow_since >= yellow_hold)
+        if not red_due and not yellow_due:
+            return
+
+        level = 'red' if red_due else 'yellow'
+        culprits = self.analyze_disk_culprits(procs, now, level)
+        engaged = []
+        if level == 'red' and self.cfg.get('disk_throttle_enabled', True):
+            for item in culprits:
+                if item['throttle_eligible']:
+                    if self.throttler.engage(
+                        item['pgrp'],
+                        item['member_keys'],
+                        item['attribution']['label'],
+                    ):
+                        engaged.append(item)
+
+        state_escalated = (level == 'red' and self.disk_state != 'red') or (level == 'yellow' and self.disk_state == 'normal')
+        self.disk_state = level
+        if not (state_escalated or engaged or (now - self.disk_last_alert >= cooldown)):
+            return
+        self.disk_last_alert = now
+
+        probe_stats = self.disk_probe.summary()
+        top_task_dir = next((c['attribution']['task_dir'] for c in culprits if c['attribution'].get('task_dir')), None)
+        serial_culprits = [{k: v for k, v in c.items() if k != 'member_keys'} for c in culprits[:8]]
+        cap = {
+            'schema': 1, 'time': now_iso(), 'host': socket.gethostname(), 'rule': 'disk_slow',
+            'level': level, 'latency_ms': latency_ms, 'in_flight': in_flight,
+            'probe': probe_stats, 'probe_path': str(self.disk_probe.path),
+            'throttled_pgrps': [c['pgrp'] for c in engaged],
+            'active_throttles': sorted(self.throttler.active_pgrps()),
+            'culprits': serial_culprits,
+        }
+        path = self.save_capture(cap, f'disk-{level}')
+        self.record('throttle' if engaged else 'alert', 'disk_slow', None, {
+            'level': level, 'latency_ms': latency_ms, 'in_flight': in_flight,
+            'culprit_count': len(culprits), 'throttled_pgrps': [c['pgrp'] for c in engaged],
+            'capture': path,
+        })
+        if level == 'red':
+            stop_ms = int(round(self.throttler.stop_seconds * 1000))
+            run_ms = int(round(self.throttler.run_seconds * 1000))
+            if engaged:
+                title = (f'【共享盘看门狗】红灯：共享盘延迟持续超 {red_ms:g} ms（当前 {latency_ms:.1f} ms），'
+                         f'已自动对元凶进程组启用温和脉冲限速（SIGSTOP {stop_ms} ms / SIGCONT {run_ms} ms，不杀进程）')
+            else:
+                title = f'【共享盘看门狗】红灯：共享盘延迟持续超 {red_ms:g} ms（当前 {latency_ms:.1f} ms）'
+        else:
+            title = (f'【共享盘看门狗】黄灯：共享盘延迟超 {yellow_ms:g} ms 已持续 {int(yellow_hold)} 秒'
+                     f'（当前 {latency_ms:.1f} ms，仅点名告警未限速）')
+        lines = [title]
+        if probe_stats.get('p95_ms') is not None:
+            lines.append(
+                f'探针：{self.disk_probe.path}，近 {probe_stats["samples"]} 次 '
+                f'P50 {probe_stats["p50_ms"]:.1f} ms / P95 {probe_stats["p95_ms"]:.1f} ms'
+            )
+        if culprits:
+            active_now = self.throttler.active_pgrps()
+            for c in culprits[:5]:
+                wchan_txt = ', '.join(f'{w}×{n}' for w, n in c['top_wchans']) if c['top_wchans'] else '无'
+                if c['pgrp'] in active_now:
+                    tag = '【已限速】'
+                else:
+                    tag = '【白名单保护】' if c['protected'] else HOLD_TAGS.get(c['hold'], '')
+                lines.append(
+                    f'- {tag}{c["attribution"]["label"]}（pgid={c["pgrp"]}，{c["count"]} 进程，'
+                    f'D 状态 {c["d_count"]} 个 [{wchan_txt}]，I/O {c["io_ops_per_s"]:.0f} ops/s）：{c["sample_cmd"]}'
+                )
+            if len(culprits) > 5:
+                lines.append(f'- 另有 {len(culprits) - 5} 个高 I/O 进程组未展开，详见现场文件。')
+        else:
+            lines.append('暂未扫到显著 D 状态或高 I/O 本机进程组（可能是共享盘上游拥塞或他机负载）。')
+        if engaged:
+            lines.append(f'延迟回落至 {recover_ms:g} ms 以下持续 {int(recover_hold)} 秒后将自动解除限速恢复全速。')
+        lines.append(f'现场：{path}')
+        self.alert('disk_throttle' if engaged else 'disk_slow', '\n'.join(lines), None, top_task_dir)
+
     def maintain_rg(self):
         rc = self.cfg['rg_guard']
         if not rc.get('enabled'):
@@ -1055,6 +1808,9 @@ class Guard:
               'counters': dict(self.counters), 'recent': list(self.events)[-8:], 'rg_guard': self.rg['state'],
               'writer': dict(self.writer.stats), 'kill_enabled': self.cfg['kill_enabled'],
               'thresholds_mib': {'search_kill': self.kill_mib, 'alert_levels': [lv // MIB for lv in self.levels]},
+              'disk_probe': ({'state': self.disk_state, 'last_ms': self.disk_last_ms,
+                              'throttled_pgrps': sorted(self.throttler.active_pgrps()),
+                              **self.disk_probe.summary()} if self.disk_probe is not None else None),
               'errors': self.errors, 'last_error': self.last_error}
         if fd is not None:
             try:
@@ -1274,19 +2030,21 @@ def cmd_run(args):
                                            'alert_levels_mib': [lv // MIB for lv in guard.levels]})
     end = time.monotonic() + args.duration if args.duration else None
     hb = None
-    while not stop.is_set():
-        t0 = time.monotonic()
-        for step in (guard.scan, guard.maintain_rg):
-            try:
-                step()
-            except Exception as e:
-                guard.fail(e)
-        hb = guard.heartbeat(fd)
-        if end is not None and time.monotonic() >= end:
-            break
-        stop.wait(max(0.2, cfg['interval_seconds'] - (time.monotonic() - t0)))
-    guard.record('worker', 'stop', None, {})
-    guard.writer.stop()
+    try:
+        while not stop.is_set():
+            t0 = time.monotonic()
+            for step in (guard.scan, guard.maintain_rg):
+                try:
+                    step()
+                except Exception as e:
+                    guard.fail(e)
+            hb = guard.heartbeat(fd)
+            if end is not None and time.monotonic() >= end:
+                break
+            stop.wait(max(0.2, cfg['interval_seconds'] - (time.monotonic() - t0)))
+    finally:
+        guard.record('worker', 'stop', None, {})
+        guard.shutdown()
     if fd is None:
         print(json.dumps(hb, ensure_ascii=False, default=str))
     return 0
@@ -1331,7 +2089,8 @@ def stop_daemon(timeout=30):
 def spawn_daemon(python=None):
     """Start the installed copy's supervisor in a session of its own: it outlives whoever started it. Without a
     task's marker: started from a task's shell, it would be counted among what that task left running."""
-    env = {k: v for k, v in os.environ.items() if k not in TASK_DIR_ENVS}
+    strip = set(TASK_DIR_ENVS) | set(OWNER_ENVS)
+    env = {k: v for k, v in os.environ.items() if k not in strip}
     return subprocess.Popen([python or sys.executable, '-B', str(INSTALLED), 'daemon', '--config', str(CONFIG)],
                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                             start_new_session=True, close_fds=True, env=env)
@@ -1403,6 +2162,12 @@ def cmd_enable(args):
             if target is None:
                 raise SystemExit('--rg-guard on: no Codex vendored rg found from the codex on PATH')
             rg['target'] = str(target)
+    # Merge newly added built-in targets/protections into existing configs (outside test only_comms isolation).
+    if cfg.get('only_comms') is None:
+        for key, builtin in (('search_names', SEARCH_NAMES),
+                             ('group_protected_cmd_patterns', GROUP_PROTECTED_CMD_PATTERNS)):
+            if isinstance(cfg.get(key), list):
+                cfg[key] = list(dict.fromkeys([*cfg[key], *builtin]))
     # Write every effective setting so the thresholds are visible in the config file.
     full = json.loads(json.dumps(DEFAULTS))
     for k, v in cfg.items():
@@ -1414,6 +2179,17 @@ def cmd_enable(args):
     if args.dry_run:
         print(json.dumps(plan, ensure_ascii=False, indent=1))
         return 0
+    if full.get('disk_probe_enabled', True):
+        probe_target = full.get('disk_probe_path')
+        if not probe_target:
+            dm = full.get('data_mount')
+            if isinstance(dm, (list, tuple)) and len(dm) >= 2 and is_network_fstype(dm[1]):
+                probe_target = str(data_dir / '.disk-probe')
+        if probe_target:
+            try:
+                _ensure_disk_probe_file(probe_target, create_parent=True)
+            except OSError as exc:
+                sys.stderr.write(f'warning: could not initialize disk probe {probe_target}: {exc}\n')
     source = Path(__file__).resolve().read_bytes()
     stop_daemon()
     atomic_write(INSTALLED, source, 0o644)
