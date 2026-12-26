@@ -34,7 +34,7 @@ from covey.core.providers import retired_provider, retired_provider_notice
 STATE_DIR_NAME = "claude-lark-bridge"
 
 # Literal defaults: the LARK_CLAUDE_BRIDGE_* variables that set them are no longer read (core/ignored_env.py).
-DEFAULT_MODEL = "claude-fable-5"
+DEFAULT_MODEL = "opus"
 DEFAULT_EFFORT = "xhigh"
 DEFAULT_CLAUDE_CMD = "claude"
 # prompt_notes of a topic that chose redaction (backends/claude/redaction.py).
@@ -67,7 +67,7 @@ class ClaudeBackend(BackendRuntime):
     def add_cli_args(self, parser: Any) -> None:
         # Public config contract: a deployment can explicitly name the only supported transport.
         parser.add_argument("--claude-transport", choices=["stream-json"], default="stream-json")
-        parser.add_argument("--model", default=DEFAULT_MODEL, help="claude --model (default: claude-fable-5)")
+        parser.add_argument("--model", default=DEFAULT_MODEL, help="claude --model (default: opus)")
         parser.add_argument(
             "--effort",
             default=DEFAULT_EFFORT,
@@ -186,11 +186,11 @@ class ClaudeBackend(BackendRuntime):
 
     def model_catalog(self, ctx):
         native = model_catalog(self, ctx, self.child_env(ctx))
-        return {**native, **claude_gateway.cached(ctx)}
+        return _merge_native_first(native, claude_gateway.cached(ctx))
 
     def refresh_model_catalog(self, ctx):
         native = model_catalog(self, ctx, self.child_env(ctx), refresh=True)
-        return {**native, **claude_gateway.refresh(ctx)}
+        return _merge_native_first(native, claude_gateway.refresh(ctx))
 
     def normalize_model_settings(self, ctx, model, effort):
         if not model:
@@ -378,6 +378,16 @@ def _token_count(value: str) -> int:
     if tokens <= 0:
         raise argparse.ArgumentTypeError(f"expected a positive number of tokens, got {value!r}")
     return tokens
+
+
+def _merge_native_first(native: dict, gw: dict) -> dict:
+    """Keep Claude's native catalog rows ahead of unified gateway rows without letting gateway slugs shadow native ones."""
+    if not gw:
+        return native
+    merged = dict(native)
+    for slug, row in gw.items():
+        merged.setdefault(slug, row)
+    return merged
 
 
 def _duration(seconds):
