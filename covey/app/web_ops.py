@@ -100,8 +100,9 @@ from covey.core import (board_read, butler_settings, butler_tracks, collab, coll
 from covey.core.metrics import timings_of
 from covey.core.attachments import ListedAttachment, message_words, parse_attachment_block
 from covey.core.butler import is_butler_root, is_butler_root_or_track, is_butler_topic
+from covey.core.deliveries import delivery_path
 from covey.core.history_storage import append_history
-from covey.core.jobs import JOB_STOP_ACTION_KIND, find_job_record, topic_job_records, upsert_job_record
+from covey.core.jobs import JOB_STOP_ACTION_KIND, find_job_record, stamp_source_op, topic_job_records, upsert_job_record
 from covey.core.locks import resource_lock, topic_lock
 from covey.core.state import read_object
 from covey.core.statuses import RUNNING
@@ -127,6 +128,14 @@ WEB_FINISH = ("主人在网页上选了收尾：这个专项不再开新的话�
               "然后调 project_finish（还有话题在做时它会拒绝，等它们结束再收尾）。")
 RECOVER_DONE = {failure.DIAGNOSE: "已开一轮只读排查：看看这一轮为什么没成功，不改文件、不重跑",
                 failure.SPLIT: "已开始拆小再试：把这件事拆成更小的几步重新做"}
+
+
+def _bound_turn(jobs, stage, job_id) -> tuple:
+    """(the turn #``job_id`` of a topic's ``jobs`` that the page bound the owner's words to, '') while it takes them, else (None,
+    why not: ``ended`` or ``paused``). ``stage``: Steering's steer_stage."""
+    job = next((each for each in jobs if int(each.job_id) == job_id), None)
+    now = stage(job) if job is not None and not getattr(job, "cancelled_before_start", False) else "ended"
+    return (None, now) if now in ("ended", "paused") else (job, "")
 
 
 class Ops:
@@ -336,27 +345,49 @@ class Ops:
             if not lead["coordinating"] or lead.get("expired") or lead["state"] != projects.ACTIVE:
                 raise ValueError("这位幕僚长已不在跟进，请刷新后重新点名")
         app = self.lead_app(state, lead) if lead else self.topic(state, chat, topic)[0]
-        text = self.attach(state, topic, text, files)
+        steering = app.steering
+        want_queue = payload.get("queue") is True
+        target_job_id = self._target_job_id(payload)
+        op_id = str(row.get("op_id") or "").strip()
+        target_live, stale = None, ""
+        if not want_queue and target_job_id is not None:
+            target_live, stale = _bound_turn(self.runtime.jobs.topic_jobs(topic, chat), steering.steer_stage, target_job_id)
+        raw_text = text
+        attachments_block = self.attach(state, topic, "", files)
+        text = "\n\n".join(part for part in (raw_text, attachments_block) if part)
         # A topic's words while its question waits answer it (``answer_with_words``). A lead's are a turn of its own and its question
         # waits on, as the owner's Feishu message to it that does not quote the question's card is (app/interaction.py: the butler's
         # family answers at the top level); they were refused, while the page's box said to write there (T952).
-        if not lead and self.asking(state, chat, topic):
+        if not lead and not stale and self.asking(state, chat, topic):
             return self.answer_with_words(state, chat, topic, row, text)
-        if lead and lead.get("state") == projects.DONE:  # His words open a finished project again (a steer reaches no owner_turn).
-            projects.update(state, lead["id"], project_loop.owner_spoke)
+        if attachments_block and lead:
+            lead = projects.read_record(state, lead["id"]) or lead  # Its turn may have finished the project while they came.
         message = PREFIX + str(row.get("op_id"))
         owner = self.runtime.owner_open_id or ""
         remember_topic_message(state, topic, chat, message)
         where = app.submission.event_context(app.harness.context, {"chat_id": chat, "message_id": message})
         if where.topic_id != topic:
             raise ValueError("这个话题现在不能收话")
-        project_loop.heard(state, topic, text)  # The owner's word in a project's thread: a receipt, as a Feishu message makes.
-        want_queue = payload.get("queue") is True
-        steering = app.steering
+
+        def owner_came_in():
+            """His words went to the topic, or may have: only now is a finished project open again (a steer reaches no
+            owner_turn) and the lead told what he said. A say that failed leaves a finished project finished. An error is
+            only logged: a say told to have failed is sent again."""
+            try:
+                if lead and lead.get("state") == projects.DONE:
+                    projects.update(state, lead["id"], project_loop.owner_spoke)
+                project_loop.heard(state, topic, text)  # The owner's word in a project's thread: a receipt, as a Feishu message makes.
+            except (KeyError, ValueError, OSError) as exc:
+                self.runtime.log(f"web say sent, its project not told op={op_id}: {type(exc).__name__}")
+
         topic_jobs = self.runtime.jobs.topic_jobs(topic, chat)
+        if attachments_block and target_live is not None:
+            # Taking attachments took seconds: check the bound turn again so we never merge into a newer turn.
+            target_live, stale = _bound_turn(topic_jobs, steering.steer_stage, target_job_id)
         has_active = any(steering.steer_stage(j) != "ended" for j in topic_jobs)
         if want_queue and has_active:
             queued_inputs.enqueue_item(state, topic, f"q-{row.get('op_id')}", text)
+            owner_came_in()
             if self.on_touch is not None:
                 self.on_touch(topic)
             return "已加入待发队列，当前轮结束后自动执行（执行前随时可改可删）"
@@ -364,22 +395,50 @@ class Ops:
             # The main model runs no turn but its @-model subagents do (data contract v37 subagents_only): what the owner
             # says goes after their handover, not into a turn beside them. ``now`` (立即发送, queue_steer) starts one.
             queued_inputs.enqueue_item(state, topic, f"q-{row.get('op_id')}", text)
+            owner_came_in()
             if self.on_touch is not None:
                 self.on_touch(topic)
             return "子 Agent 还在做，已加入待发队列，等它交回、主模型看完后自动发（执行前随时可改可删）"
         # The task that runs, not a message queued behind it (app/runtime.py supplement_target).
-        live = None if want_queue else supplement_target_of(topic_jobs, steering.steer_stage)
+        live = None if (want_queue or stale) else (
+            target_live if target_live is not None else supplement_target_of(topic_jobs, steering.steer_stage)
+        )
         if live is not None and steering.steer_stage(live) != "paused":
+            # Only a turn he saw on the page is his choice; a lead's wake-up is the Bridge's, any turn of its topic will do.
+            only_this_turn = target_live is not None and not (lead and projects.wake_turn(target_live))
             try:
-                requeue = {"text": text, "prompt": text, **({"sender_id": owner} if owner else {})}
+                requeue = {
+                    "text": text,
+                    "prompt": text,
+                    "topic": True,
+                    **({"sender_id": owner} if owner else {}),
+                    **({"address": projects.LEAD_ALIAS_PREFIX + str(lead["id"])} if lead else {}),
+                    **({"bound": True} if only_this_turn else {}),
+                }
                 saved = steering.deliver_steer(where, live, text, message, asked=message_words(text), requeue=requeue)
+                owner_came_in()
+                stamp_source_op(state, str(getattr(live, "message_id", "") or ""), op_id, supplement=True)
                 return (f"已并进排队中的任务 #{live.job_id}，它开始时一起处理" if (saved or {}).get("merged")
                         else f"已作为补充交给在做的任务 #{live.job_id}")
             except SteerUncertain:
-                return "补充可能已经送到，没有重发；请到任务里看一眼"
+                owner_came_in()
+                if callable(getattr(steering, "watch_steer", None)):
+                    steering.watch_steer(where, delivery_path(state, topic, message))
+                return ("补充可能已经送到，没有重发；请到任务里看一眼" if only_this_turn else
+                        "补充可能已经送到，没有重发；确认没送到时会自动另排一轮")
             except SteerRefused as exc:
                 self.runtime.log(f"web say queued instead job=#{live.job_id}: {exc}")
-        append_history(where.history_path, "user", text, {"message_id": message, "chat_id": chat, **({"sender_id": owner} if owner else {})})
+                if target_live is not None:
+                    race_stage = steering.steer_stage(target_live)
+                    if race_stage in ("ended", "paused"):
+                        stale = race_stage
+                if lead:
+                    lead = projects.read_record(state, lead["id"]) or lead  # That turn may have finished the project as it ended.
+        append_history(where.history_path, "user", text, {
+            "message_id": message, "chat_id": chat,
+            **({"sender_id": owner} if owner else {}),
+            **({"source_op": op_id} if op_id else {}),
+        })
         from covey.app.submission import HarnessChanged
         from covey.app.topics import RetiredHarness
         try:
@@ -396,6 +455,12 @@ class Ops:
                 raise ValueError("话题配置已变化，本轮未入队，请重试") from None
         if queued is None:
             raise ValueError("话题现在排不上这一轮，话已记进历史但没有开始")
+        owner_came_in()
+        stamp_source_op(state, message, op_id)
+        if stale == "paused":
+            return "上一轮已暂停等待回答，消息已排到待执行队列，将在回答问题后继续执行"
+        if stale:
+            return "上一轮已结束，已为你开启新一轮"
         return "已开下一轮"
 
     # -- say to several, or to a collaboration ------------------------------------------------------------------------------
@@ -597,6 +662,9 @@ class Ops:
         why = self.hear(event)
         if why:
             raise ValueError(why)
+        op_id = str(row.get("op_id") or "").strip()
+        if self.env.state_dir and op_id:
+            stamp_source_op(Path(self.env.state_dir), message, op_id)
         return "已交给管家"
 
     def answer_with_words(self, state, chat, topic, row, text) -> str:

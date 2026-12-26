@@ -5,10 +5,12 @@ SteerReceiptFlow is a part of app/steering.py's Steering."""
 from __future__ import annotations
 
 import time
+from pathlib import Path
 
 from covey.cards.steer_receipts import INTERRUPT_KIND, REQUEUE_KIND, receipt_card, stage_line
-from covey.core.deliveries import REQUEUE, offers, on_arrival, read_delivery, reconcile, update_delivery
-from covey.core.jobs import find_job_record
+from covey.core.deliveries import QUEUED_STEER, REQUEUE, offers, on_arrival, read_delivery, reconcile, update_delivery
+from covey.core.history_storage import append_user_once
+from covey.core.jobs import find_job_record, upsert_job_record
 from covey.core.statuses import RUNNING
 from covey.core.locks import resource_lock
 from covey.app import butler_reactions
@@ -209,8 +211,33 @@ class SteerReceiptFlow:
             # Refused before anything was queued (its reason was sent): it may be tried again.
             update_delivery(path, requeue_state="")
             raise ValueError("重新排队未成功，请直接在本话题再发送一次")
+        updated = update_delivery(path, requeue_state="queued", requeued_job_id=job.job_id) or record
+        origin_mid = str(record.get("mid") or "")
+        bare_origin = origin_mid.removeprefix(QUEUED_STEER)
+        source_op = bare_origin.removeprefix("web-") if bare_origin.startswith("web-") else ""
+        new_mid = str(getattr(job, "message_id", "") or message_id or ("requeue-" + token[:24]))
+        if source_op and getattr(ctx, "state_dir", None):
+            try:
+                upsert_job_record(Path(ctx.state_dir), new_mid, source_op=source_op)
+            except OSError as exc:
+                self.runtime.log(f"requeued source_op not stamped: {type(exc).__name__}")
+        shown_body = str(again.get("text") or "").strip()
+        history_path = getattr(ctx, "history_path", None)
+        if shown_body and isinstance(history_path, Path) and history_path.parent.exists():
+            try:
+                receipt = record.get("receipt")
+                receipt_key = str(receipt.get("key") or "") if isinstance(receipt, dict) else ""
+                known_mids = {m for m in (new_mid, origin_mid, bare_origin, receipt_key) if m}
+                append_user_once(history_path, known_mids, shown_body, {
+                    "message_id": new_mid,
+                    **({"chat_id": chat} if chat else {}),
+                    **({"sender_id": again["sender_id"]} if again.get("sender_id") else {}),
+                    **({"source_op": source_op} if source_op else {}),
+                })
+            except OSError as exc:
+                self.runtime.log(f"requeued user history not recorded: {type(exc).__name__}")
         if top:
             # Its DONE said it went into the task that then never read it: the turn of its own says it from now on.
             butler_reactions.clear(self.messenger, ctx.profile, top, (butler_reactions.DONE,), f"requeued job=#{job.job_id}",
                                    self.runtime.log)
-        return update_delivery(path, requeue_state="queued", requeued_job_id=job.job_id) or record
+        return updated

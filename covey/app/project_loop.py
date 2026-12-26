@@ -372,7 +372,7 @@ def owner_steered(state_dir, job, log=None) -> bool:
 def owner_unsteered(state_dir, job, log=None) -> None:
     """Take back the mark ``owner_steered`` wrote for a supplement that surely did not go into ``job``."""
     try:
-        key = job_key(str(job_field(job, "message_id") or ""), job_field(job, "job_id") or "")
+        key = str(job_field(job, "key") or "") or job_key(str(job_field(job, "message_id") or ""), job_field(job, "job_id") or "")
         if not state_dir or not key:
             return
         update_job_record_if(Path(state_dir), key,

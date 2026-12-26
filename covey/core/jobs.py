@@ -453,6 +453,30 @@ def update_job_record_if(state_dir: Path, key: str, check: Any, **fields: Any) -
         return upsert_job_record(state_dir, key, **fields)
 
 
+SOURCE_OPS = 32  # The newest page operations a turn's record names (``stamp_source_op``).
+
+
+def stamp_source_op(state_dir: Path, key: str, op_id: str, *, supplement: bool = False) -> None:
+    """Name the web page's operation ``op_id`` on the record of job ``key``, when there is one: the page finds its message by
+    it. The operation that started the turn is ``source_op``; one whose words went into it (``supplement``) joins
+    ``source_ops``. Read and written under the record's lock: two supplements stamped at once both stay."""
+    key, op_id = str(key or "").strip(), str(op_id or "").strip()
+    if not key or not op_id:
+        return
+    path = job_path(state_dir, key)
+    with _lock_for_path(path):
+        current = read_job_record(path)
+        if current is None:
+            return
+        if not supplement:
+            upsert_job_record(state_dir, key, source_op=op_id)
+            return
+        known = current.get("source_ops")
+        ops = [each for each in known if isinstance(each, str) and each] if isinstance(known, list) else []
+        upsert_job_record(state_dir, key, last_source_op=op_id,
+                          source_ops=ops if op_id in ops else [*ops, op_id][-SOURCE_OPS:])
+
+
 def transition_job_record(state_dir: Path, key: str, expected, **fields: Any) -> dict[str, Any] | None:
     """``upsert_job_record`` only while the record's status is one of ``expected``; None otherwise."""
     return update_job_record_if(state_dir, key, lambda current: current.get("status") in expected, **fields)

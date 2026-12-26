@@ -15,6 +15,7 @@ import contextlib
 import errno
 import fcntl
 import hashlib
+import logging
 import os
 import re
 import secrets
@@ -29,6 +30,8 @@ from covey.core.statuses import RUNNING
 from covey.core.process import owned_state, process_identity
 from covey.core.state import claim_once, read_json, write_json
 
+_log = logging.getLogger(__name__)
+
 RUNS = "runs"
 QUEUED = "queued"
 HANDOFF = "handoff.json"
@@ -41,6 +44,8 @@ INBOX = "inbox"
 ACKS = "acks"
 REQUESTS = "requests"
 REPLIES = "replies"
+TAKING = ".taking"  # The suffix of a message its reader has claimed (``take``).
+WITHDRAWN = ".withdrawn"  # And of one its sender took back (``withdraw``).
 OP = re.compile(r"[0-9]+-[0-9a-f]+")
 # A read of a run directory's file that fails (OSError, or JSON cut short: ValueError) while the directory is there is
 # made again after each of these pauses (read_steady): on ByteFuse a read of runner.json that met another process
@@ -159,6 +164,14 @@ def runner_here(directory: Path, *, patient: bool = True) -> bool:
     info = runner_info(directory) if patient else _read_once(Path(directory) / RUNNER)
     return (names_alive(directory, info) or names_alive(directory, _read_once(Path(directory) / WAKE))
             or run_lock_held(directory))
+
+
+def runner_gone(directory: Path) -> bool:
+    """The task runner ``directory`` names has ended: runner.json, else wake.json, names one, and runner_here says none
+    holds the directory now. False when neither names one: nothing says there was a runner to end, and a wrong yes refuses
+    words a runner would have taken."""
+    info = runner_info(directory) or _read_once(Path(directory) / WAKE)  # Waited for here: not once more below.
+    return bool(info) and not (names_alive(directory, info) or runner_here(directory, patient=False))
 
 
 def hold_run_lock(directory: Path, wait: float | None = None):
@@ -914,14 +927,52 @@ def await_reply(path: Path, deadline: float) -> dict | None:
 
 
 def take(folder: Path):
-    """Each message once, oldest first; a torn or vanished file is skipped."""
-    for path in sorted(Path(folder).glob("*.json")):
+    """Each message once, oldest first. A message is claimed by a rename before it is read: two readers at once (the runner's
+    inbox thread and its last look, or the Bridge reading what an ended runner left) never both have it, nor does a reader
+    have one its sender took back (``withdraw``). A torn one is put back for the next look. An error of the disk (ESTALE, EIO on a
+    network one) is that message's alone: the others are still taken, and the reader goes on. One that cannot be put back stays
+    claimed: nobody takes it, and what became of it is not known (``withdraw``), as when a reader died with it."""
+    try:
+        paths = sorted(Path(folder).glob("*.json"))
+    except OSError as exc:
+        _log.warning("messages not listed in %s: %r", folder, exc)
+        return
+    for path in paths:
+        claimed = path.with_suffix(TAKING)
         try:
-            payload = read_json(path)
-        except (OSError, ValueError):
+            os.replace(path, claimed)
+        except FileNotFoundError:
+            continue  # Another reader or its sender had it first.
+        except OSError as exc:
+            _log.warning("message %s not claimed: %r", path.stem, exc)
             continue
-        path.unlink(missing_ok=True)
+        try:
+            payload = read_json(claimed)
+        except (OSError, ValueError) as exc:
+            try:
+                os.replace(claimed, path)
+            except OSError as back:
+                _log.warning("message %s not read (%r) and not put back: %r", path.stem, exc, back)
+            continue
+        try:
+            claimed.unlink(missing_ok=True)
+        except OSError as exc:  # Left there it is not taken again: no reader looks at a claimed one.
+            _log.warning("message %s taken, its file not removed: %r", path.stem, exc)
         yield payload
+
+
+def withdraw(directory: Path, op: str) -> bool:
+    """Take inbox message ``op`` back: True when no reader had claimed it and none can now, so it certainly was not taken.
+    Only once the runner has ended or written exit.json: one of a release before ``take`` claimed messages reads a message
+    before it removes it. False when it was claimed, or cannot be renamed: what became of it is not known here. It stays
+    there under another name, so asked again (the Bridge stopped before it noted the answer) the answer is the same."""
+    path = Path(directory) / INBOX / (op + ".json")
+    back = path.with_suffix(WITHDRAWN)
+    try:
+        os.replace(path, back)
+    except OSError:
+        return back.exists()
+    return True
 
 
 def mark_done(directory: Path, status: str) -> None:

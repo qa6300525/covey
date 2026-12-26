@@ -227,6 +227,7 @@ class Runtime:
         self.job_ended: list = []
         self.card_queues: list = []
         self.sources = SourceBook()
+        self.stops_sent: set[str] = set()
 
     @property
     def in_runner(self) -> bool:
@@ -260,7 +261,10 @@ class Runtime:
         timing.mark("queued")
 
     def unregister_reply_job(self, job) -> None:
-        """``job`` ended or never ran: it leaves the registry and its saved waiting copy goes."""
+        """``job`` ended or never ran: it leaves the registry and its saved waiting copy goes. Its answer is final first
+        (``job_stage`` says ended): a thread that still holds the job, a web message whose attachments took seconds to come,
+        sends it no supplement once it is out of the registry."""
+        job.answer_finalized = True
         self.jobs.unregister(job)
         if job.message_id and self.state_dir is not None:
             detached.forget_queued(self.state_dir, job.message_id)
