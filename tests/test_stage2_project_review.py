@@ -2205,6 +2205,232 @@ class Stage2T527BlockersRegressionTests(unittest.TestCase):
         self.assertEqual(run_initial_case("all", False, 1), (2, 0, 0, 1, "skip"))
         self.assertEqual(run_initial_case("all", False, "all"), (4, 0, 0, 0, "owner_transient"))
 
+    def test_step2_reviewer_ranking_prefers_healthy_and_cross_harness_over_half_open_and_degraded(self):
+        from covey.app import model_council, project_review as pr
+        from covey.core import model_health
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td) / "state"
+            now = time.time()
+            # Catalog intentionally lists half_open deepseek FIRST and healthy cross-harness neon LAST
+            # (matching the real gen-28 incident).
+            catalog = {
+                "codex:gpt-6.3-astra": {"harness": "codex", "model": "gpt-6.3-astra"},
+                "codex:llmgw-sso/deepseek-v4.1-1017": {"harness": "codex", "model": "llmgw-sso/deepseek-v4.1-1017"},
+                "claude:claude-sonnet-5": {"harness": "claude", "model": "claude-sonnet-5"},
+                "codex:ark/deepseek-v4.1-flash-1214": {"harness": "codex", "model": "ark/deepseek-v4.1-flash-1214"},
+                "claude:claude-opus-5-6": {"harness": "claude", "model": "claude-opus-5-6"},
+                "agy:gemini-4-carbon": {"harness": "agy", "model": "gemini-4-carbon"},
+                "agy:gemini-4-neon": {"harness": "agy", "model": "gemini-4-neon"},
+            }
+            # Seed real health observations:
+            # - codex:llmgw-sso/deepseek-v4.1-1017 -> half_open (expired server_fault cooldown)
+            model_health.observe(state, "codex", "llmgw-sso/deepseek-v4.1-1017",
+                                 status="failed", error="server_fault", now=now - 600)
+            # - claude:claude-sonnet-5 -> degraded (recent retry, below cooldown threshold)
+            model_health.observe(state, "claude", "claude-sonnet-5",
+                                 status="degraded", error="rate_limited", retries=1, now=now - 20)
+            # - codex:ark/deepseek-v4.1-flash-1214 -> healthy (same harness as author)
+            model_health.observe(state, "codex", "ark/deepseek-v4.1-flash-1214",
+                                 status="responded", now=now - 10)
+            # - claude:claude-opus-5-6 -> unknown (no observation)
+            # - agy:gemini-4-carbon -> active cooldown (must be excluded)
+            model_health.observe(state, "agy", "gemini-4-carbon",
+                                 status="failed", error="server_fault", now=now - 5)
+            # - agy:gemini-4-neon -> healthy (different harness from author)
+            model_health.observe(state, "agy", "gemini-4-neon",
+                                 status="responded", now=now - 30)
+
+            fake_env = SimpleNamespace(state_dir=state, topics=SimpleNamespace())
+            current_cat = dict(catalog)
+            pr.attach(
+                fake_env,
+                pick_models=model_council.pick_healthy_models,
+                model_family=model_council.model_family_of,
+                list_catalog=lambda _e: current_cat,
+            )
+
+            # 1. healthy + different harness wins over healthy + same harness, unknown, half_open, degraded.
+            p1, deg1, _ = pr.pick_reviewer(fake_env, state, author_harness="codex", author_model="gpt-6.3-astra")
+            self.assertIsNotNone(p1)
+            self.assertEqual(p1["key"], "agy:gemini-4-neon")
+            self.assertFalse(deg1)
+
+            # 2. Removing agy:gemini-4-neon -> healthy + same harness beats unknown/half_open/degraded.
+            current_cat.pop("agy:gemini-4-neon")
+            p2, deg2, _ = pr.pick_reviewer(fake_env, state, author_harness="codex", author_model="gpt-6.3-astra")
+            self.assertEqual(p2["key"], "codex:ark/deepseek-v4.1-flash-1214")
+            self.assertFalse(deg2)
+
+            # 3. Removing healthy models -> unknown beats half_open & degraded.
+            current_cat.pop("codex:ark/deepseek-v4.1-flash-1214")
+            p3, deg3, _ = pr.pick_reviewer(fake_env, state, author_harness="codex", author_model="gpt-6.3-astra")
+            self.assertEqual(p3["key"], "claude:claude-opus-5-6")
+            self.assertFalse(deg3)
+
+            # 4. Removing unknown -> half_open beats degraded.
+            current_cat.pop("claude:claude-opus-5-6")
+            p4, deg4, _ = pr.pick_reviewer(fake_env, state, author_harness="codex", author_model="gpt-6.3-astra")
+            self.assertEqual(p4["key"], "codex:llmgw-sso/deepseek-v4.1-1017")
+            self.assertFalse(deg4)
+
+            # 5. Removing half_open -> degraded is last cross-vendor candidate (cooldown carbon remains excluded).
+            current_cat.pop("codex:llmgw-sso/deepseek-v4.1-1017")
+            p5, deg5, _ = pr.pick_reviewer(fake_env, state, author_harness="codex", author_model="gpt-6.3-astra")
+            self.assertEqual(p5["key"], "claude:claude-sonnet-5")
+            self.assertFalse(deg5)
+
+            # 6. Freshness tie-break within healthy + different harness: fresher observation beats stale earlier entry.
+            fresh_cat = {
+                "agy:gemini-4-old": {"harness": "agy", "model": "gemini-4-old"},
+                "agy:gemini-4-fresh": {"harness": "agy", "model": "gemini-4-fresh"},
+            }
+            model_health.observe(state, "agy", "gemini-4-old", status="responded", now=now - 3600)
+            model_health.observe(state, "agy", "gemini-4-fresh", status="responded", now=now - 15)
+            pr.attach(fake_env, list_catalog=lambda _e: fresh_cat)
+            pf, degf, _ = pr.pick_reviewer(fake_env, state, author_harness="codex", author_model="gpt-6.3-astra")
+            self.assertEqual(pf["key"], "agy:gemini-4-fresh")
+            self.assertFalse(degf)
+
+            # 7. Ordinary council pick_healthy_models behavior remains untouched (catalog order).
+            council_picks = model_council.pick_healthy_models(state, catalog, exclude_key="codex:gpt-6.3-astra", max_count=2)
+            self.assertEqual(council_picks[0], "codex:llmgw-sso/deepseek-v4.1-1017")
+
+    def test_step2_fallback_switches_up_to_3_candidates_rechecks_redaction_and_records_tried_failures(self):
+        from covey.app import model_council, project_review as pr
+        from covey.core import model_health, redaction
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state = root / "state"
+            repo = root / "repo"
+            c0 = _init_repo(repo)
+            c1 = _commit_file(repo, "f.py", "F = 1\n", "f1")
+            _seed_project(state, "projfb0001", name="备选专项", lead="lead-fb", threads=["tfb1"], review=True)
+            _seed_topic(state, "tfb1", repo, project_id="projfb0001", worktree={"base_commit": c0})
+
+            now = time.time()
+            cat4 = {
+                "codex:gpt-6.3-astra": {"harness": "codex", "model": "gpt-6.3-astra"},
+                "agy:gemini-4-neon": {"harness": "agy", "model": "gemini-4-neon"},
+                "claude:claude-opus-5-6": {"harness": "claude", "model": "claude-opus-5-6"},
+                "codex:ark/deepseek-v4.1-flash-1214": {"harness": "codex", "model": "ark/deepseek-v4.1-flash-1214"},
+                "claude:claude-sonnet-5": {"harness": "claude", "model": "claude-sonnet-5"},
+            }
+            model_health.observe(state, "agy", "gemini-4-neon", status="responded", now=now - 10)
+            model_health.observe(state, "claude", "claude-opus-5-6", status="responded", now=now - 20)
+            model_health.observe(state, "codex", "ark/deepseek-v4.1-flash-1214", status="responded", now=now - 30)
+            model_health.observe(state, "claude", "claude-sonnet-5", status="degraded", error="rate_limited", retries=1, now=now - 15)
+
+            fake_env = SimpleNamespace(state_dir=state, topics=SimpleNamespace())
+            calls: list[str] = []
+
+            # (a) Cand 1 returns not-ok (root_failed), Cand 2 raises exception, Cand 3 succeeds.
+            def ask_succeed_on_third(_env, _st, h, m, _sys, _prompt, **_kw):
+                key = f"{h}:{m}"
+                calls.append(key)
+                if len(calls) == 1:
+                    return False, "", "root_failed"
+                if len(calls) == 2:
+                    raise RuntimeError("network reset")
+                return True, json.dumps({
+                    "verdict": "blocked",
+                    "summary": "备选模型检出阻断",
+                    "blockers": [{"title": "空值未判", "evidence": "f.py:1", "detail": "需要判空"}],
+                    "to_verify": [],
+                    "dropped": [],
+                }, ensure_ascii=False), ""
+
+            pr.attach(
+                fake_env,
+                ask_model=ask_succeed_on_third,
+                pick_models=model_council.pick_healthy_models,
+                model_family=model_council.model_family_of,
+                list_catalog=lambda _e: cat4,
+            )
+            s2 = pr.run_step2_review(
+                fake_env, state, "tfb1", repo,
+                project_name="备选专项", project_goal="目标", topic_display="T1",
+                author_harness="codex", author_model="gpt-6.3-astra",
+                delivery={"commit": c1},
+                range_info={"base_commit": c0, "head_commits": [c1], "linear": True},
+                has_check_cmd=True,
+                step1={"executed": True, "skipped": False, "exit_code": 0, "timed_out": False, "dirty_after": False},
+                diff_text="diff", diff_truncated=False, skipped_sensitive=[],
+            )
+            self.assertEqual(calls, [
+                "agy:gemini-4-neon",
+                "claude:claude-opus-5-6",
+                "codex:ark/deepseek-v4.1-flash-1214",
+            ])
+            self.assertEqual(s2["verdict"], "blocked")
+            self.assertEqual(s2["reviewer"], "codex:ark/deepseek-v4.1-flash-1214")
+            self.assertEqual([f["reviewer"] for f in s2.get("tried_failures") or []], [
+                "agy:gemini-4-neon",
+                "claude:claude-opus-5-6",
+            ])
+            # Report briefly records tried_failures
+            rpath = pr.write_review_report(state, "tfb1", {
+                "id": "rev-fb-1", "job_key": "jk-fb", "round": 1,
+                "base_commit": c0, "head_commits": [c1], "diff_truncated": False,
+                "step1": {"executed": True, "skipped": False, "cmd": "pytest", "exit_code": 0, "timed_out": False, "dirty_after": False},
+                "step2": s2,
+            })
+            report_text = rpath.read_text(encoding="utf-8")
+            self.assertIn("已试失败路由", report_text)
+            self.assertIn("agy:gemini-4-neon", report_text)
+            self.assertIn("claude:claude-opus-5-6", report_text)
+
+            # (b) All candidates fail (including empty output): capped at 3 attempts, 4th never called.
+            calls.clear()
+
+            def ask_all_fail(_env, _st, h, m, _sys, _prompt, **_kw):
+                calls.append(f"{h}:{m}")
+                if len(calls) == 2:
+                    return True, "   ", ""
+                return False, "", "root_failed"
+
+            pr.attach(fake_env, ask_model=ask_all_fail)
+            s2_fail = pr.run_step2_review(
+                fake_env, state, "tfb1", repo,
+                project_name="备选专项", project_goal="目标", topic_display="T1",
+                author_harness="codex", author_model="gpt-6.3-astra",
+                delivery={"commit": c1},
+                range_info={"base_commit": c0, "head_commits": [c1], "linear": True},
+                has_check_cmd=True,
+                step1={"executed": True, "skipped": False, "exit_code": 0, "timed_out": False, "dirty_after": False},
+                diff_text="diff", diff_truncated=False, skipped_sensitive=[],
+            )
+            self.assertEqual(len(calls), 3)
+            self.assertNotIn("claude:claude-sonnet-5", calls)
+            self.assertEqual(s2_fail["verdict"], "unavailable")
+            self.assertEqual(len(s2_fail.get("tried_failures") or []), 3)
+
+            # (c) Redaction toggled ON after candidate 1 fails must block candidate 2 before outbound call.
+            calls.clear()
+            tpath = topic_file(state, "tfb1")
+
+            def ask_toggle_redaction(_env, _st, h, m, _sys, _prompt, **_kw):
+                calls.append(f"{h}:{m}")
+                td_raw = json.loads(tpath.read_text(encoding="utf-8"))
+                td_raw[redaction.TOPIC_KEY] = True
+                write_json(tpath, td_raw)
+                return False, "", "root_failed"
+
+            pr.attach(fake_env, ask_model=ask_toggle_redaction)
+            s2_red = pr.run_step2_review(
+                fake_env, state, "tfb1", repo,
+                project_name="备选专项", project_goal="目标", topic_display="T1",
+                author_harness="codex", author_model="gpt-6.3-astra",
+                delivery={"commit": c1},
+                range_info={"base_commit": c0, "head_commits": [c1], "linear": True},
+                has_check_cmd=True,
+                step1={"executed": True, "skipped": False, "exit_code": 0, "timed_out": False, "dirty_after": False},
+                diff_text="diff", diff_truncated=False, skipped_sensitive=[],
+            )
+            self.assertEqual(calls, ["agy:gemini-4-neon"])
+            self.assertEqual(s2_red["verdict"], "unavailable")
+            self.assertIn("脱敏", s2_red["reason"])
+            self.assertEqual([f["reviewer"] for f in s2_red.get("tried_failures") or []], ["agy:gemini-4-neon"])
+
 
 if __name__ == "__main__":
     unittest.main()

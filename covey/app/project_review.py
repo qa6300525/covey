@@ -19,7 +19,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from covey.app import council_shared, project_context, project_lead
-from covey.core import env as cenv, projects, run_dir, workspace_checks, workspaces
+from covey.core import env as cenv, model_health, projects, run_dir, workspace_checks, workspaces
 from covey.core.checkpoint import checkpoint_delivery, read_checkpoint
 from covey.core.locks import topic_lock
 from covey.core.menu_choice import harness_of
@@ -35,6 +35,14 @@ STEP1_LOG_EXCERPT_CHARS = 8000
 STEP2_TIMEOUT = 180
 WORKTREE_ADD_TIMEOUT = 90
 GIT_CMD_TIMEOUT = 30
+MAX_REVIEWER_CANDIDATES = 3
+
+_HEALTH_TIER = {
+    "healthy": 0,
+    "unknown": 1,
+    "half_open": 2,
+    "degraded": 3,
+}
 
 VERDICTS = ("pass", "blocked", "to_verify", "static_only", "unavailable")
 VERDICT_ZH = {
@@ -777,6 +785,103 @@ def apply_verdict_caps(
     return verdict, reasons
 
 
+def _reviewer_health(state_dir: Path, harness: str, model: str) -> tuple[bool, int, int, float]:
+    """Return ``(excluded, tier, stale_rank, freshness_sort)`` for reviewer candidate ordering.
+
+    Tiers: ``healthy`` (0) > ``unknown`` (1) > ``half_open`` (2) > ``degraded`` (3); ``cooldown`` is excluded.
+    Compatible with unit tests that mock ``model_health.is_cooling_down`` to return ``(False, 0)``.
+    """
+    cooling, info = model_health.is_cooling_down(state_dir, harness, model)
+    if cooling:
+        return True, 99, 1, 0.0
+    if not isinstance(info, dict):
+        return False, _HEALTH_TIER["unknown"], 0, 0.0
+    hstate = str(info.get("health_state") or "unknown").strip().lower()
+    if hstate == "cooldown":
+        return True, 99, 1, 0.0
+    tier = _HEALTH_TIER.get(hstate, _HEALTH_TIER["unknown"])
+    if hstate == "healthy":
+        stale_rank = 1 if info.get("stale") else 0
+        checked = float(info.get("checked_at") or 0.0)
+        return False, tier, stale_rank, -checked
+    return False, tier, 0, 0.0
+
+
+def pick_reviewers(
+    env,
+    state_dir: Path,
+    *,
+    author_harness: str,
+    author_model: str,
+    max_count: int = MAX_REVIEWER_CANDIDATES,
+) -> tuple[list[dict[str, str]], bool, str]:
+    """Select an ordered list of healthy cross-vendor reviewer candidates (up to ``max_count``).
+
+    Ordering within cross-vendor candidates:
+      1. Health tier: ``healthy`` > ``unknown`` > ``half_open`` > ``degraded`` (``cooldown`` excluded).
+      2. Different Harness from author before same Harness.
+      3. Freshness (non-stale and newer ``checked_at`` first for ``healthy``), then original catalog order.
+    Falls back to same-vendor candidates only when no non-cooling cross-vendor candidate exists.
+    """
+    hooks = _hooks()
+    list_catalog = hooks.get("list_catalog")
+    pick_models = hooks.get("pick_models")
+    model_family = hooks.get("model_family")
+    if env is None or not callable(list_catalog) or not callable(pick_models) or not callable(model_family):
+        return [], False, "未挂载运行时模型目录"
+
+    try:
+        catalog = list_catalog(env)
+    except Exception as exc:  # noqa: BLE001
+        return [], False, f"获取模型目录失败（{type(exc).__name__}）"
+    if not catalog:
+        return [], False, "可用模型目录为空"
+
+    limit = max(1, int(max_count or MAX_REVIEWER_CANDIDATES))
+    author_h = str(author_harness or "").strip().lower()
+    author_mid = str(author_model or "").strip().lower()
+    author_key = f"{author_harness}:{author_model}" if (author_harness and author_model) else ""
+    author_family = str(model_family(
+        author_key, {"harness": author_harness, "model": author_model}
+    ) or "").strip().lower() if (author_harness or author_model) else ""
+
+    cross_rows: list[tuple[tuple[Any, ...], dict[str, str]]] = []
+    same_rows: list[tuple[tuple[Any, ...], dict[str, str]]] = []
+    for idx, (key, raw_entry) in enumerate(catalog.items()):
+        entry = raw_entry if isinstance(raw_entry, dict) else {}
+        h = str(harness_of(key, entry) or "").strip().lower()
+        mid = str(entry.get("model") or key.partition(":")[2]).strip()
+        excluded, tier, stale_rank, freshness = _reviewer_health(state_dir, h, mid)
+        if excluded:
+            continue
+        fam = str(model_family(key, entry) or "").strip().lower()
+        same_harness = 1 if (author_h and h == author_h) else 0
+        info = {"key": key, "harness": h, "model": mid, "family": fam}
+        if key != author_key and (not author_family or fam != author_family):
+            cross_rows.append(((tier, same_harness, stale_rank, freshness, idx), info))
+        else:
+            cand_mid = mid.lower()
+            if key != author_key and (not author_mid or cand_mid != author_mid):
+                same_model_tier = 0
+            elif key != author_key:
+                same_model_tier = 1
+            else:
+                same_model_tier = 2
+            same_rows.append(((same_model_tier, tier, same_harness, stale_rank, freshness, idx), info))
+
+    if cross_rows:
+        cross_rows.sort(key=lambda item: item[0])
+        return [item[1] for item in cross_rows[:limit]], False, ""
+
+    if not same_rows:
+        return [], False, "无可用健康复核模型"
+
+    same_rows.sort(key=lambda item: item[0])
+    degraded = bool(author_family)
+    note = f"无异厂商健康模型（排除 {author_family}），已降级同厂商复核" if degraded else ""
+    return [item[1] for item in same_rows[:limit]], degraded, note
+
+
 def pick_reviewer(
     env,
     state_dir: Path,
@@ -785,56 +890,10 @@ def pick_reviewer(
     author_model: str,
 ) -> tuple[dict[str, str] | None, bool, str]:
     """Select one healthy cross-vendor reviewer model; returns ``(picked_info, degraded_same_family, note)``."""
-    hooks = _hooks()
-    list_catalog = hooks.get("list_catalog")
-    pick_models = hooks.get("pick_models")
-    model_family = hooks.get("model_family")
-    if env is None or not callable(list_catalog) or not callable(pick_models) or not callable(model_family):
-        return None, False, "未挂载运行时模型目录"
-
-    try:
-        catalog = list_catalog(env)
-    except Exception as exc:  # noqa: BLE001
-        return None, False, f"获取模型目录失败（{type(exc).__name__}）"
-    if not catalog:
-        return None, False, "可用模型目录为空"
-
-    author_key = f"{author_harness}:{author_model}" if (author_harness and author_model) else ""
-    author_family = model_family(
-        author_key, {"harness": author_harness, "model": author_model}
-    ) if (author_harness or author_model) else ""
-
-    picked_keys = pick_models(
-        state_dir,
-        catalog,
-        exclude_key=author_key,
-        exclude_families=(author_family,) if author_family else (),
-        strict_family=True,
-        max_count=1,
+    candidates, degraded, note = pick_reviewers(
+        env, state_dir, author_harness=author_harness, author_model=author_model, max_count=1,
     )
-    degraded = False
-    note = ""
-    if not picked_keys:
-        picked_keys = pick_models(
-            state_dir,
-            catalog,
-            exclude_key=author_key,
-            exclude_families=(author_family,) if author_family else (),
-            strict_family=False,
-            max_count=1,
-        )
-        if not picked_keys:
-            return None, False, "无可用健康复核模型"
-        degraded = bool(author_family)
-        if degraded:
-            note = f"无异厂商健康模型（排除 {author_family}），已降级同厂商复核"
-
-    key = picked_keys[0]
-    entry = catalog.get(key) or {}
-    h = harness_of(key, entry)
-    mid = str(entry.get("model") or key.partition(":")[2])
-    fam = model_family(key, entry)
-    return {"key": key, "harness": h, "model": mid, "family": fam}, degraded, note
+    return (candidates[0] if candidates else None), degraded, note
 
 
 def build_review_prompt(
@@ -924,10 +983,10 @@ def run_step2_review(
             "dropped": [],
         }
 
-    picked, degraded, pick_note = pick_reviewer(
-        env, state_dir, author_harness=author_harness, author_model=author_model,
+    candidates, degraded, pick_note = pick_reviewers(
+        env, state_dir, author_harness=author_harness, author_model=author_model, max_count=MAX_REVIEWER_CANDIDATES,
     )
-    if picked is None:
+    if not candidates:
         return {
             "reviewer": "",
             "verdict": "unavailable",
@@ -943,27 +1002,9 @@ def run_step2_review(
     ask_model = _hooks().get("ask_model")
     if not callable(ask_model):
         return {
-            "reviewer": picked["key"],
+            "reviewer": candidates[0]["key"],
             "verdict": "unavailable",
             "reason": "未挂载复核模型调用接口",
-            "degraded_same_family": degraded,
-            "degrade_note": pick_note,
-            "cap_reasons": [],
-            "summary": "",
-            "blockers": [],
-            "to_verify": [],
-            "dropped": [],
-        }
-
-    # Re-check topic redaction right before invoking the external model (outside any lock) so toggling
-    # redaction on while loading catalogs/selecting reviewers still blocks outbound model calls.
-    try:
-        council_shared.check_redaction(state_dir, topic_id, "独立复核")
-    except ValueError as exc:
-        return {
-            "reviewer": picked["key"],
-            "verdict": "unavailable",
-            "reason": str(exc),
             "degraded_same_family": degraded,
             "degrade_note": pick_note,
             "cap_reasons": [],
@@ -985,39 +1026,79 @@ def run_step2_review(
         skipped_sensitive=skipped_sensitive,
         diff_incomplete=diff_incomplete,
     )
-    try:
-        ok, raw_out, err_code = ask_model(
-            env,
-            state_dir,
-            picked["harness"],
-            picked["model"],
-            REVIEW_SYSTEM,
-            prompt,
-            workdir=repo_top,
-            timeout=STEP2_TIMEOUT,
-            hard_read_only=True,
-        )
-    except Exception as exc:  # noqa: BLE001
-        return {
-            "reviewer": picked["key"],
-            "verdict": "unavailable",
-            "reason": f"复核模型调用异常（{type(exc).__name__}）",
-            "degraded_same_family": degraded,
-            "degrade_note": pick_note,
-            "cap_reasons": [],
-            "summary": "",
-            "blockers": [],
-            "to_verify": [],
-            "dropped": [],
-        }
 
-    if not ok or not str(raw_out or "").strip():
+    tried_failures: list[dict[str, str]] = []
+    picked: dict[str, str] | None = None
+    raw_out = ""
+    for cand in candidates[:MAX_REVIEWER_CANDIDATES]:
+        # Re-check topic redaction right before EACH outbound model call (outside any lock) so toggling
+        # redaction on while loading catalogs or between fallback attempts still blocks outbound calls.
+        try:
+            council_shared.check_redaction(state_dir, topic_id, "独立复核")
+        except ValueError as exc:
+            res: dict[str, Any] = {
+                "reviewer": cand["key"],
+                "verdict": "unavailable",
+                "reason": str(exc),
+                "degraded_same_family": degraded,
+                "degrade_note": pick_note,
+                "cap_reasons": [],
+                "summary": "",
+                "blockers": [],
+                "to_verify": [],
+                "dropped": [],
+            }
+            if tried_failures:
+                res["tried_failures"] = tried_failures
+            return res
+
+        try:
+            ok, out_text, err_code = ask_model(
+                env,
+                state_dir,
+                cand["harness"],
+                cand["model"],
+                REVIEW_SYSTEM,
+                prompt,
+                workdir=repo_top,
+                timeout=STEP2_TIMEOUT,
+                hard_read_only=True,
+            )
+        except Exception as exc:  # noqa: BLE001
+            tried_failures.append({
+                "reviewer": cand["key"],
+                "error": type(exc).__name__,
+                "reason": f"复核模型调用异常（{type(exc).__name__}）",
+            })
+            continue
+
+        if not ok or not str(out_text or "").strip():
+            err_label = str(err_code or "empty_output")
+            tried_failures.append({
+                "reviewer": cand["key"],
+                "error": err_label,
+                "reason": f"复核模型未返回结果（{council_shared.human_error(err_code)}）",
+            })
+            continue
+
+        picked = cand
+        raw_out = str(out_text)
+        break
+
+    if picked is None:
+        last = tried_failures[-1]
+        reason = (
+            last["reason"]
+            if len(tried_failures) == 1
+            else f"已依次尝试 {len(tried_failures)} 个复核候选均失败；末次：{last['reason']}"
+        )
         return {
-            "reviewer": picked["key"],
+            "reviewer": last["reviewer"],
             "verdict": "unavailable",
-            "reason": f"复核模型未返回结果（{council_shared.human_error(err_code)}）",
+            "reason": reason,
             "degraded_same_family": degraded,
             "degrade_note": pick_note,
+            "tried_failures": tried_failures,
             "cap_reasons": [],
             "summary": "",
             "blockers": [],
@@ -1027,7 +1108,7 @@ def run_step2_review(
 
     parsed = parse_review_output(raw_out)
     if parsed is None:
-        return {
+        bad_res: dict[str, Any] = {
             "reviewer": picked["key"],
             "verdict": "unavailable",
             "reason": "复核模型输出无法解析为合法结论",
@@ -1040,6 +1121,9 @@ def run_step2_review(
             "dropped": [],
             "raw_excerpt": cut(str(raw_out).strip(), 600),
         }
+        if tried_failures:
+            bad_res["tried_failures"] = tried_failures
+        return bad_res
 
     final_verdict, cap_reasons = apply_verdict_caps(
         parsed,
@@ -1049,7 +1133,7 @@ def run_step2_review(
         step1=step1,
         diff_incomplete=diff_incomplete,
     )
-    return {
+    ok_res: dict[str, Any] = {
         "reviewer": picked["key"],
         "verdict": final_verdict,
         "raw_verdict": parsed["verdict"],
@@ -1062,6 +1146,9 @@ def run_step2_review(
         "to_verify": parsed["to_verify"],
         "dropped": parsed["dropped"],
     }
+    if tried_failures:
+        ok_res["tried_failures"] = tried_failures
+    return ok_res
 
 
 def write_review_report(state_dir: Path, topic_id: str, review: dict[str, Any]) -> Path:
@@ -1086,6 +1173,14 @@ def write_review_report(state_dir: Path, topic_id: str, review: dict[str, Any]) 
         lines.append(f"- 不可用原因：{step2['reason']}")
     if step2.get("degrade_note"):
         lines.append(f"- 选型说明：{step2['degrade_note']}")
+    if step2.get("tried_failures"):
+        failed_parts = [
+            f"`{item.get('reviewer') or ''}`（{item.get('error') or item.get('reason') or '失败'}）"
+            for item in step2["tried_failures"]
+            if isinstance(item, dict)
+        ]
+        if failed_parts:
+            lines.append("- 已试失败路由：" + "；".join(failed_parts))
     if step2.get("cap_reasons"):
         lines.append("- 结论约束：" + "；".join(str(r) for r in step2["cap_reasons"]))
     if step2.get("summary"):

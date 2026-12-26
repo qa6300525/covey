@@ -178,6 +178,27 @@ class CacheAndGatingTests(unittest.TestCase):
             seen_wt = wt
         self.assertFalse(seen_wt.exists())
 
+    def test_run_python_tests_strips_closing_paren_from_module_level_errors(self):
+        fake_output = "\n".join([
+            "======================================================================",
+            "ERROR: tearDownModule (test_harness_switch)",
+            "----------------------------------------------------------------------",
+            "ERROR: tearDownModule (test_launch)",
+            "ERROR: setUpClass (test_alpha.AlphaTests)",
+            "FAIL: test_one (test_beta.BetaTests.test_one)",
+            "FAIL: test_two (tests.test_gamma.GammaTests.test_two)",
+            "ERROR: test_crash (exit code 1)",
+            "FAIL: test_dup (test_beta.BetaTests.test_dup)",
+        ])
+        fake_proc = subprocess.CompletedProcess(["python3"], 1, stdout=fake_output, stderr="")
+        with mock.patch.object(rp.subprocess, "run", return_value=fake_proc):
+            res = rp.run_python_tests(REPO)
+        self.assertFalse(res["ok"])
+        self.assertEqual(
+            res["failing_modules"],
+            ["test_harness_switch", "test_launch", "test_alpha", "test_beta", "test_gamma"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -191,6 +191,24 @@ def select_modules_for_diff(tree: Path, base_sha: str) -> list[str] | None:
     return sorted(set(modules))
 
 
+def _parse_failing_modules(combined: str) -> list[str]:
+    """Extract unique ``test_*`` module names from unittest ``FAIL:`` / ``ERROR:`` header lines."""
+    failing_mods: list[str] = []
+    for line in combined.splitlines():
+        if line.startswith(("FAIL: ", "ERROR: ")):
+            # e.g. FAIL: test_foo (test_bar.Cls.test_foo)
+            #      ERROR: tearDownModule (test_harness_switch)
+            #      ERROR: setUpClass (test_bar.Cls)
+            parts = line.split("(")
+            if len(parts) > 1:
+                inner = parts[-1].split(")", 1)[0].strip()
+                tokens = [t.strip() for t in inner.split(".") if t.strip()]
+                mod = tokens[1] if len(tokens) > 1 and tokens[0] == "tests" else (tokens[0] if tokens else "")
+                if mod.startswith("test_") and mod not in failing_mods:
+                    failing_mods.append(mod)
+    return failing_mods
+
+
 def run_python_tests(tree: Path, *, base_sha: str | None = None, full: bool = False,
                      modules: list[str] | None = None, jobs: int | None = None,
                      isolated: bool = False, timeout: int = 1800) -> dict:
@@ -210,15 +228,7 @@ def run_python_tests(tree: Path, *, base_sha: str | None = None, full: bool = Fa
     proc = subprocess.run(cmd, cwd=tree, env=env, capture_output=True, text=True, timeout=timeout)
     wall = round(time.perf_counter() - t0, 2)
     combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
-    failing_mods: list[str] = []
-    for line in combined.splitlines():
-        if line.startswith(("FAIL: ", "ERROR: ")):
-            # e.g. FAIL: test_foo (test_bar.Cls.test_foo)
-            parts = line.split("(")
-            if len(parts) > 1:
-                mod = parts[-1].split(".")[0].strip()
-                if mod.startswith("test_") and mod not in failing_mods:
-                    failing_mods.append(mod)
+    failing_mods = _parse_failing_modules(combined)
     return {
         "ok": proc.returncode == 0,
         "returncode": proc.returncode,
