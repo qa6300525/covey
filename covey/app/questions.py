@@ -19,6 +19,7 @@ from pathlib import Path
 from covey.core.checkpoint import read_checkpoint, release_user_wait
 from covey.core.harness import backend_capabilities
 from covey.app import butler_reactions, device_files, project_context
+from covey.app.card_actions import CardNotice
 from covey.app.card_lanes import after_ack, deferring, in_collecting
 from covey.core.turn_words import retry_hint
 from covey.app.outbox import AUDIT_REFUSED_NOTE
@@ -224,6 +225,8 @@ class Questions:
                     raise run_dir.RestartGateBlockedValueError("服务正在自动重启恢复，请几秒后再试")
                 with resource_lock("question", path):
                     record = scoped_question(ctx, chat, token)
+                    if record['status'] in ('answered', 'submitting'):
+                        raise CardNotice('该回答无需恢复，或已进入后续任务')
                     if record['status'] != 'uncertain' or not record.get('answers'):
                         raise ValueError('该回答无需恢复，或已进入后续任务')
                     if self.runtime.jobs.live_job(ctx.topic_id, chat):
@@ -261,29 +264,54 @@ class Questions:
                 not record.get("body_delivery_confirmed") or not self.checkpoints.result_delivered(ctx, record))):
             raise ValueError(f"完整结果或问题控件尚未送达，请先{retry_hint()} 重新投递，不能提前确认")
 
+    def _check_not_pending(self, ctx, chat, record, token, *, event_id=""):
+        if record["status"] == "cancelled":
+            raise ValueError("该问题已取消；如需继续，请在原话题提出新的要求")
+        if folded(record):
+            raise QuestionFolded(folded_refusal(record))
+        if record.get("steward") and (triage.held(record) or str(event_id).startswith("lead-")):
+            if not triage.held(record) or triage.of(record).get("event") != event_id:
+                raise ValueError("这道题已经转交，不能再代答。")
+            self.require_delivered_question(ctx, {**record, "display_pending": False})
+        else:
+            self.require_delivered_question(ctx, record)
+        if record["status"] == "submitting" and token in self.answering:
+            live = self.runtime.jobs.live_job(ctx.topic_id, chat, record["job_id"])
+            to_live = live is not None and not getattr(live.backend_control, "remote", False)
+            raise CardNotice("回答已提交，正在送给任务，无需重复提交。" if to_live else "回答已提交，正在创建后续任务，无需重复提交。")
+        if record["status"] in {"submitting", "uncertain"}:
+            raise CardNotice("上次回答已保存，但送达状态未确认；请先核查任务，不会重复发送。")
+        if record["status"] == SET_ASIDE:
+            raise ValueError(SET_ASIDE_ANSWER)
+        if record["status"] != "pending":
+            job_id = record.get("continuation_job_id")
+            delivery = record.get("delivery_state")
+            if job_id:
+                stage = {
+                    "queued": f"（已进入后续任务 #{job_id}）",
+                    "running": f"（后续任务 #{job_id} 正在执行）",
+                    "done": f"（后续任务 #{job_id} 已做完）",
+                }.get(delivery, f"（后续任务 #{job_id}）")
+            else:
+                stage = ""
+            raise CardNotice(f"该问题已经提交{stage}，不会重复提交；如需补充，请直接在话题里说。")
+
+    def check_settled_click(self, ctx, chat, token) -> dict:
+        """Re-read a non-pending question under the short question lock and raise the matching refusal/notice without
+        forwarding or submitting an answer; returns the fresh record if it raced back to ``pending``."""
+        path = question_path(ctx, token)
+        with resource_lock("question", path):
+            current = scoped_question(ctx, chat, token)
+            if current.get("status") != "pending":
+                self._check_not_pending(ctx, chat, current, token)
+            return current
+
     def _submit_answer(self, ctx, chat, token, fields, event_id, *, top=""):
         path = question_path(ctx, token)
         # The card lock first: an answer clicked while its form is still being recorded waits for it.
         with question_card_lock(path), resource_lock("question", path):
             record = scoped_question(ctx, chat, token)
-            if record["status"] == "cancelled":
-                raise ValueError("该问题已取消；如需继续，请在原话题提出新的要求")
-            if folded(record):
-                raise QuestionFolded(folded_refusal(record))
-            if record.get("steward") and (triage.held(record) or str(event_id).startswith("lead-")):
-                if not triage.held(record) or triage.of(record).get("event") != event_id:
-                    raise ValueError("这道题已经转交，不能再代答。")
-                self.require_delivered_question(ctx, {**record, "display_pending": False})
-            else:
-                self.require_delivered_question(ctx, record)
-            if record["status"] == "submitting" and token in self.answering:
-                raise ValueError("回答已提交，正在创建后续任务；不会重复发送")
-            if record["status"] in {"submitting", "uncertain"}:
-                raise ValueError("上次回答已保存，但送达状态未确认；请先核查任务，不会重复发送")
-            if record["status"] == SET_ASIDE:
-                raise ValueError(SET_ASIDE_ANSWER)
-            if record["status"] != "pending":
-                raise ValueError("该问题已经提交，不能重复回答；可在话题中补充新的要求")
+            self._check_not_pending(ctx, chat, record, token, event_id=event_id)
             if record.get("native_live_question") is True:
                 active = self.runtime.jobs.by_id.get(record["job_id"])
                 control = active.backend_control if active is not None else None
@@ -336,7 +364,9 @@ class Questions:
         uncertain = transition_question(path, {"submitting"}, status="uncertain")
         if uncertain:
             if paint:
-                self.paint_question_state(ctx, uncertain)
+                with question_card_lock(path):
+                    latest = read_object(path) or uncertain
+                    self.paint_question_state(ctx, latest)
             try:
                 self.notes.answer_unconfirmed(ctx, uncertain["chat_id"], uncertain["token"])
             except Exception as exc:  # noqa: BLE001 - the question card already says it
@@ -496,14 +526,23 @@ class Questions:
             self.answering.discard(token)
 
     def _commit_answer(self, ctx, chat, token, record, path, notes, feedback, paint=True):
-        with question_card_lock(path):  # A repeated click repaints from the record after this paint, not before.
-            committed = transition_question(path, {"submitting"}, status="answered",
-                delivery_state=record["delivery_state"], **({"continuation_job_id": record["continuation_job_id"]} if "continuation_job_id" in record else {}))
-            if committed and paint:
-                self.paint_question_state(ctx, committed)
+        """The answer delivered: commit the record to answered under the short record lock first so in-flight card
+        repaints never block state progression, then repaint from the latest persisted record."""
+        committed = transition_question(
+            path,
+            {"submitting"},
+            status="answered",
+            delivery_state=record["delivery_state"],
+            **({"continuation_job_id": record["continuation_job_id"]} if "continuation_job_id" in record else {}),
+        )
         if committed:
+            self.answering.discard(token)
             settled_review(ctx.state_dir, committed)
             self.reconcile_checkpoint_questions(ctx, chat)
+        if committed and paint:
+            with question_card_lock(path):
+                latest = read_object(path) or committed
+                self.paint_question_state(ctx, latest)
         if record.get("answer_notice_message_id"):
             # The earlier "not submitted yet" card now says the answer went through.
             notice = "问题反馈已提交，原问题未获回答或授权" if feedback else "回答已提交"
@@ -544,12 +583,14 @@ class Questions:
         answer (``take_set_aside``); until then ``restore`` (撤销) opens the form again. Its task waits as it did.
         ValueError when it can no longer be set aside; False when it already is (the same click again)."""
         path = question_path(ctx, token)
-        with question_card_lock(path):
+        with resource_lock("question", path):
             record = scoped_question(ctx, chat, token)
             if folded(record):
                 raise QuestionFolded(folded_refusal(record))
             if record.get("status") == SET_ASIDE:
                 return False
+            if record.get("status") in ("submitting", "answered", "superseded"):
+                raise CardNotice(SET_ASIDE_SETTLED)
             if record.get("status") != "pending":
                 raise ValueError(SET_ASIDE_SETTLED)
             if not aside_offered(record):
@@ -559,8 +600,11 @@ class Questions:
                                          answers=set_aside_answers(record["questions"]), set_aside_at=time.time(),
                                          set_aside_by=by, set_aside_event=event_id)
             if record is None:
+                latest = read_object(path)
+                if latest.get("status") in ("submitting", "answered", "superseded"):
+                    raise CardNotice(SET_ASIDE_SETTLED)
                 raise ValueError(SET_ASIDE_SETTLED)
-            self.paint_question_state(ctx, record)
+        self.paint_later(ctx, path)
         self.runtime.log(f"question set aside token={token[:10]} job=#{record.get('job_id')}")
         return True
 

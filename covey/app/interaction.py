@@ -24,7 +24,7 @@ from covey.cards.held_note import NOTE_KIND
 from covey.app.steering import STEER_KINDS
 from covey.core.store import directory_store, transition_question, update_question
 from covey.core.statuses import ENDED
-from covey.app.card_actions import action_value, form_fields
+from covey.app.card_actions import CardNotice, action_value, form_fields
 from covey.cards.trace_updates import panel_json
 from covey.cards.trace_view import BRIDGE_NOTE, TraceView
 from covey.core.metrics import mark_first_output
@@ -485,16 +485,10 @@ class Interaction:
         elif kind == "bridge_trace":
             self.show_trace_page(ctx, chat, mid, event, raw)
         elif kind == "bridge_question":
-            record = scoped_question(ctx, chat, token)
-            if folded(record):
-                self.show_folded(ctx, chat, event, token, mid)
+            record = self._prepare_answer_click(ctx, chat, event, token, mid)
+            if record is None:
                 return True
-            if record.get("status") != "pending":
-                with question_card_lock(question_path(ctx, token)):
-                    self.questions.paint_question_state(ctx, scoped_question(ctx, chat, token))
             if raw.get("mode") == "feedback":
-                if record.get("status") != "pending":
-                    raise ValueError("该组问题已处理，请在本话题继续说明新要求")
                 self.messenger.publish_card(ctx, chat, mid, question_feedback_card(record), voice=self.voice)
                 return True
             if raw.get("mode") == "feedback_submit":
@@ -512,7 +506,7 @@ class Interaction:
             try:
                 if PICK in raw:  # An option's button on a top-level copy: that option is the answer.
                     fields = picked_fields(record["questions"], fields, raw[PICK])
-                elif record.get("status") == "pending":  # 提交回答: with 补充说明, what was left unanswered is skipped.
+                else:  # 提交回答: with 补充说明, what was left unanswered is skipped.
                     fields = with_note(record["questions"], fields)
                 self.questions.submit_answer(ctx, chat, raw["token"], fields, mid)
             except AnswerIncomplete as exc:
@@ -535,19 +529,29 @@ class Interaction:
             self.questions.note_action(ctx, chat, raw, mid)
         return True
 
+    def _prepare_answer_click(self, ctx, chat, event, token, mid):
+        """Return the pending question record for an answer click, or handle folded/settled states via one shared path."""
+        record = scoped_question(ctx, chat, token)
+        if folded(record):
+            self.show_folded(ctx, chat, event, token, mid)
+            return None
+        if record.get("status") != "pending":
+            if not (record.get("status") == "submitting" and token in self.questions.answering):
+                self.questions.paint_later(ctx, question_path(ctx, token))
+            try:
+                return self.questions.check_settled_click(ctx, chat, token)
+            except QuestionFolded:
+                self.show_folded(ctx, chat, event, token, mid)
+                return None
+        return record
+
     def skip_all(self, ctx, chat, event, token, fields, mid):
         """只发补充说明 or 先问一句 on a card sent before T631 merged them into 提交回答: every question 不回答此题 and the
         补充说明 sent, through the same answer path as 提交回答 (a runner that still waits for the answer gets it), whatever
         was picked. An empty 补充说明 is refused on the clicked card, which is redrawn (now with 提交回答 alone) with the
         refusal under the form; a small notice card when that card cannot be redrawn (a form on a task card)."""
-        record = scoped_question(ctx, chat, token)
-        if folded(record):
-            self.show_folded(ctx, chat, event, token, mid)
-            return
-        if record.get("status") != "pending":
-            with question_card_lock(question_path(ctx, token)):
-                self.questions.paint_question_state(ctx, scoped_question(ctx, chat, token))
-            self.questions.submit_answer(ctx, chat, token, fields, mid)  # Refused there, in its own words.
+        record = self._prepare_answer_click(ctx, chat, event, token, mid)
+        if record is None:
             return
         try:
             answer = skip_all_fields(record["questions"], fields)
@@ -565,14 +569,21 @@ class Interaction:
         (cards/question_cards.py DRAFT), so nothing typed is lost. A form on a task card is not redrawn alone:
         ``elsewhere(text)`` then, by default the small notice card in the topic (show_answer_notice)."""
         source = event.get("message_id", "")
-        with question_card_lock(question_path(ctx, token)):
-            current = scoped_question(ctx, chat, token)
-            build = (standalone_card if source == current.get("question_message_id")
-                     else self.questions.copy_card if source == current.get("mirror_message_id") else None)
-            if (current.get("status") == "pending" and source and build is not None
-                    and self.cards.repaint_browse_card(ctx, chat, mid, source, build(ctx, {
-                        **current, "refusal": text, **({DRAFT: draft} if isinstance(draft, dict) else {})}))):
-                return
+        current = scoped_question(ctx, chat, token)
+        build = (standalone_card if source == current.get("question_message_id")
+                 else self.questions.copy_card if source == current.get("mirror_message_id") else None)
+        draft_fields = {DRAFT: draft} if isinstance(draft, dict) else {}
+        card = (build(ctx, {**current, "refusal": text, **draft_fields})
+                if current.get("status") == "pending" and not current.get("display_pending") and source and build is not None
+                else None)
+        if card is not None:
+            with question_card_lock(question_path(ctx, token)):
+                latest = scoped_question(ctx, chat, token)
+                if latest.get("status") == "pending" and not latest.get("display_pending"):
+                    if latest.get("revision") != current.get("revision"):
+                        card = build(ctx, {**latest, "refusal": text, **draft_fields})
+                    if self.cards.repaint_browse_card(ctx, chat, mid, source, card):
+                        return
         if elsewhere is None:
             self.questions.show_answer_notice(ctx, chat, token, text, mid)
         else:
@@ -586,8 +597,9 @@ class Interaction:
             self.show_folded(ctx, chat, event, token, mid)
             return
         if record.get("status") not in ("pending", "set_aside"):
-            with question_card_lock(question_path(ctx, token)):
-                self.questions.paint_question_state(ctx, scoped_question(ctx, chat, token))
+            self.questions.paint_later(ctx, question_path(ctx, token))
+            if record.get("status") in ("submitting", "answered", "superseded"):
+                raise CardNotice(SET_ASIDE_SETTLED)
             raise ValueError(SET_ASIDE_SETTLED)
         try:
             self.questions.set_aside(ctx, chat, token, mid, by=str(event.get("operator_id") or ""))

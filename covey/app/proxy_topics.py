@@ -16,7 +16,7 @@ from covey.cards.elements import notice_card
 from covey.core import proxy as records
 from covey.core.locks import LOCK
 from covey.core.state import read_object, write_json
-from covey.core.topics import context_for_topic, read_topic, topic_files
+from covey.core.topics import clear_topic_number_index, context_for_topic, read_topic, topic_files
 from covey.feishu.transport import is_ambiguous_failure, last_failure, set_failure
 
 
@@ -119,6 +119,7 @@ class ProxyTopics:
                                 workspace_locked=True, harness_locked=True,
                                 proxy={"contact": contact["key"], "chat_id": group, "root_id": root})
                     write_json(target.history_path.parent / "topic.json", data, ensure_ascii=False, indent=2)
+                clear_topic_number_index(ctx.state_dir)
                 opened = "opened"
                 with self.proxy.lock:
                     current = next((c for c in records.read_contacts(ctx.state_dir) if c["key"] == contact["key"]), None)

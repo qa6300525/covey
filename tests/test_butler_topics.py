@@ -989,15 +989,17 @@ class NumberedTopicTest(unittest.TestCase):
         write_json(self.state / "topics" / ("f" * 32) / "topic.json", {"topic_id": "f" * 32, "chat_id": "oc_other", "topic_number": 3})
 
     def test_one_look_at_the_topics_serves_every_number_after_it(self):
+        from covey.core import topics
+        topics.clear_topic_number_index(self.state)
         reads = []
-        real = butler_topics.read_object
-        with mock.patch.object(butler_topics, "read_object", side_effect=lambda path: reads.append(path) or real(path)):
+        real = topics.read_object
+        with mock.patch.object(topics, "read_object", side_effect=lambda path: reads.append(path) or real(path)):
             self.assertEqual(butler_topics.numbered_topic(self.state, CHAT, 3), f"{3:032x}")
             first = len(reads)
             for number in (1, 2, 4, 5, 3):
                 self.assertEqual(butler_topics.numbered_topic(self.state, CHAT, number), f"{number:032x}")
         self.assertEqual(first, 6)  # Every topic.json once.
-        self.assertEqual(len(reads) - first, 5)  # Then one read a name, to make sure it is still that topic.
+        self.assertEqual(len(reads) - first, 0)  # Subsequent lookups hit the shared incremental index with zero reads.
         self.assertEqual(butler_topics.numbered_topic(self.state, "oc_other", 3), "f" * 32)  # Each chat its own numbers.
 
     def test_the_topics_are_found_from_one_listing_never_one_of_aliases(self):

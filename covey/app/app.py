@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import Any
 
 from covey.app.artifacts import Artifacts
-from covey.app.card_actions import ACTIONS, action_label, action_value
+from covey.app.card_actions import ACTIONS, CardNotice, action_label, action_value
 from covey.cards.question_cards import SKIP_ALL_KIND
 from covey.app.card_lanes import reporting
 from covey.cards.launch_config import SUBMIT_PREFIX
@@ -420,6 +420,9 @@ class BridgeApp:
 
     def card_action_failed(self, ctx, event, raw, label, exc):
         chat_id, source = str(event.get("chat_id") or ""), str(event.get("event_id") or event.get("message_id") or "")
+        if isinstance(exc, CardNotice):
+            self.messenger.reply(ctx, chat_id, str(exc), self.key("action-notice", source), voice=self.voice)
+            return
         if isinstance(exc, ValueError):
             self.messenger.reply(ctx, chat_id, f"{label}未完成：{exc}", self.key("action-invalid", source), voice=self.voice)
             return
