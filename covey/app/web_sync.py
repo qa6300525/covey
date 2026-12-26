@@ -317,6 +317,16 @@ class _LanePool:
         self._executor.shutdown(wait=wait)
 
 
+STOPPING_WAIT_SECONDS = 3.0  # Max wait on Bridge close() for an in-flight or forwarded stop to settle.
+STOPPING_POLL_GAP = 0.05
+
+
+def stops_by_number(row) -> bool:
+    """Whether the operation ``row`` stops or withdraws one task it names: asked twice it stops nothing more, so it may be done again."""
+    payload = row.get("payload")
+    return row.get("kind") == "stop" and isinstance(payload, dict) and bool(payload.get("target_job_id") or payload.get("job_id"))
+
+
 class WebSync:
     """The feature object (``threads()``). ``runtime``: app/runtime.py Runtime; ``env``: app/butler_env.py ButlerEnv; ``hear``: app/unified.py
     web_message, how the owner's words to the butler get in (None: none can); ``login``: app/web_login.py WebLogin, which the ``login`` operation hands its card to (None: it is ``failed``)."""
@@ -353,6 +363,8 @@ class WebSync:
         self.sent_since = None  # When ``sent`` last started empty (wall clock).
         self.last_full = 0.0
         self.settings_due, self.settings_stamps = True, None  # The 设置 item: built on a full look, after the page changed one, or when its files did.
+        self._stopping_ops: set[str] = set()  # In-flight stop ops (guarded by _in_flight_lock), waited on close().
+        self._stop_drained = False
         self._settings_gen = 0  # Monotonic counter bumped on each settings mutation so concurrent pushes never clear a newer dirty flag.
         self.pricing_stamp = None
         self.settings_lock = threading.Lock()  # push_settings runs in both threads.
@@ -1695,6 +1707,10 @@ class WebSync:
             ran = time.monotonic()
             with card_lanes.collecting() as later:
                 state, message = self.ops.run(row)
+            if state == "failed" and self._shutting_down() and stops_by_number(row):
+                # Stopping as this Bridge exits: leave received in ledger and unacked so the next Bridge finishes it.
+                self.runtime.log(f"web op stop seq={seq} not done as the Bridge goes: left to the next one")
+                return
             raw_message = self._finish_inbox_result(ledger, op_id, kind_name, state, message)
             run_ms = (time.monotonic() - ran) * 1000
             tk = ""
@@ -1756,6 +1772,7 @@ class WebSync:
             finally:
                 with self._in_flight_lock:
                     self._in_flight_ops.discard(op_id)
+                    self._stopping_ops.discard(op_id)
                     if lane is not None and my_done is not None and self._lane_tail.get(lane) is my_done:
                         del self._lane_tail[lane]
                 if my_done is not None:
@@ -1826,6 +1843,7 @@ class WebSync:
             raw_items.sort(key=lambda r: 0 if isinstance(r, dict) and str(r.get("kind") or "") in self.FAST_INBOX_KINDS else 1)
 
         through = self._inbox_after
+        leaving = self._shutting_down()
         for row in raw_items:
             op_id, seq = str(row.get("op_id") or ""), row.get("seq")
             if not op_id or not isinstance(seq, int) or isinstance(seq, bool):
@@ -1835,6 +1853,11 @@ class WebSync:
                 if op_id in self._in_flight_ops:
                     continue
             known = ledger.get(op_id)
+            is_stop_num = stops_by_number(row)
+            if known is None and leaving and not is_stop_num:
+                continue  # A Bridge that is leaving takes no other new operation: the next one does it.
+            if known is not None and known.get("state") == "received" and is_stop_num:
+                known = None  # Stop by number interrupted by restart: redo it instead of failing uncertain.
             timing = None
             raw_message = None
             later = []
@@ -1875,6 +1898,8 @@ class WebSync:
                     my_done = threading.Event()
                     with self._in_flight_lock:
                         self._in_flight_ops.add(op_id)
+                        if kind_name == "stop":
+                            self._stopping_ops.add(op_id)
                         prev_done = self._lane_tail.get(lane)
                         self._lane_tail[lane] = my_done
                         if self._has_media_files(row):
@@ -1891,10 +1916,22 @@ class WebSync:
                         self._run_concurrent_inbox_op,
                         ledger, dict(row), op_id, seq, kind_name, fetched, prev_done, my_done, lane,
                     )
-                    if media_pool is not None:
-                        media_pool.submit(work)
-                    else:
-                        lane_pool.submit(lane, work)
+                    try:
+                        if media_pool is not None:
+                            media_pool.submit(work)
+                        else:
+                            lane_pool.submit(lane, work)
+                    except RuntimeError:
+                        with self._in_flight_lock:
+                            self._in_flight_ops.discard(op_id)
+                            self._stopping_ops.discard(op_id)
+                            if self._lane_tail.get(lane) is my_done:
+                                del self._lane_tail[lane]
+                        my_done.set()
+                        if self._shutting_down() and is_stop_num:
+                            self.runtime.log(f"web op stop seq={seq} pool closed on exit: left to the next Bridge")
+                            continue
+                        raise
                     continue
                 if kind_name in AFTER_ANSWER:
                     with self._in_flight_lock:
@@ -1903,9 +1940,20 @@ class WebSync:
                         self.runtime.log(
                             f"web op {kind_name} seq={seq} goes on: the answer before it has not queued its turn in {ANSWER_WAIT} s"
                         )
-                ran = time.monotonic()
-                with card_lanes.collecting() as later:
-                    state, message = self.ops.run(row)
+                if kind_name == "stop":
+                    with self._in_flight_lock:
+                        self._stopping_ops.add(op_id)
+                try:
+                    ran = time.monotonic()
+                    with card_lanes.collecting() as later:
+                        state, message = self.ops.run(row)
+                finally:
+                    if kind_name == "stop":
+                        with self._in_flight_lock:
+                            self._stopping_ops.discard(op_id)
+                if state == "failed" and self._shutting_down() and is_stop_num:
+                    self.runtime.log(f"web op stop seq={seq} not done as the Bridge goes: left to the next one")
+                    continue
                 raw_message = self._finish_inbox_result(ledger, op_id, kind_name, state, message)
                 timing = (kind_name, seq, (time.monotonic() - ran) * 1000)
                 tk = ""
@@ -1986,8 +2034,49 @@ class WebSync:
                     self.runtime.log(f"queued inputs drain failed: {type(exc).__name__}")
         return fresh
 
+    def _shutting_down(self) -> bool:
+        ev = getattr(self.runtime, "shutdown", None)
+        return bool(ev is not None and ev.is_set())
+
+    def _has_stopping_in_flight(self) -> bool:
+        """Whether a web stop op is still executing or a forwarded stop has not yet reached a terminal state."""
+        if self._stopping_ops:
+            return True
+        stops_sent = getattr(self.runtime, "stops_sent", None)
+        if not stops_sent:
+            return False
+        jobs_reg = getattr(self.runtime, "jobs", None)
+        if jobs_reg is None:
+            return False
+        for raw_id in list(stops_sent):
+            try:
+                job = jobs_reg.find(int(raw_id))
+            except (TypeError, ValueError):
+                continue
+            if job is not None and not getattr(job, "answer_finalized", False):
+                return True
+        return False
+
+    def _wait_stopping_on_close(self, timeout: float = STOPPING_WAIT_SECONDS) -> None:
+        """Briefly wait during Bridge handoff for in-flight or forwarded stops so they are not dropped mid-restart."""
+        if self._stop_drained or timeout <= 0:
+            return
+        if not self._stopping_ops and not getattr(self.runtime, "stops_sent", None):
+            return
+        self._stop_drained = True
+
+        def _drain():
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline and self._has_stopping_in_flight():
+                time.sleep(min(STOPPING_POLL_GAP, max(0.0, deadline - time.monotonic())))
+
+        waiter = threading.Thread(target=_drain, daemon=True, name="web-stop-drain")
+        waiter.start()
+        waiter.join(timeout=timeout)
+
     def close(self, *, wait: bool = False) -> None:
         """Release lazy inbox pools and pooled HTTP keep-alive sockets on Bridge shutdown or test teardown."""
+        self._wait_stopping_on_close()
         self.wake.set()
         self.touch_event.set()
         self.drain_event.set()

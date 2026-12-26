@@ -1178,6 +1178,11 @@ class Ops:
             if matched:
                 actual, job = matched[0]
             else:
+                record = next((each for member in family
+                               for each in topic_job_records(state, member, chat_id=chat, job_id=target_job_id)), None)
+                if (record is not None and record.get("status") == "cancelled"
+                        and record.get("cancel_requested_by") in look.OWNER_STOPS):
+                    return f"#{target_job_id} 已经停下"  # Asked twice, or done again after a restart cut its first try off.
                 other = supplement_target_of([each for _, each in filed], job_stage)
                 if other is not None:
                     raise ValueError(f"那一轮（#{target_job_id}）已经结束，未停止当前任务 #{other.job_id}")

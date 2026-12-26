@@ -31,6 +31,8 @@ class RunState:
     backend_control: Any = field(default=None, repr=False)
     trace_lock: Any = field(default_factory=threading.RLock, repr=False)
     answer_finalized: bool = False
+    # Set by the runner's SIGUSR2 emergency stop handler until a forwarded stop click refines cancel_requested_by/why and paints the card.
+    signal_stopped: bool = False
 
 
 EXTRA = {"extra": True}

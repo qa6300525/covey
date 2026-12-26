@@ -259,22 +259,23 @@ class LiveFlowsTest(unittest.TestCase):
         aged.write_text(json.dumps({**payload, "id": aged.stem}))
         handled = []
 
-        def handle(event, ctx):
+        def handle(job_ctx, event):
             handled.append(event["event_id"])
             transport.call(transport.lark_argv("test-bot", "api", "PATCH", "/open-apis/cardkit/v1/cards/c1/settings",
                                                "--data", json.dumps({"settings": TASK_TEXT})))
-            timing.note(outcome="handled")
-        gateway = SimpleNamespace(handle_card_action_event=handle, runtime=self.app.runtime)
-        app = SimpleNamespace(harness=SimpleNamespace(context=self.ctx))
+        generic = mock.Mock(side_effect=AssertionError("stop click must not enter generic card routing"))
+        gateway = SimpleNamespace(handle_card_action_event=generic, runtime=self.app.runtime)
+        app = SimpleNamespace(harness=SimpleNamespace(context=self.ctx), controls=SimpleNamespace(stop_action=handle))
         with mock.patch.object(runner_ipc, "context_for_job", return_value=self.ctx):
-            runner_ipc.take_inbox(gateway, app, SimpleNamespace(job_id=job.job_id), self.ctx, run)
+            runner_ipc.take_inbox(gateway, app, job, self.ctx, run)
+        generic.assert_not_called()
         self.assertEqual(handled, ["ev-stop"])
         line = self.sink.flows("click")[-1]
         values = fields(line)
         self.assertEqual((values["kind"], values["outcome"], values["event"], values["runner"]),
                          ("bridge_job_stop", "handled", "ev-stop", f"#{job.job_id}"))
         self.assertGreaterEqual(int(values["inbox_ms"]), 300)
-        self.assertEqual(phase_names(line), ["card_settings", "ack"])
+        self.assertEqual(phase_names(line), ["access", "job_route", "card_settings", "ack"])
 
     def test_no_line_holds_user_text_a_body_or_a_token(self):
         self.launch()

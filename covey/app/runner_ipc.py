@@ -19,18 +19,22 @@ from types import SimpleNamespace
 
 from covey.core import timing
 from covey.core.state import read_json, write_json
-from covey.core.jobs import JOB_STOP_ACTION_KIND, context_for_job
+from covey.core.jobs import JOB_STOP_ACTION_KIND, context_for_job, find_job_record
 from covey.core.process import process_identity
-from covey.core.run_dir import (ACKS, DONE, EXIT, INBOX, REPLIES, REQUESTS, WAKE, ack, await_reply, op_time, post, run_dir,
-                                         runner_alive as alive, runner_gone, runner_here as here, take, withdraw)
+from covey.core.run_dir import (ACKS, DONE, EXIT, INBOX, REPLIES, REQUESTS, STOP_SIGNAL, STOP_SIGNAL_CAP, WAKE, WAKE_SIGNAL,
+                                ack, await_reply, op_time, post, run_dir, runner_alive as alive, runner_gone,
+                                runner_here as here, signal_stop, take, wake_runner, withdraw)
+from covey.core.statuses import RUNNING
 from covey.core.steer import SteerNotReady, SteerRefused, SteerUncertain
 from covey.core.store import directory_store
 from covey.core.trace import RESTART_NOTE
+from covey.cards.dispatch_card import STOP_KIND as DISPATCH_STOP_KIND
 
 # Bridge-side imports deferred via PEP 562 so task runners skip card_actions/launch_config/policy_guard at cold start.
 _LAZY_IMPORTS = {
     "BOT_ONLY": ("covey.app.card_actions", "BOT_ONLY"),
     "CardNotice": ("covey.app.card_actions", "CardNotice"),
+    "card_object": ("covey.app.card_actions", "card_object"),
     "click_kind": ("covey.app.card_actions", "click_kind"),
     "SUBMIT_PREFIX": ("covey.cards.launch_config", "SUBMIT_PREFIX"),
     "requested": ("covey.app.policy_guard", "requested"),
@@ -58,8 +62,9 @@ ANSWER_TIMEOUT = 45.0  # Covers a continuation the runner asks the bridge to enq
 ENQUEUE_TIMEOUT = 30.0
 SHOW_QUESTION = "show_question"  # Inbox: show a held live question the lead handed on (app/triage.py show_here).
 SHOW_TIMEOUT = 20.0  # The runner acknowledges once the card and its top-level copy are out.
-# The bridge's signal that a runner's inbox has something (wake_runner): read now, not at the next look.
-WAKE_SIGNAL = signal.SIGUSR1
+STOP_KINDS = (JOB_STOP_ACTION_KIND, DISPATCH_STOP_KIND)
+# Seconds after forwarding a stop click before the Bridge escalates with SIGUSR2 if the job has not entered cancel_requested.
+STOP_ESCALATE_AFTER = 5.0
 
 
 def write_inbox(directory: Path, payload: dict) -> str:
@@ -70,28 +75,44 @@ def write_inbox(directory: Path, payload: dict) -> str:
     return op
 
 
-def accept_wake(directory: Path):
+def send_click(directory: Path, event: dict) -> str:
+    return write_inbox(directory, {"kind": "card_event", "event": event})
+
+
+def accept_wake(directory: Path, stop_signal: bool = False):
     """In a task runner's main thread: the bridge's WAKE_SIGNAL makes the returned fd readable at once,
     on whichever thread the signal lands (the interpreter's wake-up fd, written by its C handler), and
     wake.json names this process, so the bridge sends the signal only here: it ends a runner of an
-    older release, which has no handler. None when this process cannot take it (it polls its inbox)."""
+    older release, which has no handler. When ``stop_signal`` is True, also installs an empty no-op
+    handler for STOP_SIGNAL (SIGUSR2) so CPython's C handler writes its signal number byte to the same
+    non-blocking wake-up pipe (100% async-signal-safe, no locks or Event calls in signal context) and
+    advertises ``stop_signal: true`` in wake.json so the Bridge can escalate stalled stops without
+    risking older runners. None when this process cannot take it (it polls its inbox)."""
     if threading.current_thread() is not threading.main_thread():
         return None
     read, write = os.pipe()
     installed = False
+    previous_stop = None
+    stop_installed = False
     try:
         os.set_blocking(read, False)
         os.set_blocking(write, False)
         signal.signal(WAKE_SIGNAL, lambda *_: None)
+        if stop_signal:
+            previous_stop = signal.signal(STOP_SIGNAL, lambda *_: None)
+            stop_installed = True
         signal.set_wakeup_fd(write, warn_on_full_buffer=False)
         installed = True
         identity = process_identity(os.getpid())
         if identity is None:
             raise OSError("process identity unavailable")
-        write_json(Path(directory) / WAKE, identity)
+        payload = {**identity, STOP_SIGNAL_CAP: True} if stop_signal else identity
+        write_json(Path(directory) / WAKE, payload)
     except (OSError, ValueError):
         if installed:
             signal.set_wakeup_fd(-1)
+        if stop_installed:
+            signal.signal(STOP_SIGNAL, previous_stop)
         os.close(read)
         os.close(write)
         return None
@@ -121,39 +142,6 @@ def release_wake(fd) -> None:
         os.close(fd)
     except OSError:
         pass
-
-
-def wake_runner(directory: Path) -> bool:
-    """Have the runner read its inbox now, not at its next look (every 0.3 s: 0.25 s a forwarded
-    click, S37). Only a runner whose wake.json names it alive, and through a pidfd opened before that
-    check on Linux (or identity-checked os.kill on macOS), so a pid reused meanwhile is never signalled.
-    Whether the signal went."""
-    try:
-        named = read_json(Path(directory) / WAKE)
-        pid = int(named["pid"])
-    except (OSError, ValueError, KeyError, TypeError):
-        return False
-    if hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"):
-        try:
-            fd = os.pidfd_open(pid)
-        except OSError:
-            return False
-        try:
-            if process_identity(pid) != named:
-                return False
-            signal.pidfd_send_signal(fd, WAKE_SIGNAL)
-            return True
-        except OSError:
-            return False
-        finally:
-            os.close(fd)
-    try:
-        if process_identity(pid) != named:
-            return False
-        os.kill(pid, WAKE_SIGNAL)
-        return True
-    except OSError:
-        return False
 
 
 class RemoteControl:
@@ -245,7 +233,34 @@ def runner_for(runtime, state_dir: Path, *, job_id=None, key="") -> Path | None:
     return directory if alive(directory) else None  # A runner this bridge did not adopt.
 
 
-def _forward_to_live(runtime, target, event, job_id) -> bool:
+def _record_stop_watch(runtime, state_dir: Path, raw: dict, directory: Path, key: str) -> None:
+    if raw.get("kind") not in STOP_KINDS or not raw.get("job_id") or raw.get("silence") == "1":
+        return
+    watches = getattr(runtime, "stop_watches", None)
+    lock = getattr(runtime, "stop_watches_lock", None)
+    if not isinstance(watches, dict) or lock is None:
+        return
+    job_id_str = str(raw["job_id"])
+    try:
+        job_num = int(job_id_str)
+    except (TypeError, ValueError):
+        return
+    if job_num <= 0:
+        return
+    with lock:
+        existing = watches.get(job_id_str)
+        if existing is None or existing.get("escalated"):
+            watches[job_id_str] = {
+                "job_id": job_num,
+                "key": key,
+                "state_dir": Path(state_dir),
+                "directory": Path(directory),
+                "sent_at": time.monotonic(),
+                "escalated": False,
+            }
+
+
+def _forward_to_live(runtime, target, event, job_id, raw: dict) -> bool:
     """Send the click to the runner of job ``job_id`` when this Bridge runs it for the clicked topic: no read of the
     jobs records, whose shared scan a click once waited 149 s behind on a stalled NFS read (wait=jobs:149419). True
     when sent; False leaves the click to the records, as before."""
@@ -262,12 +277,117 @@ def _forward_to_live(runtime, target, event, job_id) -> bool:
     timing.mark("fwd_live")
     if directory is None:
         return False
-    write_inbox(directory, {"kind": "card_event", "event": event})
+    send_click(directory, event)
+    _record_stop_watch(runtime, target.state_dir, raw, directory, str(job.message_id))
     return True
 
 
+def forget_stop_watch(runtime, job_id) -> None:
+    """Remove any pending stop-timeout watch for ``job_id`` once its runner finished or exited."""
+    watches = getattr(runtime, "stop_watches", None)
+    lock = getattr(runtime, "stop_watches_lock", None)
+    if isinstance(watches, dict) and lock is not None and job_id is not None:
+        with lock:
+            watches.pop(str(job_id), None)
+
+
+def has_pending_stop(runtime, job_id) -> bool:
+    """Whether ``job_id`` has an unescalated forwarded stop waiting for its runner to acknowledge."""
+    watches = getattr(runtime, "stop_watches", None)
+    lock = getattr(runtime, "stop_watches_lock", None)
+    if not isinstance(watches, dict) or lock is None or job_id is None:
+        return False
+    with lock:
+        entry = watches.get(str(job_id))
+        return bool(entry is not None and not entry.get("escalated"))
+
+
+def check_stop_timeouts(
+    runtime,
+    now: float | None = None,
+    after: float = STOP_ESCALATE_AFTER,
+    job_id=None,
+) -> list[int]:
+    """Escalate forwarded stops that stayed out of ``cancel_requested``/ended past ``after`` seconds while the runner
+    is still alive by logging and sending SIGUSR2 (only if the runner advertised ``stop_signal`` in wake.json)."""
+    watches = getattr(runtime, "stop_watches", None)
+    lock = getattr(runtime, "stop_watches_lock", None)
+    if not isinstance(watches, dict) or lock is None:
+        return []
+    current = time.monotonic() if now is None else now
+    with lock:
+        if job_id is not None:
+            key = str(job_id)
+            entry = watches.get(key)
+            candidates = [(key, dict(entry))] if entry is not None else []
+        else:
+            candidates = [(k, dict(v)) for k, v in watches.items()]
+    if not candidates:
+        return []
+    escalated: list[int] = []
+
+    def _drop_same(key_str: str, sent_at: float) -> None:
+        with lock:
+            cur = watches.get(key_str)
+            if cur is not None and cur.get("sent_at") == sent_at:
+                watches.pop(key_str, None)
+
+    for job_id_str, snap in candidates:
+        sent_at = float(snap.get("sent_at") or 0.0)
+        elapsed = current - sent_at
+        already_escalated = bool(snap.get("escalated"))
+        if not already_escalated and elapsed < after:
+            continue
+        status = ""
+        try:
+            record = find_job_record(snap["state_dir"], snap["key"])
+            if isinstance(record, dict):
+                status = str(record.get("status") or "")
+        except (OSError, ValueError):
+            status = ""
+        if status == "cancel_requested" or (status and status not in RUNNING):
+            _drop_same(job_id_str, sent_at)
+            continue
+        directory = snap["directory"]
+        if not here(directory):
+            _drop_same(job_id_str, sent_at)
+            continue
+        if already_escalated:
+            continue
+        with lock:
+            live_entry = watches.get(job_id_str)
+            if live_entry is None or live_entry.get("escalated") or live_entry.get("sent_at") != sent_at:
+                continue
+            live_entry["escalated"] = True
+        signalled = signal_stop(directory)
+        if signalled:
+            runtime.log(
+                f"job stop overdue ({elapsed:.1f}s) job=#{snap['job_id']} status={status or 'unknown'}: "
+                f"sent SIGUSR2 emergency stop"
+            )
+            escalated.append(snap["job_id"])
+        else:
+            _drop_same(job_id_str, sent_at)
+            runtime.log(
+                f"job stop overdue ({elapsed:.1f}s) job=#{snap['job_id']} status={status or 'unknown'}: "
+                f"runner has no stop_signal capability"
+            )
+    return escalated
+
+
 def forward_card_action(runtime, target, event: dict, raw: dict) -> bool:
-    """Send a click on a job whose task runner is alive to that runner; True when sent."""
+    """Send a click on a job whose task runner is alive to that runner; True when sent. A stop sent is kept
+    (``Runtime.stops_sent`` and ``Runtime.stop_watches``)."""
+    if not _forward_click(runtime, target, event, raw):
+        return False
+    if raw.get("kind") in STOP_KINDS and raw.get("job_id") and raw.get("silence") != "1":
+        stops_sent = getattr(runtime, "stops_sent", None)
+        if isinstance(stops_sent, set):
+            stops_sent.add(str(raw["job_id"]))
+    return True
+
+
+def _forward_click(runtime, target, event: dict, raw: dict) -> bool:
     if runtime.in_runner:
         return False
     if raw.get("kind") in _sym("BOT_ONLY") or str(event.get("action_name") or "").startswith(_sym("SUBMIT_PREFIX")):
@@ -277,11 +397,7 @@ def forward_card_action(runtime, target, event: dict, raw: dict) -> bool:
     job_id = raw.get("job_id")
     if str(raw.get("kind") or "").startswith("bridge_question"):
         job_id = _question_job_id(target.state_dir, raw.get("token")) or job_id
-    if _forward_to_live(runtime, target, event, job_id):
-        if raw.get("kind") == JOB_STOP_ACTION_KIND and raw.get("job_id"):
-            stops_sent = getattr(runtime, "stops_sent", None)
-            if isinstance(stops_sent, set):
-                stops_sent.add(str(raw["job_id"]))
+    if _forward_to_live(runtime, target, event, job_id, raw):
         return True
     try:  # The click's job only, when it names one: the topic's other records are not read.
         narrow = {} if job_id is None else {"job_id": int(job_id)}
@@ -300,11 +416,8 @@ def forward_card_action(runtime, target, event: dict, raw: dict) -> bool:
         directory = runner_for(runtime, target.state_dir, job_id=record.get("job_id"), key=str(record["key"]))
         timing.mark("fwd_runner")
         if directory is not None:
-            write_inbox(directory, {"kind": "card_event", "event": event})
-            if raw.get("kind") == JOB_STOP_ACTION_KIND and raw.get("job_id"):
-                stops_sent = getattr(runtime, "stops_sent", None)
-                if isinstance(stops_sent, set):
-                    stops_sent.add(str(raw["job_id"]))
+            send_click(directory, event)
+            _record_stop_watch(runtime, target.state_dir, raw, directory, str(record["key"]))
             return True
     return False
 
@@ -434,6 +547,76 @@ def _inbox_flow(payload: dict, job):
     return flow
 
 
+def _take_stop_click(gateway, app, job, job_ctx, event: dict, raw: dict) -> str:
+    """Handle a stop click inside the task runner using in-memory access and job metadata only.
+
+    Bypasses CardRouting.handle_card_action_event, route_or_refuse, context_for_topic and
+    models.configured_context so a stalled topic.json or aliases/ read never delays cancel_event.
+    """
+    started = time.monotonic()
+    outcome = "error"
+    try:
+        operator = str(event.get("operator_id") or "")
+        chat_id = str(event.get("chat_id") or "")
+        allowed = gateway.runtime.access.allows(operator, chat_id)
+        timing.mark("access")
+        if not allowed:
+            outcome = "not_owner"
+            return outcome
+        if raw.get("topic_id") and str(raw["topic_id"]) != str(job.topic_id):
+            outcome = "other_topic"
+            return outcome
+        if not chat_id or chat_id != str(job.chat_id or ""):
+            outcome = "other_chat"
+            return outcome
+        try:
+            clicked_job_id = int(str(raw.get("job_id") or "0").strip())
+        except (TypeError, ValueError):
+            clicked_job_id = 0
+        if clicked_job_id != int(job.job_id):
+            outcome = "stale_job"
+            return outcome
+        raw_message = str(raw.get("message_id") or "").strip()
+        if raw_message and job.message_id and raw_message != str(job.message_id):
+            outcome = "stale_job"
+            return outcome
+        if "harness_id" in raw or "binding_revision" in raw:
+            expected_harness = str(job.harness_id or job_ctx.options.get("harness_id") or app.spec.name)
+            expected_rev = (
+                job.binding_revision
+                if job.binding_revision is not None and job.binding_revision != 0
+                else job_ctx.options.get("binding_revision", job.binding_revision)
+            )
+            if raw.get("harness_id") != expected_harness or raw.get("binding_revision") != expected_rev:
+                event_key = str(event.get("event_id") or "")
+                if not event_key:
+                    event_key = str(event.get("message_id") or "")
+                app.messenger.reply(
+                    job_ctx,
+                    chat_id,
+                    "此卡片已过期，请使用本话题最新的任务卡。",
+                    app.key("stale-route", event_key),
+                    voice=app.voice,
+                )
+                outcome = "stale_route"
+                return outcome
+        timing.mark("job_route")
+        handler = app.controls.dispatch_stop if raw.get("kind") == DISPATCH_STOP_KIND else app.controls.stop_action
+        handled = handler(job_ctx, event)
+        outcome = "ignored" if handled is False else "handled"
+        return outcome
+    except Exception as exc:  # noqa: BLE001 - one bad stop click never crashes runner-inbox
+        gateway.runtime.log(f"runner direct stop failed job=#{job.job_id}: {type(exc).__name__}")
+        return outcome
+    finally:
+        timing.note(outcome=outcome)
+        gateway.runtime.log(
+            f"card action kind={_sym('click_kind')(event)} message={str(event.get('message_id') or '')[-10:]} "
+            f"event={str(event.get('event_id') or '')[-10:]} outcome={outcome} "
+            f"elapsed_ms={(time.monotonic() - started) * 1000:.0f}"
+        )
+
+
 def take_inbox(gateway, app, job, ctx, directory: Path) -> None:
     job_ctx = context_for_job(app.harness.context, job)
     for payload in take(Path(directory) / INBOX):
@@ -441,7 +624,12 @@ def take_inbox(gateway, app, job, ctx, directory: Path) -> None:
         flow = _inbox_flow(payload, job)
         try:
             if kind == "card_event":
-                gateway.handle_card_action_event(payload["event"], ctx)
+                event = payload["event"]
+                raw = _sym("card_object")(event, "action_value")
+                if isinstance(raw, dict) and raw.get("kind") in STOP_KINDS:
+                    _take_stop_click(gateway, app, job, job_ctx, event, raw)
+                else:
+                    gateway.handle_card_action_event(event, ctx)
                 timing.mark("ack")
             elif kind == "steer":
                 if app.runtime.jobs.find(job.job_id) is not job:

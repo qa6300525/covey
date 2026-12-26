@@ -19,10 +19,12 @@ import logging
 import os
 import re
 import secrets
+import signal
 import threading
 import time
 from pathlib import Path
 
+from covey.core import timing
 from covey.core.file_lock import open_lock
 from covey.core.jobs import job_path, running_job_records
 from covey.core.locks import direct_file_lock
@@ -64,6 +66,11 @@ RUN_LOCK = "runner.lock"
 RUN_LOCK_WAIT = 3.0
 _BUSY = {errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES}
 _held: dict = {}  # The run directories whose lock this process holds (absolute path -> descriptor).
+# The signal that a runner's inbox has something (wake_runner): read now, not at the next look.
+WAKE_SIGNAL = signal.SIGUSR1
+# Emergency in-memory stop signal when the inbox disk path is stalled; sent only when wake.json advertises STOP_SIGNAL_CAP.
+STOP_SIGNAL = signal.SIGUSR2
+STOP_SIGNAL_CAP = "stop_signal"
 
 
 def _stem(state_dir: Path, key: str) -> str:
@@ -973,6 +980,80 @@ def withdraw(directory: Path, op: str) -> bool:
     except OSError:
         return back.exists()
     return True
+
+
+def _same_identity(pid: int, named: dict) -> bool:
+    identity = process_identity(pid)
+    return bool(identity) and all(identity.get(k) == named.get(k) for k in ("pid", "start_ticks", "boot_id"))
+
+
+def _send_verified_signal(pid: int, named: dict, sig: signal.Signals) -> bool:
+    if hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"):
+        try:
+            fd = os.pidfd_open(pid)
+        except OSError:
+            return False
+        try:
+            if not _same_identity(pid, named):
+                return False
+            signal.pidfd_send_signal(fd, sig)
+            return True
+        except OSError:
+            return False
+        finally:
+            os.close(fd)
+    try:
+        if not _same_identity(pid, named):
+            return False
+        os.kill(pid, sig)
+        return True
+    except OSError:
+        return False
+
+
+def wake_runner(directory: Path) -> bool:
+    """Have the runner read its inbox now, not at its next look (every 0.3 s: 0.25 s a forwarded
+    click, S37). Only a runner whose wake.json names it alive, and through a pidfd opened before that
+    check on Linux (or identity-checked os.kill on macOS), so a pid reused meanwhile is never signalled.
+    Whether the signal went."""
+    try:
+        named = read_json(Path(directory) / WAKE)
+        if not isinstance(named, dict):
+            return False
+        pid = int(named["pid"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    return _send_verified_signal(pid, named, WAKE_SIGNAL)
+
+
+def signal_stop(directory: Path) -> bool:
+    """Send STOP_SIGNAL to a live runner that explicitly advertised ``stop_signal: true`` in wake.json.
+
+    Older runners have no SIGUSR2 handler (default action terminates the process immediately without
+    stopping child process groups cleanly), so never signal when the capability flag is absent.
+    """
+    try:
+        named = read_json(Path(directory) / WAKE)
+        if not isinstance(named, dict) or named.get(STOP_SIGNAL_CAP) is not True:
+            return False
+        pid = int(named["pid"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    return _send_verified_signal(pid, named, STOP_SIGNAL)
+
+
+def write_inbox(directory: Path, payload: dict) -> str:
+    """Give the runner of ``directory`` the message ``payload`` and wake it; the message's op id."""
+    op = post(Path(directory) / INBOX, payload)
+    timing.mark("inbox")
+    wake_runner(directory)
+    timing.mark("wake")
+    return op
+
+
+def send_click(directory: Path, event: dict) -> str:
+    """Give the runner of ``directory`` a card click event through its inbox."""
+    return write_inbox(directory, {"kind": "card_event", "event": event})
 
 
 def mark_done(directory: Path, status: str) -> None:

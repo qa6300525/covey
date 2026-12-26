@@ -146,9 +146,11 @@ def record(scratch: Path) -> dict:
 
     # Names: every release looks for exactly these.
     out["names"] = {name: getattr(rd, name) for name in ("RUNS", "QUEUED", "HANDOFF", "RUNNER", "WAKE", "DONE", "EXIT",
-                                                         "LOG", "INBOX", "ACKS", "REQUESTS", "REPLIES")}
+                                                         "LOG", "INBOX", "ACKS", "REQUESTS", "REPLIES", "RUN_LOCK",
+                                                         "STOP_SIGNAL_CAP")}
     out["names"]["OP"] = rd.OP.pattern
-    out["names"]["WAKE_SIGNAL"] = runner_ipc.WAKE_SIGNAL.name
+    out["names"]["WAKE_SIGNAL"] = rd.WAKE_SIGNAL.name
+    out["names"]["STOP_SIGNAL"] = rd.STOP_SIGNAL.name
 
     # run_dir and queued_path: absolute and relative state dirs, odd keys.
     keys = ["om_abc", "", "a.b", "../x", "ü-key", "x" * 200, ".hidden", "a/b", "-", "job.json"]
@@ -358,28 +360,51 @@ def record_handoff(r: Recorder, scratch: Path) -> dict:
 
 
 def record_wake(r: Recorder, scratch: Path) -> dict:
-    """wake.json, written by a runner that takes the wake signal, and the Bridge's check before it sends one."""
+    """wake.json, written by a runner that takes the wake signal (and optionally STOP_SIGNAL), and the Bridge's
+    checks before it sends WAKE_SIGNAL or STOP_SIGNAL."""
     out = {}
     directory = scratch / "wake"
     directory.mkdir(mode=0o700)
-    previous = signal.getsignal(runner_ipc.WAKE_SIGNAL)
+    previous = signal.getsignal(rd.WAKE_SIGNAL)
+    previous_stop = signal.getsignal(rd.STOP_SIGNAL)
     previous_fd = signal.set_wakeup_fd(-1)
     signal.set_wakeup_fd(previous_fd)
     fd = runner_ipc.accept_wake(directory)
     try:
         out["wake_accepted"] = fd is not None
         out["wake_file"] = r.files(directory)
-        out["wake_sent"] = runner_ipc.wake_runner(directory)
+        out["wake_sent"] = rd.wake_runner(directory)
         runner_ipc.await_wake(fd, 5)
+        out["wake_old_signal_refused"] = rd.signal_stop(directory)
         named = json.loads((directory / rd.WAKE).read_text())
         write_json(directory / rd.WAKE, {**named, "start_ticks": "1"})
-        out["wake_sent_wrong_identity"] = runner_ipc.wake_runner(directory)
+        out["wake_sent_wrong_identity"] = rd.wake_runner(directory)
         made(directory / rd.WAKE, "{")
-        out["wake_sent_torn"] = runner_ipc.wake_runner(directory)
-        out["wake_sent_missing"] = runner_ipc.wake_runner(scratch / "no-wake")
+        out["wake_sent_torn"] = rd.wake_runner(directory)
+        out["wake_sent_missing"] = rd.wake_runner(scratch / "no-wake")
     finally:
         runner_ipc.release_wake(fd)
-        signal.signal(runner_ipc.WAKE_SIGNAL, previous)
+        signal.signal(rd.WAKE_SIGNAL, previous)
+        signal.signal(rd.STOP_SIGNAL, previous_stop)
+        signal.set_wakeup_fd(previous_fd)
+
+    stop_dir = scratch / "wake-stop"
+    stop_dir.mkdir(mode=0o700)
+    fd2 = runner_ipc.accept_wake(stop_dir, stop_signal=True)
+    try:
+        out["wake_stop_accepted"] = fd2 is not None
+        out["wake_stop_file"] = r.files(stop_dir)
+        out["wake_stop_wake_sent"] = rd.wake_runner(stop_dir)
+        runner_ipc.await_wake(fd2, 5)
+        out["wake_stop_signal_sent"] = rd.signal_stop(stop_dir)
+        runner_ipc.await_wake(fd2, 5)
+        named2 = json.loads((stop_dir / rd.WAKE).read_text())
+        write_json(stop_dir / rd.WAKE, {**named2, "start_ticks": "1"})
+        out["wake_stop_signal_wrong_identity"] = rd.signal_stop(stop_dir)
+    finally:
+        runner_ipc.release_wake(fd2)
+        signal.signal(rd.WAKE_SIGNAL, previous)
+        signal.signal(rd.STOP_SIGNAL, previous_stop)
         signal.set_wakeup_fd(previous_fd)
     return out
 

@@ -703,6 +703,8 @@
   "RUNNER": "runner.json",
   "RUNS": "runs",
   "RUN_LOCK": "runner.lock",
+  "STOP_SIGNAL": "SIGUSR2",
+  "STOP_SIGNAL_CAP": "stop_signal",
   "WAKE": "wake.json",
   "WAKE_SIGNAL": "SIGUSR1"
  },
@@ -1737,8 +1739,25 @@
    }
   ]
  ],
+ "wake_old_signal_refused": false,
  "wake_sent": true,
  "wake_sent_missing": false,
  "wake_sent_torn": false,
- "wake_sent_wrong_identity": false
+ "wake_sent_wrong_identity": false,
+ "wake_stop_accepted": true,
+ "wake_stop_file": [
+  [
+   "wake.json",
+   "0o600",
+   {
+    "boot_id": "<boot_id>",
+    "pid": "<bridge.pid>",
+    "start_ticks": "<bridge.start_ticks>",
+    "stop_signal": true
+   }
+  ]
+ ],
+ "wake_stop_signal_sent": true,
+ "wake_stop_signal_wrong_identity": false,
+ "wake_stop_wake_sent": true
 }
