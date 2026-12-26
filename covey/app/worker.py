@@ -24,7 +24,7 @@ from covey.core.result import KEPT, ExecutionOutcome
 from covey.core.saved_results import reruns_after_withdrawal, observe_verified_reply
 from covey.app import devices as device_turns
 from covey.core.jobs import (DEVICE_LOST_STATUS, RECALLED, SIGTERM_STATUS, checkpoint_file, context_for_job, job_key, quick_held,
-                             topic_job_records)
+                             topic_job_records, upsert_job_record)
 from covey.core.progress import turn_seconds
 from covey.core import timing, turn_source
 from covey.core.metrics import mark, mark_first_output
@@ -64,6 +64,66 @@ STOPPED_NOTE = "已保存的结果和记录保留在本话题。"  # After "任�
 RECALLED_NOTE = "你撤回了这条消息，任务随之停下。" + STOPPED_NOTE  # A stop by the recall (app/source_watch.py).
 # After STOPPED_NOTE when the stopped turn's session was kept (app/sessions.py keeps): the next message resumes it.
 STOPPED_KEPT_NOTE = KEPT
+MAX_LEAD_400_IN_TURN_REBUILDS = 1  # Hard cap on in-turn fresh-session fallback for agy lead-* bare_400_exhausted.
+
+
+def _is_bare_400_exhausted(result) -> bool:
+    """Whether ``result`` ended as an exhausted same-session agy bare 400 (backends/agy/bridge.py)."""
+    if result is None or not getattr(result, "is_error", False):
+        return False
+    limit = getattr(result, "limit", None)
+    return isinstance(limit, dict) and limit.get("bare_400_exhausted") is True
+
+
+def _has_emitted_tool_event(job, result=None) -> bool:
+    """Whether this turn has emitted any tool/subagent/question event (fail-closed against re-running after
+    side effects). Pure progress notes (e.g. agy-lost-1) do not count as external tool events."""
+    if int(getattr(job, "tool_events_emitted", 0) or 0) > 0:
+        return True
+    if getattr(job, "native_question_deferred", False):
+        return True
+    limit = getattr(result, "limit", None)
+    if isinstance(limit, dict) and limit.get("tool_events_seen") is True:
+        return True
+    trace = getattr(job, "tool_trace", None)
+    if trace is None:
+        return False
+    if getattr(trace, "agents", None) or getattr(trace, "children", None):
+        return True
+    steps = getattr(trace, "steps", None) or {}
+    for step in steps.values():
+        if not isinstance(step, dict):
+            return True
+        if step.get("status") != "note" or step.get("agent_id"):
+            return True
+    return False
+
+
+def _record_job_fields(ctx, job, runtime, **fields) -> None:
+    if not fields or not getattr(ctx, "state_dir", None):
+        return
+    try:
+        upsert_job_record(ctx.state_dir, job_key(job.message_id, job.job_id), **fields)
+    except (OSError, ValueError) as exc:
+        runtime.log(f"job #{job.job_id} metadata update skipped: {type(exc).__name__}")
+
+
+def _note_cross_turn_bare_400_rebuild(ctx, job, runtime) -> None:
+    """When a lead turn starts without a session because the previous turn ended with bare_400_exhausted,
+    record the dedicated rebuild tag and log line (without touching background-usage.jsonl)."""
+    if not getattr(ctx, "state_dir", None):
+        return
+    key = job_key(job.message_id, job.job_id)
+    try:
+        code, reason = _sym("project_lead").rebuild(
+            ctx.state_dir, job.topic_id, key, getattr(job, "model", "") or getattr(ctx, "model", "")
+        )
+    except (OSError, ValueError):
+        return
+    if code != "prev_failed":
+        return
+    _record_job_fields(ctx, job, runtime, session_rebuild_reason=code, lead_400_rebuild={"mode": "cross_turn"})
+    runtime.log(f"lead bare_400 cross-turn rebuild job=#{job.job_id} topic={job.topic_id[:12]}: {reason}")
 
 
 def format_received_progress_event(event: str, received_at: float) -> str:
@@ -101,8 +161,11 @@ def _start_turn(ctx, job, *, sessions, runtime, record_job_state, compaction=Non
     record_job_state(ctx, job, "running", "后台 worker 已开始处理")
     revision, session_id = sessions.capture_session(ctx)
     # A project's lead keeps its session only as a cache (app/project_lead.py): rebuilt when it is old, big or on another model.
-    if session_id and is_lead(job.topic_id, job.chat_id):
-        revision, session_id = _sym("project_lead").settle_session(ctx, job, sessions, runtime, revision, session_id)
+    if is_lead(job.topic_id, job.chat_id):
+        if session_id:
+            revision, session_id = _sym("project_lead").settle_session(ctx, job, sessions, runtime, revision, session_id)
+        else:
+            _note_cross_turn_bare_400_rebuild(ctx, job, runtime)
     revision, session_id = session_recovery.settle_session(
         ctx, job, sessions, runtime, revision, session_id, compaction=compaction, harness_name=harness_name
     )
@@ -368,7 +431,104 @@ def _run_turn(job, ctx, *, harness, runtime, cards, sessions, runs, record_job_s
             snapshot = snapshot_box[0]
             snapshot_thread = None
         timing.mark("snapshot")
+        lead_400_rebuilds = 0
+        lead_400_rebuilt_from = ""
+        harness_name = getattr(getattr(harness, "spec", None), "name", "")
+        lead_topic = is_lead(getattr(job, "topic_id", "") or getattr(ctx, "topic_id", ""), getattr(job, "chat_id", ""))
         result = _generate_reply(ctx, job, session_id, progress, runs=runs, record_job_state=record_job_state)
+        while (
+            _is_bare_400_exhausted(result)
+            and lead_topic
+            and (harness_name or getattr(job, "result_backend", "")) == "agy"
+            and bool(session_id)
+            and not (job.cancel_event.is_set() or getattr(job, "interrupted", False))
+        ):
+            if lead_400_rebuilds >= MAX_LEAD_400_IN_TURN_REBUILDS:
+                break
+            if (
+                _has_emitted_tool_event(job, result)
+                or getattr(result, "public_reply", None) is not None
+                or getattr(job, "verified_reply", None) is not None
+            ):
+                runtime.log(
+                    f"lead bare_400 in-turn rebuild skipped job=#{job.job_id} topic={job.topic_id[:12]}: "
+                    "tool events already emitted; deferring to cross-turn prev_failed"
+                )
+                break
+            old_sid = session_id
+            sessions.finalize_session_from_worker(
+                ctx, job, session_id, getattr(result, "session_id", None), revision,
+                allow_resume=False, clear_pointer=True,
+            )
+            revision, session_id = sessions.capture_session(ctx)
+            if session_id == old_sid and callable(getattr(sessions, "clear_session", None)):
+                with runtime.session_lock:
+                    cleared = sessions.clear_session(ctx, revision, session_id)
+                if cleared:
+                    revision, session_id = sessions.capture_session(ctx)
+            if session_id is not None:
+                runtime.log(
+                    f"lead bare_400 in-turn rebuild skipped job=#{job.job_id} topic={job.topic_id[:12]}: "
+                    "session pointer changed concurrently"
+                )
+                break
+            lead_400_rebuilds += 1
+            lead_400_rebuilt_from = old_sid
+            job.session_id = None
+            job.session_touched = False
+            job.session_dropped = False
+            job.session_dropped_untouched = False
+            job.native_session_claims = set()
+            job.verified_reply = None
+            job.verified_result_key = ""
+            runtime.log(
+                f"lead bare_400 in-turn rebuild job=#{job.job_id} topic={job.topic_id[:12]} "
+                f"old_session={old_sid} attempt={lead_400_rebuilds}/{MAX_LEAD_400_IN_TURN_REBUILDS}"
+            )
+            _record_job_fields(
+                ctx, job, runtime,
+                session_rebuild_reason="prev_failed",
+                lead_400_rebuild={"mode": "in_turn", "old_session_id": old_sid, "attempt": lead_400_rebuilds},
+            )
+            bridge_note = getattr(runs, "_bridge_note", None)
+            if callable(bridge_note):
+                try:
+                    bridge_note(
+                        ctx, job, "bridge-lead-400-rebuild",
+                        "Antigravity 连续两次 400，已清理损坏会话并按全量状态包重建新会话重试（1/1）",
+                    )
+                except Exception as exc:  # noqa: BLE001 - note failure never blocks rebuild
+                    runtime.log(f"lead bare_400 rebuild note failed: {type(exc).__name__}")
+            job.lead_reuse_receipts = True
+            try:
+                result = _generate_reply(ctx, job, None, progress, runs=runs, record_job_state=record_job_state)
+            finally:
+                job.lead_reuse_receipts = False
+        if _is_bare_400_exhausted(result):
+            extra_fields: dict[str, Any] = {"bare_400_exhausted": True}
+            if lead_400_rebuilds > 0:
+                extra_fields["lead_400_rebuild"] = {
+                    "mode": "in_turn",
+                    "old_session_id": lead_400_rebuilt_from,
+                    "attempt": lead_400_rebuilds,
+                    "recovered": False,
+                }
+            _record_job_fields(ctx, job, runtime, **extra_fields)
+        elif lead_400_rebuilds > 0:
+            recovered = not getattr(result, "is_error", False)
+            rebuild_meta: dict[str, Any] = {
+                "mode": "in_turn",
+                "old_session_id": lead_400_rebuilt_from,
+                "attempt": lead_400_rebuilds,
+                "recovered": recovered,
+            }
+            if getattr(result, "session_id", None):
+                rebuild_meta["new_session_id"] = result.session_id
+            _record_job_fields(ctx, job, runtime, lead_400_rebuild=rebuild_meta)
+            runtime.log(
+                f"lead bare_400 in-turn rebuild finished job=#{job.job_id} topic={job.topic_id[:12]} "
+                f"recovered={recovered} new_session={getattr(result, 'session_id', None) or '-'}"
+            )
         if job.interrupted and not finished_before(result):
             raise JobCancelled("任务进程收到 SIGTERM")
         device_turns.verdict(job)  # A device that stayed away or lost the task: interrupted, or failed (DeviceLost, DeviceGone).
