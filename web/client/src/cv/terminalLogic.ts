@@ -97,7 +97,7 @@ export function diagnoseTerminalError(code: number, serverCode?: string, fallbac
     return '该终端会话已在另一窗口接管，点击「重连」可切回本页。';
   }
   if (code === 1006 || code === 0) {
-    return '直连 wss:// 握手失败或已中断：请确认已开启公司 VPN；如使用 Chrome 首次连接看到「允许访问本地网络」提示，请点允许后重试。';
+    return '直连 wss:// 握手失败或已断开：请确认已开启公司 VPN；如使用 Chrome 首次连接看到「允许访问本地网络」提示，请点允许后重试。';
   }
   if (fallbackMsg) return fallbackMsg;
   return `终端连接已断开（代码 ${code}），可点击「重连」恢复会话。`;
@@ -106,4 +106,92 @@ export function diagnoseTerminalError(code: number, serverCode?: string, fallbac
 export function shortCwdName(cwd: string): string {
   const parts = cwd.split('/').filter(Boolean);
   return parts.length ? parts[parts.length - 1] : '/';
+}
+
+export function normalizeCwd(cwd: string): string {
+  const trimmed = String(cwd || '').trim();
+  if (!trimmed) return '';
+  return trimmed.length > 1 ? trimmed.replace(/\/+$/u, '') : trimmed;
+}
+
+export interface TerminalSessionTarget {
+  cwd: string;
+  topicKey: string;
+  sessionId: string;
+  sessionCwd: string;
+}
+
+/** 决定打开终端时是否复用已有 sessionId：跨目录或无 cwd 跨话题时强制新建，同目录或侧栏重开时保留原会话 */
+export function resolveOpenTerminal(
+  prev: TerminalSessionTarget,
+  opts?: { cwd?: string; topicKey?: string },
+): TerminalSessionTarget {
+  const reqCwd = opts?.cwd !== undefined ? normalizeCwd(opts.cwd) : '';
+  const prevBoundCwd = normalizeCwd(prev.sessionCwd || prev.cwd);
+  const nextCwd = reqCwd || normalizeCwd(prev.cwd);
+  const nextTopic = opts?.topicKey !== undefined ? opts.topicKey : prev.topicKey;
+  const cwdMismatch = Boolean(reqCwd && prevBoundCwd && reqCwd !== prevBoundCwd);
+  const topicSwitchedWithoutCwd = Boolean(!reqCwd && opts?.topicKey && prev.topicKey && opts.topicKey !== prev.topicKey);
+  if (cwdMismatch || topicSwitchedWithoutCwd) {
+    return { cwd: nextCwd, topicKey: nextTopic, sessionId: '', sessionCwd: '' };
+  }
+  return {
+    cwd: nextCwd,
+    topicKey: nextTopic,
+    sessionId: prev.sessionId,
+    sessionCwd: prev.sessionCwd,
+  };
+}
+
+export interface TerminateActionPlan {
+  ok: boolean;
+  keepSessionId: string;
+  terminating: boolean;
+  bannerTone: 'info' | 'warn' | 'err';
+  bannerText: string;
+}
+
+/** 点击「结束」时根据 WS 发送结果决定状态：未连接时保留 sessionId 与重连入口，已发送时等待服务端确认 */
+export function planTerminateAction(sent: boolean, currentSessionId: string): TerminateActionPlan {
+  if (!sent) {
+    return {
+      ok: false,
+      keepSessionId: currentSessionId,
+      terminating: false,
+      bannerTone: 'err',
+      bannerText: '未连接，无法通知本机结束，请先重连后再结束。',
+    };
+  }
+  return {
+    ok: true,
+    keepSessionId: currentSessionId,
+    terminating: true,
+    bannerTone: 'info',
+    bannerText: '正在结束终端会话并回收本机进程组…',
+  };
+}
+
+export interface TerminateCloseResolution {
+  confirmed: boolean;
+  nextSessionId: string;
+  bannerTone: 'warn' | 'err';
+  bannerText: string;
+}
+
+/** 处理结束请求发出后 WS 关闭事件：仅正常关闭（1000）视为确认收口，异常断线保留 sessionId 供重连确认 */
+export function resolveTerminateClose(code: number, currentSessionId: string): TerminateCloseResolution {
+  if (code === 1000) {
+    return {
+      confirmed: true,
+      nextSessionId: '',
+      bannerTone: 'warn',
+      bannerText: '已结束终端会话并回收本机进程组。',
+    };
+  }
+  return {
+    confirmed: false,
+    nextSessionId: currentSessionId,
+    bannerTone: 'err',
+    bannerText: '未收到本机结束确认（连接已断开），已保留会话标识，请先重连后再结束。',
+  };
 }

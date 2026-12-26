@@ -32,7 +32,10 @@ import {
   clampDrawerHeight,
   ctrlCombo,
   diagnoseTerminalError,
+  normalizeCwd,
   parseTerminalTicket,
+  planTerminateAction,
+  resolveTerminateClose,
   shortCwdName,
   type SpecialKeyName,
   type TerminalConnState,
@@ -90,11 +93,14 @@ const TerminalPane: React.FC<{ capability: TerminalCapability }> = ({ capability
   const reconnectTimerRef = useRef<number | null>(null);
   const reconnectAttemptRef = useRef<number>(0);
   const manualClosedRef = useRef<boolean>(false);
+  const terminatingRef = useRef<boolean>(false);
   const sessionIdRef = useRef<string>(ui.sessionId);
+  const sessionCwdRef = useRef<string>(ui.sessionCwd || ui.cwd);
   const stickyCtrlRef = useRef<boolean>(false);
   const mountedRef = useRef<boolean>(true);
 
   const [conn, setConn] = useState<TerminalConnState>('idle');
+  const [terminating, setTerminating] = useState<boolean>(false);
   const [banner, setBanner] = useState<{ tone: 'info' | 'warn' | 'err'; text: string } | null>(null);
   const [stickyCtrl, setStickyCtrl] = useState<boolean>(false);
   const [showSnippets, setShowSnippets] = useState<boolean>(false);
@@ -160,6 +166,8 @@ const TerminalPane: React.FC<{ capability: TerminalCapability }> = ({ capability
   const connect = useCallback(async (opts?: { cwd?: string; attachId?: string; isRetry?: boolean }) => {
     clearTimers();
     manualClosedRef.current = false;
+    terminatingRef.current = false;
+    setTerminating(false);
     if (wsRef.current) {
       try {
         wsRef.current.onclose = null;
@@ -171,7 +179,16 @@ const TerminalPane: React.FC<{ capability: TerminalCapability }> = ({ capability
     }
 
     const reqCwd = opts?.cwd !== undefined ? opts.cwd : activeCwd;
-    const reqAttach = opts?.attachId !== undefined ? opts.attachId : sessionIdRef.current;
+    const rawAttach = opts?.attachId !== undefined ? opts.attachId : sessionIdRef.current;
+    const reqAttach = (
+      reqCwd
+      && sessionCwdRef.current
+      && normalizeCwd(reqCwd) !== normalizeCwd(sessionCwdRef.current)
+    ) ? '' : rawAttach;
+    if (!reqAttach) {
+      sessionIdRef.current = '';
+      sessionCwdRef.current = '';
+    }
     setConnSync(opts?.isRetry ? 'reconnecting' : 'ticket');
     setBanner({
       tone: 'info',
@@ -250,12 +267,17 @@ const TerminalPane: React.FC<{ capability: TerminalCapability }> = ({ capability
       }
       if (msg.type === 'ready') {
         reconnectAttemptRef.current = 0;
+        terminatingRef.current = false;
+        setTerminating(false);
         const sid = typeof msg.session_id === 'string' ? msg.session_id : '';
+        const readyCwd = typeof msg.cwd === 'string' && msg.cwd ? msg.cwd : reqCwd;
         sessionIdRef.current = sid;
+        sessionCwdRef.current = readyCwd;
         updateTerminalRuntime({
           sessionId: sid,
+          sessionCwd: readyCwd,
           connState: 'connected',
-          ...(typeof msg.cwd === 'string' && msg.cwd ? { cwd: msg.cwd } : {}),
+          ...(readyCwd ? { cwd: readyCwd } : {}),
         });
         setConn('connected');
         setBanner(null);
@@ -285,11 +307,20 @@ const TerminalPane: React.FC<{ capability: TerminalCapability }> = ({ capability
         return;
       }
       if (msg.type === 'exit' || msg.type === 'closed') {
+        const wasTerminating = terminatingRef.current;
+        terminatingRef.current = false;
+        setTerminating(false);
         manualClosedRef.current = true;
         sessionIdRef.current = '';
-        updateTerminalRuntime({ sessionId: '', connState: 'disconnected' });
+        sessionCwdRef.current = '';
+        updateTerminalRuntime({ sessionId: '', sessionCwd: '', connState: 'disconnected' });
         setConn('disconnected');
-        setBanner({ tone: 'warn', text: 'Shell 会话已结束，点击「重连」可开启新会话。' });
+        if (wasTerminating) {
+          setBanner({ tone: 'warn', text: '已结束终端会话并回收本机进程组。' });
+          toast.message('已结束终端会话');
+        } else {
+          setBanner({ tone: 'warn', text: 'Shell 会话已结束，点击「重连」可开启新会话。' });
+        }
       }
     };
 
@@ -297,6 +328,25 @@ const TerminalPane: React.FC<{ capability: TerminalCapability }> = ({ capability
       if (!mountedRef.current || wsRef.current !== ws) return;
       clearTimers();
       wsRef.current = null;
+      if (terminatingRef.current) {
+        terminatingRef.current = false;
+        setTerminating(false);
+        const res = resolveTerminateClose(ev.code, sessionIdRef.current);
+        sessionIdRef.current = res.nextSessionId;
+        if (res.confirmed) {
+          sessionCwdRef.current = '';
+          updateTerminalRuntime({ sessionId: '', sessionCwd: '', connState: 'disconnected' });
+          setConn('disconnected');
+          setBanner({ tone: res.bannerTone, text: res.bannerText });
+          toast.message('已结束终端会话');
+        } else {
+          manualClosedRef.current = false;
+          updateTerminalRuntime({ sessionId: res.nextSessionId, connState: 'disconnected' });
+          setConn('disconnected');
+          setBanner({ tone: res.bannerTone, text: res.bannerText });
+        }
+        return;
+      }
       if (manualClosedRef.current) {
         setConnSync('disconnected');
         return;
@@ -309,7 +359,7 @@ const TerminalPane: React.FC<{ capability: TerminalCapability }> = ({ capability
         setConnSync('reconnecting');
         setBanner({
           tone: 'warn',
-          text: `连接中断，本机 PTY 在保活期内，${Math.round(delay / 1000)} 秒后自动重连（${attempt + 1}/${RECONNECT_DELAYS_MS.length}）…`,
+          text: `连接已断开，本机 PTY 在保活期内，${Math.round(delay / 1000)} 秒后自动重连（${attempt + 1}/${RECONNECT_DELAYS_MS.length}）…`,
         });
         reconnectTimerRef.current = window.setTimeout(() => {
           if (mountedRef.current && !manualClosedRef.current) {
@@ -456,15 +506,31 @@ const TerminalPane: React.FC<{ capability: TerminalCapability }> = ({ capability
     window.addEventListener('pointerup', onUp);
   };
 
+  // 面板保持打开时若从另一工作区话题切入（ui.sessionId 被清且目标 cwd 变化），立即新建对应目录会话
+  useEffect(() => {
+    if (!ui.cwd || ui.sessionId) return;
+    if (sessionCwdRef.current && normalizeCwd(ui.cwd) !== normalizeCwd(sessionCwdRef.current)) {
+      sessionIdRef.current = '';
+      sessionCwdRef.current = '';
+      termRef.current?.reset();
+      void connect({ cwd: ui.cwd, attachId: '' });
+    }
+  }, [connect, ui.cwd, ui.sessionId]);
+
   const handleTerminate = (): void => {
+    if (terminatingRef.current) return;
+    const sent = sendPacket({ type: 'terminate' });
+    const plan = planTerminateAction(sent, sessionIdRef.current);
+    if (!plan.ok) {
+      setBanner({ tone: plan.bannerTone, text: plan.bannerText });
+      toast.error('未连接，请先重连后再结束终端会话');
+      return;
+    }
+    terminatingRef.current = true;
+    setTerminating(true);
     manualClosedRef.current = true;
     clearTimers();
-    sendPacket({ type: 'terminate' });
-    sessionIdRef.current = '';
-    updateTerminalRuntime({ sessionId: '', connState: 'disconnected' });
-    setConn('disconnected');
-    setBanner({ tone: 'warn', text: '已主动结束终端会话并回收本机进程组。' });
-    toast.message('已结束终端会话');
+    setBanner({ tone: plan.bannerTone, text: plan.bannerText });
   };
 
   const handleReconnect = (): void => {
@@ -474,9 +540,11 @@ const TerminalPane: React.FC<{ capability: TerminalCapability }> = ({ capability
 
   const handleSwitchCwd = (path: string): void => {
     setCwdSheetOpen(false);
-    if (path === activeCwd && conn === 'connected') return;
+    if (normalizeCwd(path) === normalizeCwd(activeCwd) && conn === 'connected') return;
     sessionIdRef.current = '';
+    sessionCwdRef.current = '';
     setTerminalCwd(path);
+    termRef.current?.reset();
     void connect({ cwd: path, attachId: '' });
   };
 
@@ -587,8 +655,8 @@ const TerminalPane: React.FC<{ capability: TerminalCapability }> = ({ capability
                 {ui.maximized ? <Minimize2 /> : <Maximize2 />}
                 {ui.maximized ? '恢复' : '最大化'}
               </button>
-              <button type="button" className="cv-term-btn danger" onClick={handleTerminate}>
-                <Power /> 结束会话
+              <button type="button" className="cv-term-btn danger" onClick={handleTerminate} disabled={terminating}>
+                <Power /> {terminating ? '结束中…' : '结束会话'}
               </button>
               <button type="button" className="cv-term-btn" onClick={hideTerminal} aria-label="收起终端">
                 <X />
@@ -604,8 +672,8 @@ const TerminalPane: React.FC<{ capability: TerminalCapability }> = ({ capability
               <span className="cv-term-dot" />
               {CONN_LABELS[conn]}
             </span>
-            <button type="button" className="cv-term-btn danger" onClick={handleTerminate}>
-              <Power /> 结束
+            <button type="button" className="cv-term-btn danger" onClick={handleTerminate} disabled={terminating}>
+              <Power /> {terminating ? '结束中…' : '结束'}
             </button>
           </>
         )}

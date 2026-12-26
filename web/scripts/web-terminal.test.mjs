@@ -6,7 +6,11 @@ import {
   ctrlCombo,
   diagnoseTerminalError,
   isTerminalEnabled,
+  normalizeCwd,
   parseTerminalTicket,
+  planTerminateAction,
+  resolveOpenTerminal,
+  resolveTerminateClose,
   shortCwdName,
   terminalCapabilityOf,
 } from '../client/src/cv/terminalLogic.ts';
@@ -70,9 +74,71 @@ test('票据解析、错误诊断、目录简称与抽屉高度钳制', () => {
   assert.equal(shortCwdName('/workspace/demo/repos/covey'), 'covey');
   assert.match(diagnoseTerminalError(1006), /VPN/);
   assert.match(diagnoseTerminalError(1006), /本地网络/);
+  assert.match(diagnoseTerminalError(1006), /已断开/);
+  assert.doesNotMatch(diagnoseTerminalError(1006), /已中断/);
   assert.match(diagnoseTerminalError(4001, 'AUTH_FAILED'), /票据/);
   assert.equal(clampDrawerHeight(100, 900), 220);
   assert.equal(clampDrawerHeight(999, 900), Math.floor(900 * 0.82));
+});
+
+test('跨工作区打开终端不复用旧目录会话，同目录收起再展开保持恢复原会话', () => {
+  assert.equal(normalizeCwd('/workspace/a/'), '/workspace/a');
+  assert.equal(normalizeCwd('/'), '/');
+
+  const boundA = {
+    cwd: '/workspace/a',
+    topicKey: 'topic-a',
+    sessionId: 'sess-a',
+    sessionCwd: '/workspace/a',
+  };
+
+  // 同目录（含尾部斜杠归一化）收起再展开：保留原 sessionId
+  const sameDir = resolveOpenTerminal(boundA, { cwd: '/workspace/a/', topicKey: 'topic-a' });
+  assert.equal(sameDir.sessionId, 'sess-a');
+  assert.equal(sameDir.cwd, '/workspace/a');
+
+  // 侧栏无目标目录再次打开：保留原 sessionId
+  const sidebarReopen = resolveOpenTerminal(boundA, undefined);
+  assert.equal(sidebarReopen.sessionId, 'sess-a');
+  assert.equal(sidebarReopen.cwd, '/workspace/a');
+
+  // 从不同工作区的话题 B 打开：必须清空旧 sessionId，改在新目录建会话
+  const crossDir = resolveOpenTerminal(boundA, { cwd: '/workspace/b', topicKey: 'topic-b' });
+  assert.equal(crossDir.sessionId, '');
+  assert.equal(crossDir.sessionCwd, '');
+  assert.equal(crossDir.cwd, '/workspace/b');
+  assert.equal(crossDir.topicKey, 'topic-b');
+
+  // 未提供 cwd 但切换到另一话题时也不盲目复用旧会话
+  const crossTopicNoCwd = resolveOpenTerminal(boundA, { cwd: '', topicKey: 'topic-c' });
+  assert.equal(crossTopicNoCwd.sessionId, '');
+  assert.equal(crossTopicNoCwd.topicKey, 'topic-c');
+});
+
+test('断线点结束保留 sessionId 与重连入口，在线点结束待服务端确认后才清空会话', () => {
+  const offlinePlan = planTerminateAction(false, 'sess-live-1');
+  assert.equal(offlinePlan.ok, false);
+  assert.equal(offlinePlan.terminating, false);
+  assert.equal(offlinePlan.keepSessionId, 'sess-live-1');
+  assert.match(offlinePlan.bannerText, /未连接/);
+  assert.match(offlinePlan.bannerText, /重连/);
+
+  const onlinePlan = planTerminateAction(true, 'sess-live-1');
+  assert.equal(onlinePlan.ok, true);
+  assert.equal(onlinePlan.terminating, true);
+  assert.equal(onlinePlan.keepSessionId, 'sess-live-1');
+  assert.match(onlinePlan.bannerText, /正在结束/);
+
+  // 服务端正常关闭（1000）确认结束 -> 清空 sessionId
+  const confirmed = resolveTerminateClose(1000, 'sess-live-1');
+  assert.equal(confirmed.confirmed, true);
+  assert.equal(confirmed.nextSessionId, '');
+
+  // 异常断线（1006）未收到结束确认 -> 保留 sessionId 供重连核实
+  const dropped = resolveTerminateClose(1006, 'sess-live-1');
+  assert.equal(dropped.confirmed, false);
+  assert.equal(dropped.nextSessionId, 'sess-live-1');
+  assert.match(dropped.bannerText, /保留/);
 });
 
 test('服务端 terminalTicketShape 参数校验与 vendor-xterm 独立分块', () => {

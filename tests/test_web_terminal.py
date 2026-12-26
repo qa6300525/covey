@@ -414,6 +414,114 @@ class WebTerminalGatewayE2ETest(unittest.TestCase):
         self.assertEqual(err.get("code"), "ATTACH_FORBIDDEN")
         c3.close()
 
+    def test_reattach_requires_matching_cwd_and_cross_workspace_creates_new_session(self) -> None:
+        dir_a = self.cwd / "ws_a"
+        dir_b = self.cwd / "ws_b"
+        dir_a.mkdir()
+        dir_b.mkdir()
+
+        # 1. Start session in ws_a and detach
+        tok_a1, _ = self.tickets.issue(dir_a, "ou_owner")
+        c1 = _TestWsClient(self.port)
+        c1.send_json({"type": "auth", "ticket": tok_a1, "cols": 80, "rows": 24})
+        ready1 = c1.recv_json()
+        self.assertEqual(ready1["type"], "ready")
+        sid_a = ready1["session_id"]
+        self.assertEqual(Path(ready1["cwd"]).resolve(), dir_a.resolve())
+        c1.close()
+        time.sleep(0.15)
+
+        # 2. Same workspace (ws_a) with matching attach_id reattaches cleanly
+        tok_a2, _ = self.tickets.issue(dir_a, "ou_owner", attach_id=sid_a)
+        c2 = _TestWsClient(self.port)
+        c2.send_json({"type": "auth", "ticket": tok_a2, "cols": 80, "rows": 24})
+        ready2 = c2.recv_json()
+        self.assertEqual(ready2["type"], "ready")
+        self.assertTrue(ready2["reattached"])
+        self.assertEqual(ready2["session_id"], sid_a)
+        c2.close()
+        time.sleep(0.15)
+
+        # 3. Different workspace (ws_b) even if carrying sid_a MUST NOT reattach to ws_a; must open new session in ws_b
+        tok_b, _ = self.tickets.issue(dir_b, "ou_owner", attach_id=sid_a)
+        c3 = _TestWsClient(self.port)
+        c3.send_json({"type": "auth", "ticket": tok_b, "cols": 80, "rows": 24})
+        ready3 = c3.recv_json()
+        self.assertEqual(ready3["type"], "ready")
+        self.assertFalse(ready3["reattached"])
+        self.assertNotEqual(ready3["session_id"], sid_a)
+        self.assertEqual(Path(ready3["cwd"]).resolve(), dir_b.resolve())
+        c3.send_json({"type": "terminate"})
+        c3.close()
+
+    def test_keepalive_ping_does_not_prevent_idle_timeout_reap(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cwd = Path(td)
+            cfg = core_term.TerminalConfig(
+                listen="127.0.0.1:0",
+                bind_host="127.0.0.1",
+                bind_port=0,
+                ws_url="ws://127.0.0.1:9001/ws/terminal",
+                allowed_origins=frozenset({"https://app.example.com"}),
+            )
+            tickets = app_term.TicketStore(ttl_seconds=10.0)
+            gw = app_term.TerminalGateway(
+                cfg,
+                tickets,
+                max_sessions=2,
+                idle_seconds=0.8,
+                detach_seconds=5.0,
+                heartbeat_seconds=30.0,
+                kill_grace=0.2,
+                shell_argv=["/bin/sh"],
+            )
+            port = gw.bind()
+            stop_ev = threading.Event()
+            srv_t = threading.Thread(target=gw.serve, args=(stop_ev,), daemon=True)
+            srv_t.start()
+            client: _TestWsClient | None = None
+            try:
+                tok, _ = tickets.issue(cwd, "ou_owner")
+                client = _TestWsClient(port)
+                client.send_json({"type": "auth", "ticket": tok, "cols": 80, "rows": 24})
+                ready = client.recv_json()
+                self.assertEqual(ready["type"], "ready")
+                sid = ready["session_id"]
+
+                # Send keepalive pings every 0.2s; pong must reply, yet idle_timeout must still reap the session.
+                pongs = 0
+                closed_reason = ""
+                deadline = time.monotonic() + 3.5
+                next_ping = time.monotonic() + 0.2
+                while time.monotonic() < deadline:
+                    now = time.monotonic()
+                    if now >= next_ping:
+                        try:
+                            client.send_json({"type": "ping", "ts": int(now * 1000)})
+                        except OSError:
+                            break
+                        next_ping = now + 0.2
+                    try:
+                        msg = client.recv_json(timeout=0.15)
+                    except (TimeoutError, socket.timeout):
+                        continue
+                    except (ConnectionError, OSError):
+                        break
+                    if msg.get("type") == "pong":
+                        pongs += 1
+                    elif msg.get("type") == "closed":
+                        closed_reason = str(msg.get("reason") or "")
+                        break
+                self.assertGreaterEqual(pongs, 2)
+                self.assertEqual(closed_reason, "idle_timeout")
+                self.assertNotIn(sid, gw.active_session_ids())
+            finally:
+                if client is not None:
+                    client.close()
+                stop_ev.set()
+                gw.close()
+                srv_t.join(timeout=3.0)
+
 
 class WebTerminalHardeningTest(unittest.TestCase):
     """Regression tests for handshake bounds, non-blocking WS writes/force_close, and preexec_fn-free PTY spawn."""

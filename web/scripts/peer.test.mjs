@@ -1184,7 +1184,7 @@ test('T244 复核回归 4：直达新节点会话在快照缺行时兜底使用 
       useState: (v) => [v, () => {}],
     },
     'react-router-dom': { useNavigate: () => () => {}, useParams: () => ({ key: 'np-topic-1' }) },
-    'lucide-react': { Archive: 'i', ArchiveRestore: 'i', PanelRight: 'i', Pencil: 'i', Server: 'i', Share2: 'i' },
+    'lucide-react': { Archive: 'i', ArchiveRestore: 'i', PanelRight: 'i', Pencil: 'i', Server: 'i', Share2: 'i', Terminal: 'i' },
     sonner: { toast: { message: () => {}, error: () => {} } },
     '@client/src/api/peer': { displayWorkspaceForNode, topicNodeInfo },
     '@client/src/hooks/use-breakpoint': { useIsDesktop: () => isDesktop },
@@ -1222,6 +1222,11 @@ test('T244 复核回归 4：直达新节点会话在快照缺行时兜底使用 
     './ProjectJoin': { MoveToProjectButton: 'MoveToProjectButton', MoveToProjectSheet: 'MoveToProjectSheet' },
     './PinBits': { PinButton: 'PinButton', useCanPin: () => false },
     '@client/src/data/topicPins': { isPinned: () => false },
+    './terminalLogic': { normalizeCwd: (v) => String(v || '').trim(), terminalCapabilityOf: () => null },
+    './terminalStore': {
+      toggleTerminal: () => {},
+      useTerminalUi: () => ({ open: false, maximized: false, height: 360, cwd: '', topicKey: '', sessionId: '', sessionCwd: '', connState: 'idle' }),
+    },
   }[k]));
 
   const findHeadProps = (node) => {

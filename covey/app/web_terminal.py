@@ -1166,9 +1166,11 @@ class TerminalGateway:
                         conn.send_json({"type": "error", "code": "ATTACH_FORBIDDEN", "message": "无权接管该终端会话"}, timeout=0.5)
                         conn.close(4001, "attach forbidden")
                         return
-                    session = existing
-                    reattached = True
-                    buffered = session.attach(conn, cols, rows)
+                    # Only reattach when the requested working directory matches the existing session's cwd.
+                    if existing.cwd.resolve() == rec.cwd.resolve():
+                        session = existing
+                        reattached = True
+                        buffered = session.attach(conn, cols, rows)
 
             if session is None:
                 with self._lock:
@@ -1226,7 +1228,7 @@ class TerminalGateway:
                     c, r = core_term.clamp_size(pkt.get("cols"), pkt.get("rows"))
                     session.resize(c, r)
                 elif ptype == "ping":
-                    session.last_activity = time.monotonic()
+                    # Transport keepalive only: never refresh session.last_activity so idle_timeout still fires.
                     conn.send_json({"type": "pong", "ts": pkt.get("ts")})
                 elif ptype == "terminate":
                     explicit_terminate = True

@@ -2,7 +2,7 @@
  * 内嵌终端面板轻量状态存储（不导入 xterm，保证未打开终端时零包体开销）。
  */
 import { useSyncExternalStore } from 'react';
-import { DRAWER_DEFAULT_HEIGHT, type TerminalConnState } from './terminalLogic';
+import { DRAWER_DEFAULT_HEIGHT, normalizeCwd, resolveOpenTerminal, type TerminalConnState } from './terminalLogic';
 
 export interface TerminalUiState {
   open: boolean;
@@ -11,6 +11,7 @@ export interface TerminalUiState {
   cwd: string;
   topicKey: string;
   sessionId: string;
+  sessionCwd: string;
   connState: TerminalConnState;
 }
 
@@ -21,6 +22,7 @@ let state: TerminalUiState = {
   cwd: '',
   topicKey: '',
   sessionId: '',
+  sessionCwd: '',
   connState: 'idle',
 };
 
@@ -42,9 +44,8 @@ export function useTerminalUi(): TerminalUiState {
 }
 
 export function openTerminal(opts?: { cwd?: string; topicKey?: string }): void {
-  const nextCwd = opts?.cwd !== undefined ? opts.cwd : state.cwd;
-  const nextTopic = opts?.topicKey !== undefined ? opts.topicKey : state.topicKey;
-  set({ open: true, cwd: nextCwd, topicKey: nextTopic });
+  const next = resolveOpenTerminal(state, opts);
+  set({ open: true, ...next });
 }
 
 export function hideTerminal(): void {
@@ -52,7 +53,9 @@ export function hideTerminal(): void {
 }
 
 export function toggleTerminal(opts?: { cwd?: string; topicKey?: string }): void {
-  if (state.open) {
+  const reqCwd = opts?.cwd !== undefined ? normalizeCwd(opts.cwd) : '';
+  const boundCwd = normalizeCwd(state.sessionCwd || state.cwd);
+  if (state.open && (!reqCwd || !boundCwd || reqCwd === boundCwd)) {
     hideTerminal();
   } else {
     openTerminal(opts);
@@ -68,9 +71,14 @@ export function setTerminalHeight(height: number): void {
 }
 
 export function setTerminalCwd(cwd: string): void {
-  set({ cwd, sessionId: '' });
+  set({ cwd: normalizeCwd(cwd), sessionId: '', sessionCwd: '' });
 }
 
-export function updateTerminalRuntime(patch: { sessionId?: string; connState?: TerminalConnState; cwd?: string }): void {
+export function updateTerminalRuntime(patch: {
+  sessionId?: string;
+  sessionCwd?: string;
+  connState?: TerminalConnState;
+  cwd?: string;
+}): void {
   set(patch);
 }

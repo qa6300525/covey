@@ -25,7 +25,7 @@ import { lastAgent, listTone, stopPressing } from './topicText';
 import { MoveToProjectButton, MoveToProjectSheet } from './ProjectJoin';
 import { PinButton, useCanPin } from './PinBits';
 import { isPinned } from '@client/src/data/topicPins';
-import { terminalCapabilityOf } from './terminalLogic';
+import { normalizeCwd, terminalCapabilityOf } from './terminalLogic';
 import { toggleTerminal, useTerminalUi } from './terminalStore';
 
 /** 页头：T 号、标题、状态和轮次；右边一行小字（Harness · 模型 · 工作区 · 几号起）。token 总数这类挪进每轮的“过程” */
@@ -153,17 +153,19 @@ export const TopicHead: React.FC<{
   ) : null;
   const termCap = !nodeInfo.isPeer ? terminalCapabilityOf(settings) : null;
   const matchedTermCwd: string = termCap?.workspaces?.find((w) => w.name === workspace)?.path || termCap?.default_cwd || '';
+  const termBoundCwd: string = normalizeCwd(termUi.sessionCwd || termUi.cwd);
+  const termOpenHere: boolean = termUi.open && (!matchedTermCwd || !termBoundCwd || normalizeCwd(matchedTermCwd) === termBoundCwd);
   const termBtn = termCap ? (
     <button
       type="button"
-      className={`btn sm${termUi.open ? ' on' : ''}`}
+      className={`btn sm${termOpenHere ? ' on' : ''}`}
       onClick={() => toggleTerminal({ cwd: matchedTermCwd, topicKey: t.key })}
       title="在此工作目录打开内嵌直连终端（零过妙搭）"
       aria-label="打开终端"
       data-testid="topic-terminal-btn"
     >
       <Terminal style={{ width: 13, height: 13 }} />
-      {desktop ? (termUi.open ? '收起终端' : '终端') : null}
+      {desktop ? (termOpenHere ? '收起终端' : '终端') : null}
     </button>
   ) : null;
   const titleNode: React.ReactNode = editing ? (
