@@ -236,7 +236,7 @@ def traits(topic_id, chat_id) -> Traits:
         return CHANNEL
     if is_lead(topic_id, chat_id):
         return LEAD if enabled() else LEAD_OFF
-    if butler_tracks.track_of(topic_id, str(chat_id or "")) is None:
+    if not is_butler_topic(topic_id, chat_id):
         return TOPIC
     return BUTLER if enabled() else BUTLER_OFF
 
