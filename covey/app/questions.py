@@ -97,8 +97,14 @@ class Questions:
     def reconcile_checkpoint_questions(self, ctx, chat=None, *, backend=None):
         return self.checkpoints.reconcile(ctx, chat, backend=backend)
 
-    def defer_checkpoint_question(self, ctx, job, questions, *, origin=""):
-        return self.checkpoints.defer(ctx, job, questions, origin=origin)
+    def defer_checkpoint_question(self, ctx, job, questions, *, origin="", summary="", source_topics=(), source_topics_auto=False):
+        extra = {
+            **({"origin": origin} if origin else {}),
+            **({"summary": summary} if summary else {}),
+            **({"source_topics": list(source_topics)} if source_topics else {}),
+            **({"source_topics_auto": True} if source_topics and source_topics_auto else {}),
+        }
+        return self.checkpoints.defer(ctx, job, questions, **extra)
 
     def checkpoint_result_delivered(self, ctx, record):
         return self.checkpoints.result_delivered(ctx, record)

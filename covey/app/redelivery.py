@@ -11,8 +11,9 @@ from pathlib import Path
 from covey.app import saved_send
 from covey.app.outbox import needs_question, record_attempt
 from covey.core import placement
-from covey.core.checkpoint import (checkpoint_reply_display, normalize_questions, question_summary, read_checkpoint,
-                                  release_user_wait)
+from covey.core.butler import is_lead
+from covey.core.checkpoint import (card_source_topics, card_summary, checkpoint_reply_display, normalize_questions,
+                                   question_summary, read_checkpoint, release_user_wait)
 from covey.core.jobs import saved_job as rebuilt_job
 from covey.core.jobs import find_job_record, upsert_job_record
 from covey.core.saved_results import (authorized_delivery, display_saved_reply,
@@ -254,7 +255,21 @@ class Redelivery:
                 cp = read_checkpoint(Path(saved_job.checkpoint_path))
                 # As the turn wrote them, made into what a card takes (core/checkpoint.py normalize_questions).
                 questions = normalize_questions(cp.get("questions"), question_summary(cp))
-                self.questions.defer_checkpoint_question(delivery_ctx, saved_job, questions)
+                origin = (
+                    "project_ask"
+                    if cp.get("origin") == "project_ask"
+                    and is_lead(saved_job.topic_id or delivery_ctx.topic_id, saved_job.chat_id)
+                    else ""
+                )
+                summary = card_summary(cp, questions)
+                source_topics = card_source_topics(cp)
+                extra = {
+                    **({"origin": origin} if origin else {}),
+                    **({"summary": summary} if summary else {}),
+                    **({"source_topics": source_topics} if source_topics else {}),
+                    **({"source_topics_auto": True} if source_topics and cp.get("source_topics_auto") is True else {}),
+                }
+                self.questions.defer_checkpoint_question(delivery_ctx, saved_job, questions, **extra)
                 saved_job.checkpoint_question_error = ""
                 upsert_job_record(ctx.state_dir, record["key"], checkpoint_question_error="",
                                   checkpoint_question_registration_pending=False)

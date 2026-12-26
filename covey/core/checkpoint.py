@@ -687,11 +687,63 @@ def normalize_questions(questions, summary) -> list:
     return made
 
 
+CARD_SUMMARY_CHARS = 300  # Maximum length of a card-level background summary preserved beside structured questions.
+
+
+def _clean_card_summary(raw: object) -> str:
+    if not isinstance(raw, str):
+        return ""
+    lines = [line.rstrip() for line in raw.replace("\r\n", "\n").replace("\r", "\n").strip().split("\n")]
+    cleaned = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+    if len(cleaned) <= CARD_SUMMARY_CHARS:
+        return cleaned
+    return cleaned[: CARD_SUMMARY_CHARS - 1].rstrip() + "…"
+
+
+def card_summary(cp, questions=None) -> str:
+    """Card-level background summary preserved from checkpoint ``cp`` beside structured ``questions``:
+    explicit ``summary`` first; else ``question`` only when it differs from the fallback question text(s)."""
+    if not isinstance(cp, dict):
+        return ""
+    explicit = _clean_card_summary(cp.get("summary"))
+    if explicit:
+        return explicit
+    fallback = _clean_card_summary(cp.get("question"))
+    if not fallback:
+        return ""
+    items = [q for q in (questions if questions is not None else cp.get("questions") or ()) if isinstance(q, dict)]
+    if not items:
+        return ""
+    first_q = str(items[0].get("question") or "").strip()
+    joined_q = "\n".join(str(q.get("question") or "").strip() for q in items if str(q.get("question") or "").strip())
+    if fallback in (first_q, joined_q):
+        return ""
+    return fallback
+
+
+def card_source_topics(cp) -> list[str]:
+    """Deduplicated list of topic references saved on checkpoint ``cp`` under ``source_topics``."""
+    if not isinstance(cp, dict) or not isinstance(cp.get("source_topics"), list):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in cp["source_topics"]:
+        if not isinstance(item, str):
+            continue
+        cleaned = item.strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            out.append(cleaned)
+    return out
+
+
 def question_summary(cp) -> str:
-    """What checkpoint ``cp`` asks in one text: its ``question``, else its questions' words one a line; '' for none."""
-    words = cp.get("question") if isinstance(cp, dict) else None
-    if isinstance(words, str) and words.strip():
-        return words.strip()
+    """What checkpoint ``cp`` asks in one text: its ``question``, else ``summary``, else its questions' words one a line; '' for none."""
+    if isinstance(cp, dict):
+        for key in ("question", "summary"):
+            words = cp.get(key)
+            if isinstance(words, str) and words.strip():
+                return words.strip()
     try:
         return "\n".join(q["question"] for q in normalize_questions(cp.get("questions") if isinstance(cp, dict) else None, ""))
     except ValueError:

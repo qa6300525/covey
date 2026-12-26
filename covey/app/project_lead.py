@@ -1121,6 +1121,27 @@ def take_receipts(state_dir, project_id, key, limit=INBOX_ROWS) -> list:
     return found
 
 
+def gives_back(job) -> bool:
+    """Whether a lead turn ``job`` gives back the inbox receipts it took so a later turn may reclaim them."""
+    if not isinstance(job, dict):
+        return False
+    status = job.get("status")
+    return status not in GOOD_ENDS and status not in RUNNING
+
+
+def taken_by_turn(state_dir, project_id, keys) -> dict:
+    """{key: the receipts the lead's turn ``key`` took (``take_receipts``), oldest first} for each of ``keys``:
+    the inbox directory is scanned once for all requested turns. Empty ``keys`` returns {} without reading disk."""
+    found = {str(key): [] for key in keys if key}
+    if not found:
+        return {}
+    for _, item in _inbox_rows(state_dir, project_id):
+        taken = item.get("taken_by")
+        if taken in found:
+            found[taken].append(dict(item))
+    return found
+
+
 def taken_receipts(state_dir, project_id, key) -> list:
     """The receipts the lead's turn ``key`` took (``take_receipts``), oldest first; reads only."""
     return [item for item in inbox_items(state_dir, project_id) if key and item.get("taken_by") == key]

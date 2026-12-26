@@ -286,16 +286,20 @@ THREAD = {"type": "string", "description": "专项的话题：T 号（如 T412�
 ASK_MAX = 4
 PROJECT_ASK = {
     "name": "project_ask",
-    "description": f"问主人要他定的事（{ASK_SHORT}，范围、取舍，或主人说过要自己定的）：这一轮结束时 Bridge 发问题卡、进“等你”，"
-                   "任何汇报风格都发，主人答了会接着叫你。一次最多 4 题，你之前问了还没答的会并进来。",
+    "description": f"问主人要他定的事（{ASK_SHORT}、范围、取舍）：本轮结束时 Bridge 发问题卡并进“等你”（任何汇报风格都发），"
+                   "答了会叫醒你。最多 4 题，之前未答的会并进来。",
     "input_schema": {"type": "object", "required": ["questions"], "properties": {
-        "summary": {"type": "string", "description": "一句话：要主人定什么"},
+        "summary": {"type": "string", "description": "总背景与要主人定什么"},
+        "source_topics": {"type": "array", "items": {"type": "string"}, "description": "来源话题 T 号"},
         "questions": {"type": "array", "minItems": 1, "maxItems": ASK_MAX, "items": {
             "type": "object", "required": ["id", "question"], "properties": {
                 "id": {"type": "string"},
                 "header": {"type": "string"},
                 "question": {"type": "string"},
                 "context": {"type": "string"},
+                "background": {"type": "string", "description": "前因与现状"},
+                "evidence": {"type": "string", "description": "实测依据"},
+                "cost": {"type": "string", "description": "不选推荐代价"},
                 "multiple": {"type": "boolean"},
                 "options": {"type": "array", "items": {"type": "object", "required": ["label"], "properties": {
                     "label": {"type": "string"},
@@ -303,12 +307,10 @@ PROJECT_ASK = {
 }
 PROJECT_ASK_CLOSE = {
     "name": "project_ask_close",
-    "description": "收起你用 project_ask 问过、主人还没在卡上答、但已经不用他再答的问题卡：主人已在私聊（管家转来的话）、网页或文档里定了，"
-                   "或进展让它过时了。卡标为已收起、移出主人的“等你”；这不算主人的回答，也不算同意或授权，还要他定的用 project_ask 再问。"
-                   "状态包列着你还在等答的卡和它们的 token。",
+    "description": "收起过时或主人已在别处（私聊、网页或文档）定的问题卡（移出“等你”，不算同意或授权）；状态包列着未答卡的 token。",
     "input_schema": {"type": "object", "required": ["reason"], "properties": {
-        "token": {"type": "string", "description": "要收的那张卡的 token（状态包里有）；只有一张在等时可不填"},
-        "reason": {"type": "string", "description": "一句话：为什么不用主人再答（最多 120 字，写在收起的卡上给主人看）"}}},
+        "token": {"type": "string", "description": "要收的卡 token；只有一张在等时可不填"},
+        "reason": {"type": "string", "description": "一句话：为什么不用再答（最多 120 字）"}}},
 }
 
 PROJECT_TOOLS = (
@@ -366,55 +368,44 @@ PROJECT_TOOLS = (
                         "description": "可选：响应收件箱里哪条 lead_request（填其 leadreq-... 编号）；本轮有多条同目标或要求交回的协调请求时显式传入以精确绑定结果交回"},
          "attachments": LEAD_ATTACHMENTS}}},
     {"name": "project_topic_stop",
-     "description": "主人要停这个专项里的某个话题时用：停掉它排队和在跑的任务，也收掉它还在等主人回答的问题（话题不再等回答），"
-                    "话题仍记在专项里、算结束。只能停这个专项自己的话题；停掉的话题要接着做，再用 project_topic_send 给它加话。"
-                    "why 写主人为什么要停（可选，一句话）。",
+     "description": "停本专项的话题（排队、在跑与待答问题一并收掉），话题仍记在专项里；续做用 project_topic_send。",
      "input_schema": {"type": "object", "required": ["thread"], "properties": {
-         "thread": THREAD, "why": {"type": "string", "description": "可选，一句话：主人为什么要停"}}}},
+         "thread": THREAD, "why": {"type": "string", "description": "可选，一句话：为什么停"}}}},
     {"name": "project_note",
-     "description": "在专项卡上记一条进展（最多 600 字）。report 为 true 的才是要告诉主人的，按风格过滤（只在里程碑和完成、话题结束、"
-                    "或详细时才发），照 Markdown 显示：第一行一句话写结论，细节另起行，几件事写成短列表（每项一行），"
-                    "不挤成一段，不写标题和表格。kind：milestone 里程碑，thread 话题的结果，note 一般进展。要主人定的事用 project_ask。"
-                    "decision 为 true 时也记进决定日志（之后每一轮都看到最近 10 条）。别每步都记。",
+     "description": "记一条专项进展（最多 600 字）。report 为 true 时按风格发给主人（第一行结论，细节短列表，不写标题表格）；"
+                    "kind：milestone 里程碑 / thread 话题结果 / note 一般进展；decision 为 true 时记进决定日志。要主人定的用 project_ask。",
      "input_schema": {"type": "object", "required": ["text"], "properties": {
-         "text": {"type": "string", "description": "最多 600 字（" + ZI_RULE + "）：第一行写结论，细节可以另起行、写成短列表"},
-         "report": {"type": "boolean", "description": "要告诉主人为 true；默认 false，只放在卡上"},
+         "text": {"type": "string", "description": "最多 600 字（" + ZI_RULE + "）：第一行结论，细节短列表"},
+         "report": {"type": "boolean", "description": "要告诉主人为 true；默认 false"},
          "kind": {"type": "string", "enum": ["milestone", "thread", "note"], "description": "默认 note"},
-         "decision": {"type": "boolean", "description": "这是一条定下来的决定为 true"}}}},
+         "decision": {"type": "boolean", "description": "定下来的决定为 true"}}}},
     PROJECT_ASK,
     PROJECT_ASK_CLOSE,
     {"name": "project_goal",
-     "description": "写下这个专项的目标和完成标准：给主人看的一两句（要做成什么、做到什么算完，最多 200 字），网页工作台的专项标题下就显示它。"
-                    "第一轮还没写过时写一次即锁定；之后只有主人在这个专项里发来新要求或回答问题同意改目标时才能更新（需填 evidence），不可自行把目标改大或缩水。"
-                    "遇到偏离当前目标的独立新目标，用 project_branch 分出新专项或用 project_ask 问主人。只写目标，不写进度、状态和派活的安排。",
+     "description": "写专项目标和完成标准（一两句，最多 200 字，显示在网页标题下，不写进度）。"
+                    "首轮写一次即锁定；之后仅主人新要求或答复同意改目标时更新（需填 evidence）。",
      "input_schema": {"type": "object", "required": ["text"], "properties": {
          "text": {"type": "string", "description": "目标和完成标准，一两句，最多 200 字"},
-         "evidence": {"type": "string", "description": "修改已写过的目标时提供：主人的新消息 msg:<消息 id> 或答复 ask:<问题 token>"}}}},
+         "evidence": {"type": "string", "description": "改已写目标时填：msg:<消息 id> 或 ask:<问题 token>"}}}},
     {"name": "project_remember",
-     "description": "记进专项记忆：这个专项里长期适用的决定、约束、联系人和事实，之后每次重建会话都会带上。"
-                    "只记主人说过的或已经定下的，不写令牌、密码这类机密；同类同文的不重复记；主人在专项卡上删掉的不要再记回去。",
+     "description": "记进专项记忆（长期决定、约束、联系人、事实，重建会话会带上）；不写机密，不重复记，不记回主人删掉的。",
      "input_schema": {"type": "object", "required": ["kind", "text"], "properties": {
          "kind": {"type": "string", "enum": ["decision", "constraint", "contact", "fact"],
                   "description": "decision 决定，constraint 约束、做法和坑，contact 联系人，fact 事实"},
-         "text": {"type": "string", "description": "条目本身，一句话，最多 200 字"}}}},
+         "text": {"type": "string", "description": "一句话，最多 200 字"}}}},
     {"name": "project_memory_revise",
-     "description": "改专项记忆里已有的一条（id 是专项记忆每行开头〔〕里的）：口径变了、记错了、两条说的是一件事，都用它，"
-                    "不要再追加一条“XXX 作废”。op：update 改这条的正文或种类（改之前的原文留在修改记录里）；"
-                    "supersede 用新的替代旧的（text 写新条，或 by 写已有的一条的 id 来合并重复），旧的收进历史、不再每轮带上；"
-                    "retire 这条不再成立或已办完，收进历史。不能改、替代或作废主人的长期约定（要改请问主人）；"
-                    "主人的决定不能改正文，办完了才能 retire，主人有了更新的答复才能被那条 supersede。",
+     "description": "改专项记忆已有条（id 为每行开头〔〕里的）：update 改正文/种类，supersede 用 text 或已有 id(by) 替代，"
+                    "retire 收进历史。主人长期约定不可改；主人决定只能办完 retire 或被新答复 supersede。",
      "input_schema": {"type": "object", "required": ["op", "id"], "properties": {
          "op": {"type": "string", "enum": ["update", "supersede", "retire"],
-                "description": "update 改正文或种类；supersede 用新条或已有的一条替代旧的；retire 收进历史"},
-         "id": {"type": "string", "description": "要处理的那条的 id"},
-         "text": {"type": "string", "description": "update、supersede 的新正文，一句话，最多 200 字"},
-         "kind": {"type": "string", "enum": ["decision", "constraint", "contact", "fact"], "description": "可选，新的种类"},
-         "by": {"type": "string", "description": "supersede 用：已有的一条的 id，由它替代旧的（合并重复）；和 text 二选一"},
-         "why": {"type": "string", "description": "可选，一句话：为什么改（记进修改记录）"}}}},
+                "description": "update 改内容；supersede 替代合并；retire 收进历史"},
+         "id": {"type": "string", "description": "条目 id"},
+         "text": {"type": "string", "description": "新正文，一句话，最多 200 字"},
+         "kind": {"type": "string", "enum": ["decision", "constraint", "contact", "fact"], "description": "可选，新种类"},
+         "by": {"type": "string", "description": "supersede 用：替代它的已有 id（与 text 二选一）"},
+         "why": {"type": "string", "description": "可选，修改原因"}}}},
     {"name": "project_style",
-     "description": "主人说“少打扰我”“多报一点”这类时，改这个专项的汇报风格；只给要改的项。"
-                    "report：ask_only 只在要主人定时说 / milestones 里程碑和完成 / each_thread 每个话题结束 / verbose 详细；"
-                    "detail：一行 / 简 / 全。",
+     "description": "改汇报风格，只传改动项。report：ask_only 仅提问 / milestones 里程碑 / each_thread 每话题 / verbose 详细；detail：一行 / 简 / 全。",
      "input_schema": {"type": "object", "properties": {
          "report": {"type": "string", "enum": ["ask_only", "milestones", "each_thread", "verbose"]},
          "detail": {"type": "string", "enum": ["一行", "简", "全"]}}}},

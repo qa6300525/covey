@@ -36,7 +36,8 @@ from covey.cards.trace_view import BRIDGE_NOTE
 from covey.core.attachments import encoded_size, fit_images, native_image_attachments
 from covey.core import criteria, devices, exec_targets, model_health, projects, subagents as core_subagents, topic_first, turn_source, turn_words
 from covey.core import env as cenv
-from covey.core.checkpoint import (LEAD_RULE, TOPIC_GIST_RULE, audit_recovery, checkpoint_note, checkpoint_rules, gist_note, images_note,
+from covey.core.checkpoint import (LEAD_RULE, TOPIC_GIST_RULE, audit_recovery, card_source_topics, card_summary,
+                                            checkpoint_note, checkpoint_rules, gist_note, images_note,
                                             needs_owner, normalize_questions, question_summary, read_checkpoint,
                                             release_user_wait)
 from covey.core.harness import (CONSULT, LEAD, TOOL_LIMIT, BridgeContext, JobCancelled, RunCallbacks, RunInputs, RunRequest, RunResult,
@@ -1472,7 +1473,15 @@ class Runs:
                                   checkpoint_question_deferred=True, checkpoint_question_registration_pending=True)
                 questions = normalize_questions(cp.get("questions"), question_summary(cp))
                 origin = "project_ask" if cp.get("origin") == "project_ask" and self.lead_turn(ctx, job) else ""
-                self.questions.defer_checkpoint_question(ctx, job, questions, origin=origin)
+                summary = card_summary(cp, questions)
+                source_topics = card_source_topics(cp)
+                extra = {
+                    **({"origin": origin} if origin else {}),
+                    **({"summary": summary} if summary else {}),
+                    **({"source_topics": source_topics} if source_topics else {}),
+                    **({"source_topics_auto": True} if source_topics and cp.get("source_topics_auto") is True else {}),
+                }
+                self.questions.defer_checkpoint_question(ctx, job, questions, **extra)
                 upsert_job_record(ctx.state_dir, job.message_id, checkpoint_question_registration_pending=False)
                 job.checkpoint_question_registration_pending = False
             except Exception as exc:

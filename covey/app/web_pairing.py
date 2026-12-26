@@ -4,17 +4,20 @@
 one read of the disk they make is lead_starts' (a member's task records), as the method it was had made."""
 from __future__ import annotations
 
+import re
 import time
+from pathlib import Path
 
-from covey.app import web_images, web_said
+from covey.app import project_lead, web_images, web_said
 from covey.app.web_said import NOT_ANSWERED  # turn.data answers' choice of a question the owner chose not to answer (data contract v4).
 from covey.app.answers import SKIPPED, question_must_owner
 from covey.cards.question_cards import SET_ASIDE, aside_offered, question_context
-from covey.core import board_read, triage, web_sync
-from covey.core.jobs import job_key, topic_job_records
+from covey.core import board_read, projects, triage, web_sync
+from covey.core.jobs import find_job_record, job_key, topic_job_records
 from covey.core.state import epoch_seconds, read_object
 from covey.core.statuses import RUNNING
-from covey.core.topics import topic_file
+from covey.core.text import cut
+from covey.core.topics import topic_file, topic_number, topic_number_index, topic_title
 
 PAIR_SLACK = 300  # Seconds after a task's record was last written that an answer line with no other task may still be its own (pair).
 QUESTION_STATES = {"pending": "open", "cancelled": "cancelled", "superseded": "cancelled"}
@@ -183,34 +186,257 @@ def lead_starts(state, project, records, *, came=None, label=None, topic=None) -
     return out
 
 
-def question(row, topic, count, project="", number=0, records=(), rows=()):
+MAX_SOURCE_TOPICS = 6
+QUESTION_SUMMARY_CHARS = 300
+_TOPIC_NUM_RE = re.compile(r"(?<![A-Za-z0-9_])T([1-9]\d{0,5})(?![A-Za-z0-9_])")
+_RAW_TOPIC_NUM_RE = re.compile(r"^[Tt]([1-9]\d{0,5})$")
+
+
+def _trim_paragraphs(text: str, limit: int) -> str:
+    """Clean and trim multi-paragraph text while preserving intentional paragraph breaks."""
+    cleaned_lines = [line.rstrip() for line in web_images.scrub(text).replace("\r\n", "\n").replace("\r", "\n").strip().split("\n")]
+    cleaned = re.sub(r"\n{3,}", "\n\n", "\n".join(cleaned_lines)).strip()
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[: max(1, limit - 1)].rstrip() + "…"
+
+
+def asking_job(row, records=(), state=None) -> dict | None:
+    """Locate the asking job record from ``records`` or by O(1) disk lookup on ``job_key`` when ``records`` is empty."""
+    qid = str(row.get("job_id") or "")
+    qkey = str(row.get("job_key") or "")
+    if qid or qkey:
+        for rec in records or ():
+            if not isinstance(rec, dict):
+                continue
+            if (qid and str(rec.get("job_id") or "") == qid) or (qkey and str(rec.get("key") or "") == qkey):
+                return rec
+    if state is not None and qkey:
+        return find_job_record(Path(state), qkey)
+    return None
+
+
+def asking_turn(row, records=(), state=None) -> str:
+    """The key of the turn that asked question ``row``: the card's own ``job_key``, else its asking job's; '' when not known."""
+    if row.get("job_key"):
+        return str(row["job_key"])
+    found = asking_job(row, records, state)
+    return str(found.get("key") or "") if isinstance(found, dict) else ""
+
+
+def source_refs(row, topic: str, records=(), *, project: str = "", state=None, limit: int = MAX_SOURCE_TOPICS,
+                receipts=None) -> list[tuple[str, bool, bool]]:
+    """``(topic_id, inferred, auto_linked)`` of each source member topic of question ``row`` via the 5-level priority chain,
+    deduplicated. Uses ``core/topics.py topic_number_index`` (zero private directory scans) and stops before heavier
+    lower-priority scans once ``limit`` sources are collected. ``receipts``: batched callback replacing
+    ``project_lead.taken_receipts`` to avoid repeated inbox scans across many cards."""
+    cap = max(1, int(limit))
+    chat = str(row.get("chat_id") or "").strip()
+    pid = str(project or "").strip()
+    if not pid and state is not None and topic:
+        lead_rec = projects.lead_record(state, topic, chat or None)
+        if isinstance(lead_rec, dict) and lead_rec:
+            pid = str(lead_rec.get("id") or "")
+    proj_rec = projects.read_record(state, pid) if (state is not None and pid) else {}
+    is_steward_proj = isinstance(proj_rec, dict) and "coordinating" in proj_rec
+    project_threads: set[str] = set(proj_rec.get("threads") or ()) if isinstance(proj_rec, dict) else set()
+    if is_steward_proj and state is not None:
+        for sub_pid in proj_rec.get("coordinating") or ():
+            if not isinstance(sub_pid, str) or not sub_pid:
+                continue
+            sub = projects.read_record(state, sub_pid)
+            if isinstance(sub, dict) and sub:
+                if sub.get("lead_topic_id"):
+                    project_threads.add(str(sub["lead_topic_id"]))
+                project_threads.update(t for t in (sub.get("threads") or ()) if isinstance(t, str) and t)
+    num_index = None
+
+    def _by_number(num: int) -> str:
+        nonlocal num_index
+        if state is None or num <= 0:
+            return ""
+        if num_index is None:
+            num_index = topic_number_index(state)
+        if chat:
+            tid = num_index.by_chat_num.get((chat, num), "")
+            if tid:
+                return tid
+        found = num_index.by_num.get(num)
+        if found and (is_steward_proj or not chat or found[1] == chat or found[0] in project_threads):
+            return found[0]
+        return ""
+
+    def _resolve_ref(raw: object, require_existing: bool = False) -> str:
+        if isinstance(raw, dict):
+            raw = raw.get("topic_key")
+        if not isinstance(raw, str):
+            return ""
+        text = raw.strip()
+        if not text:
+            return ""
+        matched = _RAW_TOPIC_NUM_RE.fullmatch(text)
+        if matched:
+            tid = _by_number(int(matched.group(1)))
+            return tid if tid and tid != topic else ""
+        if text == topic or "/" in text or "\\" in text or text.startswith("."):
+            return ""
+        if require_existing and (state is None or not topic_file(Path(state), text).is_file()):
+            return ""
+        return text
+
+    collected: list[tuple[str, bool, bool]] = []
+    seen: set[str] = set()
+
+    def _add(tid: str, inferred: bool = False, auto_linked: bool = False) -> None:
+        if tid and tid != topic and tid not in seen:
+            seen.add(tid)
+            collected.append((tid, inferred, auto_linked))
+
+    # Level 1: explicit source_topics saved on the question record.
+    is_auto = row.get("auto_linked") is True
+    for raw in row.get("source_topics") or ():
+        _add(_resolve_ref(raw), auto_linked=is_auto)
+
+    # Level 2: high-risk deploy.topics / approval.topics.
+    for q in row.get("questions") or ():
+        if not isinstance(q, dict):
+            continue
+        for scope_key in ("deploy", "approval"):
+            scope = q.get(scope_key)
+            if isinstance(scope, dict):
+                for raw in scope.get("topics") or ():
+                    _add(_resolve_ref(raw))
+
+    # Level 3: asking job's handoff_ref.from_room (skip once cap is already satisfied).
+    if len(collected) < cap:
+        asked_by = asking_job(row, records, state)
+        if isinstance(asked_by, dict):
+            href = asked_by.get("handoff_ref")
+            frm = str(href.get("from_room") or "") if isinstance(href, dict) else ""
+            if frm.startswith("topic:"):
+                _add(_resolve_ref(frm[6:]))
+
+    # Level 4: member topics from this lead turn's taken inbox receipts (skip once cap is already satisfied).
+    if len(collected) < cap and state is not None and pid:
+        qkey = asking_turn(row, records, state)
+        is_lead_owner = (
+            row.get("origin") == "project_ask"
+            or (isinstance(proj_rec, dict) and str(proj_rec.get("lead_topic_id") or "") == topic)
+        )
+        if qkey and is_lead_owner:
+            for item in (receipts or project_lead.taken_receipts)(state, pid, qkey):
+                if isinstance(item, dict):
+                    _add(_resolve_ref(item.get("thread")))
+
+    # Level 5: Txxxx references extracted from summary / context / background / evidence / cost text (existing topics only).
+    if len(collected) < cap and state is not None:
+        chunks: list[str] = []
+        if isinstance(row.get("summary"), str) and row["summary"]:
+            chunks.append(row["summary"])
+        for q in row.get("questions") or ():
+            if not isinstance(q, dict):
+                continue
+            for key in ("context", "background", "evidence", "cost"):
+                if isinstance(q.get(key), str) and q[key]:
+                    chunks.append(q[key])
+            pack = q.get("decision_pack")
+            if isinstance(pack, dict):
+                for key in ("background", "evidence", "cost"):
+                    if isinstance(pack.get(key), str) and pack[key]:
+                        chunks.append(pack[key])
+        for chunk in chunks:
+            for match in _TOPIC_NUM_RE.finditer(chunk):
+                _add(_resolve_ref("T" + match.group(1), require_existing=True), inferred=True)
+    return collected
+
+
+def source_items(refs, chat: str = "", *, state=None, limit: int = MAX_SOURCE_TOPICS) -> tuple[list[dict], int]:
+    """``refs`` (``source_refs``) as a question shows them, each topic's current number and title: at most ``limit``
+    items and the count of omitted overflow entries."""
+    cap = max(1, int(limit))
+    omitted = max(0, len(refs) - cap)
+    items: list[dict] = []
+    for tid, inferred, auto_linked in refs[:cap]:
+        num = topic_number(Path(state), tid) if state is not None else 0
+        raw_title = topic_title(Path(state), tid) if state is not None else ""
+        title = cut(web_images.scrub(raw_title), 80) if raw_title else ""
+        entry: dict = {"topic_key": tid, "number": num, "title": title}
+        if inferred:
+            entry["inferred"] = True
+        if auto_linked:
+            entry["auto_linked"] = True
+        items.append(entry)
+    return items, omitted
+
+
+def resolve_question_sources(row, topic: str, records=(), *, project: str = "", state=None,
+                             limit: int = MAX_SOURCE_TOPICS) -> tuple[list[dict], int]:
+    """``source_items`` of the source topics of question ``row`` (``source_refs``), at most ``limit`` and how many more."""
+    refs = source_refs(row, topic, records, project=project, state=state, limit=limit)
+    return source_items(refs, str(row.get("chat_id") or "").strip(), state=state, limit=limit)
+
+
+def source_fields(row, refs, state=None) -> dict:
+    """What the page draws of the source topics ``refs`` (``source_refs``) of question ``row``; {} without any."""
+    items, omitted = source_items(refs, str(row.get("chat_id") or "").strip(), state=state)
+    if not items:
+        return {}
+    return {
+        "source_topic_key": items[0]["topic_key"],
+        "source_topics": items,
+        **({"source_topics_omitted": omitted} if omitted else {}),
+    }
+
+
+def question(row, topic, count, project="", number=0, records=(), rows=(), *, state=None):
+    """The page's item of question ``row``, None for one it does not show: ``question_body`` with ``source_fields``."""
+    made = question_body(row, topic, count, project, number, records, rows, state=state)
+    if made is None:
+        return None
+    return {**made, **source_fields(row, source_refs(row, topic, records, project=project, state=state), state)}
+
+
+def question_body(row, topic, count, project="", number=0, records=(), rows=(), *, state=None):
+    """``question`` without its source topics, for a caller that batches source resolution (``web_collect.question_sources``)."""
     status = row.get("status", "pending")
     if status == "pending" and row.get("display_pending"):
         return None  # Held for a project's lead: not the owner's yet.
     is_steward = isinstance(row.get("steward"), dict)
     shown = []
     for index, each in enumerate(q for q in row.get("questions") or () if isinstance(q, dict)):
-        shown.append({"id": str(each.get("id") or index), "header": str(each.get("header") or ""), "question": str(each.get("question") or ""),
-                      "options": [{"label": str(o.get("label") or ""), "description": str(o.get("description") or "")}
-                                  for o in each.get("options") or () if isinstance(o, dict)],
-                      "multiple": bool(each.get("multiple")),
-                      "context": question_context(each),  # The card's 背景 line (data contract v20).
-                      "must_owner": question_must_owner(each, steward=is_steward)})
+        q_item = {
+            "id": str(each.get("id") or index),
+            "header": str(each.get("header") or ""),
+            "question": str(each.get("question") or ""),
+            "options": [{"label": str(o.get("label") or ""), "description": str(o.get("description") or "")}
+                        for o in each.get("options") or () if isinstance(o, dict)],
+            "multiple": bool(each.get("multiple")),
+            "context": question_context(each),  # The card's 背景 line (data contract v20).
+            "must_owner": question_must_owner(each, steward=is_steward),
+        }
+        for extra_key, lim in (("background", 300), ("evidence", 300), ("cost", 200)):
+            val = each.get(extra_key)
+            if isinstance(val, str) and val.strip():
+                q_item[extra_key] = _trim_paragraphs(val, lim)
+        shown.append(q_item)
     answers = row.get("answers") if isinstance(row.get("answers"), dict) else {}
     said = web_images.scrub("；".join("、".join(str(a) for a in (value.get("answers") if isinstance(value, dict) else [value]) or ())
                                       for value in answers.values()))
-    state = QUESTION_STATES.get(status, "answered")
-    if state == "open" and triage.held(row):
-        state = "held"  # The lead has it first (COVEY_PROJECT_TRIAGE): not the owner's to answer, so not 等你 on the page.
-    closed_at, closed_by = closed(row, state, records, rows)
+    state_word = QUESTION_STATES.get(status, "answered")
+    if state_word == "open" and triage.held(row):
+        state_word = "held"  # The lead has it first (COVEY_PROJECT_TRIAGE): not the owner's to answer, so not 等你 on the page.
+    closed_at, closed_by = closed(row, state_word, records, rows)
     review = {}
     if isinstance(row.get("steward"), dict):
         review = {"steward": {**row["steward"], **{key: triage.of(row)[key] for key in ("why", "context", "recommend", "if_not")
                                                   if triage.of(row).get(key)}}}
+    card_summary = _trim_paragraphs(str(row.get("summary") or ""), QUESTION_SUMMARY_CHARS) if isinstance(row.get("summary"), str) and row["summary"].strip() else ""
     return {"topic_key": topic, "turn_key": f"{topic}:{count + 1}" if status == "pending" else "", "questions": shown, **review,
-            "state": state, "answer": said, "asked_at": moment(row.get("created_at")),
-            "answered_at": closed_at if state == "answered" else None, "closed_at": closed_at, "closed_by": closed_by,
-            "project_key": project, "topic_number": number, **lesser(row, state, closed_by)}
+            "state": state_word, "answer": said, "asked_at": moment(row.get("created_at")),
+            "answered_at": closed_at if state_word == "answered" else None, "closed_at": closed_at, "closed_by": closed_by,
+            "project_key": project, "topic_number": number,
+            **({"summary": card_summary} if card_summary else {}),
+            **lesser(row, state_word, closed_by)}
 
 
 def lesser(row, state, closed_by) -> dict:

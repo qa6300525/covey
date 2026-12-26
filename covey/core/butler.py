@@ -236,9 +236,24 @@ def traits(topic_id, chat_id) -> Traits:
         return CHANNEL
     if is_lead(topic_id, chat_id):
         return LEAD if enabled() else LEAD_OFF
-    if not is_butler_topic(topic_id, chat_id):
+    if butler_tracks.track_of(topic_id, str(chat_id or "")) is None:
         return TOPIC
     return BUTLER if enabled() else BUTLER_OFF
+
+
+def top_level_topics(chat_id) -> tuple:
+    """The topic ids ``traits`` gives a ``top_level`` row in ``chat_id``: the butler's family and each project's lead
+    topic in ``chat_id`` (when COVEY_PROJECTS is enabled and state is configured). Looked up directly instead of asking
+    ``traits`` (and stat'ing topic.json) for every topic in ``seen``."""
+    chat = str(chat_id or "")
+    leads = ()
+    if _state is not None and projects.enabled():
+        leads = tuple(
+            projects.lead_topic_id(chat, record["id"])
+            for record in projects.records(_state, chat)
+            if isinstance(record, dict) and record.get("id")
+        )
+    return (*butler_tracks.family_ids(chat), *leads)
 
 
 def traits_of(of) -> Traits:

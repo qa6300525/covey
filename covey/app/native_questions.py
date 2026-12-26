@@ -138,6 +138,10 @@ class NativeQuestions:
             "status": "pending",
             "created_at": time.time(),
             **({"origin": origin} if origin else {}),
+            **({"summary": data["summary"].strip()} if isinstance(data.get("summary"), str) and data["summary"].strip() else {}),
+            **({"source_topics": [s for s in data["source_topics"] if isinstance(s, str) and s.strip()]}
+               if isinstance(data.get("source_topics"), list) and any(isinstance(s, str) and s.strip() for s in data["source_topics"]) else {}),
+            **({"auto_linked": True} if data.get("auto_linked") is True else {}),
         }
         pause_question = (not defer_question and record["blocking"] and rpc is not None
             and not getattr(rpc, "native_blocking_questions", False)

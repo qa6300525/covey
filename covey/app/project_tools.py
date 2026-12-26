@@ -42,13 +42,13 @@ from covey.core import project_progress as progress
 from covey.core import project_proposals as proposals
 from covey.core.redaction import topic_redaction
 from covey.core.butler_tool_specs import ASK_MAX
-from covey.core.checkpoint import read_checkpoint
+from covey.core.checkpoint import CARD_SUMMARY_CHARS, read_checkpoint
 from covey.core.jobs import checkpoint_file, find_job_record
 from covey.core.locks import resource_lock
 from covey.core.state import read_object, write_private_text
 from covey.core.store import directory_store
 from covey.core.text import ZI_RULE, cut, kept_lines, zi_count
-from covey.core.topics import topic_label
+from covey.core.topics import find_topic_by_number, topic_file, topic_label
 
 KINDS = ("milestone", "thread", "note")
 ASK_ORIGIN = "project_ask"
@@ -810,7 +810,7 @@ def ask_question(raw, index) -> dict:
     made = {"id": qid, "question": words}
     if _words(raw.get("kind"), 40):
         made["kind"] = _words(raw.get("kind"), 40)
-    for name, limit in (("header", 40), ("context", 300)):
+    for name, limit in (("header", 40), ("context", 300), ("background", 300), ("evidence", 300), ("cost", 200)):
         if _words(raw.get(name)):
             made[name] = _words(raw.get(name), limit)
     if raw.get("multiple") is True:
@@ -828,6 +828,103 @@ def ask_question(raw, index) -> dict:
     if options:
         made["options"] = options
     return made
+
+
+_ASK_TOPIC_NUM_RE = re.compile(r"(?<![A-Za-z0-9_])T[1-9]\d{0,5}(?![A-Za-z0-9_])")
+
+
+def _allowed_source_topics(state: Path, record: dict) -> set[str]:
+    """Member topics belonging to ``record`` (and, for a steward, all coordinated sub-projects' leads and members)."""
+    allowed = {tid for tid in (record.get("threads") or ()) if isinstance(tid, str) and tid}
+    if "coordinating" in record:
+        for sub_pid in record.get("coordinating") or ():
+            if not isinstance(sub_pid, str) or not sub_pid:
+                continue
+            sub = projects.read_record(state, sub_pid)
+            if not sub:
+                continue
+            sub_lead = str(sub.get("lead_topic_id") or "")
+            if sub_lead:
+                allowed.add(sub_lead)
+            allowed.update(tid for tid in (sub.get("threads") or ()) if isinstance(tid, str) and tid)
+    return allowed
+
+
+def _resolve_ask_sources(env, record: dict, raw_sources, lead_topic: str) -> list[str]:
+    """Validate and resolve explicit ``source_topics`` passed to ``project_ask`` into deduplicated topic ids.
+    Steward records (``is_steward`` / ``coordinating``) may reference topics across their coordinated sub-projects."""
+    if raw_sources is None:
+        return []
+    if not isinstance(raw_sources, list):
+        raise ValueError("source_topics 要是话题 T 号或 topic_id 列表")
+    state = Path(env.state_dir)
+    chat = str(record.get("chat_id") or env.chat() or "")
+    is_steward = "coordinating" in record
+    allowed = _allowed_source_topics(state, record)
+    resolved: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_sources:
+        if not isinstance(raw, str) or not raw.strip():
+            raise ValueError("source_topics 里的每一项都要是非空的话题 T 号或 topic_id")
+        ref = raw.strip()
+        num_match = re.fullmatch(r"[Tt]?(\d{1,6})", ref)
+        if num_match:
+            num = int(num_match.group(1))
+            tid = butler_topics.numbered_topic(state, chat, num) if chat else ""
+            if not tid:
+                found = find_topic_by_number(state, num)
+                if found and (is_steward or not chat or str(found.get("chat_id") or "") == chat or found["topic_id"] in allowed):
+                    tid = str(found["topic_id"])
+            if not tid:
+                raise ValueError(f"source_topics 找不到话题 {ref}")
+        else:
+            if "/" in ref or "\\" in ref or ref.startswith("."):
+                raise ValueError(f"source_topics 找不到话题 {ref}")
+            meta = read_object(topic_file(state, ref))
+            if not meta or (not is_steward and chat and str(meta.get("chat_id") or "") != chat and ref not in allowed):
+                raise ValueError(f"source_topics 找不到话题 {ref}")
+            tid = ref
+        if tid == lead_topic:
+            raise ValueError("source_topics 请填写成员话题 T 号，不要填写负责人自己的话题")
+        if tid not in seen:
+            seen.add(tid)
+            resolved.append(tid)
+    return resolved
+
+
+def _turn_woken_topics(state: Path, pid: str, job_key_str: str, job: dict, lead_topic: str) -> list[str]:
+    """Member topic ids that woke this lead turn (from taken inbox receipts and handoff_ref), deduplicated in order."""
+    found: list[str] = []
+    seen: set[str] = set()
+    for item in project_lead.taken_receipts(state, pid, job_key_str):
+        tid = str(item.get("thread") or "").strip() if isinstance(item, dict) else ""
+        if tid and tid != lead_topic and tid not in seen:
+            seen.add(tid)
+            found.append(tid)
+    href = job.get("handoff_ref")
+    frm = str(href.get("from_room") or "") if isinstance(href, dict) else ""
+    if frm.startswith("topic:"):
+        tid = frm[6:].strip()
+        if tid and tid != lead_topic and tid not in seen:
+            seen.add(tid)
+            found.append(tid)
+    return found
+
+
+def _has_explicit_topic_ref(asked: list[dict], summary: str) -> bool:
+    """Whether ``summary`` or any question in ``asked`` already names a T-number or deploy/approval topics."""
+    if summary and _ASK_TOPIC_NUM_RE.search(summary):
+        return True
+    for q in asked:
+        for scope_key in ("deploy", "approval"):
+            scope = q.get(scope_key)
+            if isinstance(scope, dict) and any(isinstance(t, str) and t.strip() for t in (scope.get("topics") or ())):
+                return True
+        for field in ("question", "context", "background", "evidence", "cost"):
+            val = q.get(field)
+            if isinstance(val, str) and _ASK_TOPIC_NUM_RE.search(val):
+                return True
+    return False
 
 
 def pending_asks(state_dir, topic) -> list:
@@ -862,9 +959,16 @@ def project_ask(env, request):
         raise ValueError("这几题的 id 有重复")
     state = Path(env.state_dir)
     job = find_job_record(state, request.job_key) or {}
-    older = pending_asks(state, str(job.get("topic_id") or ""))
+    lead_topic = str(job.get("topic_id") or "")
+    older = pending_asks(state, lead_topic)
     path = checkpoint_file(state, request.job_key)
-    summary = _words(request.args.get("summary"), 200)
+    summary = _words(request.args.get("summary"), CARD_SUMMARY_CHARS)
+    resolved_sources = _resolve_ask_sources(env, record, request.args.get("source_topics"), lead_topic)
+    woken_topics = _turn_woken_topics(state, pid, request.job_key, job, lead_topic)
+    auto_linked = False
+    if not resolved_sources and not _has_explicit_topic_ref(asked, summary) and len(woken_topics) == 1:
+        resolved_sources = [woken_topics[0]]
+        auto_linked = True
     with resource_lock("checkpoint", path):
         cp = read_checkpoint(path)
         current = [q for q in cp.get("questions") or () if isinstance(q, dict)] if cp.get("origin") == ASK_ORIGIN else []
@@ -873,13 +977,26 @@ def project_ask(env, request):
             ids = "、".join(q["id"] for q in merged(older, current))
             raise ValueError(f"连同还没答的（{ids}）一共 {len(questions)} 题，超过 {ASK_MAX} 题：先精简，"
                              "或用同一个 id 改写旧题；主人已在别处定了、或已经过时的旧卡，先用 project_ask_close 收掉")
-        question = summary or (cp.get("question") if current else "") or questions[0]["question"]
+        kept_summary = summary or (str(cp.get("summary") or "").strip() if current else "")
+        prior_sources = [s for s in (cp.get("source_topics") or ()) if isinstance(s, str) and s.strip()] if current else []
+        merged_sources = list(dict.fromkeys([*prior_sources, *resolved_sources]))
+        question = kept_summary or (cp.get("question") if current else "") or questions[0]["question"]
         cp.update(requires_user=True, origin=ASK_ORIGIN, questions=questions, question=question)
+        if kept_summary:
+            cp["summary"] = kept_summary
+        if merged_sources:
+            cp["source_topics"] = merged_sources
+        if auto_linked and not prior_sources:
+            cp["source_topics_auto"] = True
+        elif resolved_sources and not auto_linked:
+            cp.pop("source_topics_auto", None)
         write_private_text(path, json.dumps(cp, ensure_ascii=False))
     acted(env, pid, request, "ask")
     kept = [q["id"] for q in older if q["id"] in {question["id"] for question in questions}]
+    auto_note = f"；已自动关联唯一触发来源 {topic_label(state, resolved_sources[0]) or resolved_sources[0][:8]}" if auto_linked else ""
     return reply(True, f"已记下 {len(questions)} 题，这一轮结束时 Bridge 发问题卡给主人（任何汇报风格都发，进“等你”）"
                  + (f"；还没答的 {'、'.join(kept)} 并进了这张卡，旧卡会收起" if kept else "")
+                 + auto_note
                  + "。不用在回复里再问一遍；主人答了会接着叫你。", questions=[q["id"] for q in questions])
 
 

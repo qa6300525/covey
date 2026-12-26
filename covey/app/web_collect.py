@@ -4,6 +4,7 @@ the page is sent. Reading only: it sends nothing and holds no lock (rule 1, AGEN
 from __future__ import annotations
 
 import bisect
+import collections
 import copy
 import logging
 import hashlib
@@ -43,6 +44,9 @@ TOPIC_DAYS = 30  # A full look takes the topics with a job written within this m
 REBUILD_SECONDS = 1800.0
 FOLDER_SECONDS = 60.0  # A folder the pass reads whole (Collector.folder) is listed again at least this often, changed or not.
 MENU_SECONDS = 60.0  # How long the model menu a topic's ``config`` reads is kept (Collector.menu).
+# Settled question cards whose source topics are kept (Shared.question_refs), and how long before they are looked for again.
+QUESTION_REFS_KEPT, QUESTION_REFS_SECONDS = 8192, 1800.0
+SETTLED_QUESTIONS = frozenset({"answered", "cancelled", "superseded"})
 COLLAB_SECONDS = 30.0
 SETTLE_SECONDS = 2.0
 META_KEPT = 512
@@ -140,6 +144,7 @@ class Shared:
         self.firsts = {}  # member topic id -> (web_pairing.first_came, monotonic time) once it has run (``Collector.first_came``).
         self.labels = {}  # topic id -> (its topic.json's stamp, board_read.topic_label) (``Collector.label_of``).
         self.receipt_files = {}  # path of a project's receipt -> (its stamp, its record) (``Collector.inbox_of``).
+        self.question_refs = {}  # question token -> (its revision, monotonic time, web_pairing.source_refs) (Collector.question_sources).
         self.room = web_room.Room()  # Shared incremental opened/relays index across push, pass, touch and stuck restarts.
 
     def next_seq(self) -> int:
@@ -195,6 +200,7 @@ class Collector:
         self.left = set()  # The topics the last look left out because their read is stuck.
         self.at, self.thread = "", None  # The topic being built now, and the thread that looks.
         self.doing = ""  # What the look is at, for the log line of one left behind (WebSync.loop): indexes, board, topic, projects...
+        self.spent, self.spent_at = collections.Counter(), time.monotonic()  # Seconds of this look by what it was at (``mark``).
         self.retired = False  # Left behind (WebSync.start_over_pass): a pass it ends late changes nothing the new one keeps.
         self.hot = set()  # The topics the last quick look found running, asking or waiting for 开始.
         # The full pass under way: the topics still to look at, and whether the last step ended it.
@@ -260,14 +266,25 @@ class Collector:
             self.shared.dirty.add(str(topic))
 
     def mark(self, doing) -> None:
-        """Progress: the look is at ``doing`` now (WebSync.loop's stuck check reads ``moved``, its log line ``doing``)."""
-        self.doing, self.moved = doing, time.monotonic()
+        """Progress: the look is at ``doing`` now (WebSync.loop's stuck check reads ``moved``, its log line ``doing``). The time
+        since the last mark goes to what it was at until now (``spent``, all topics as one: the line a minute of ``Pace``)."""
+        now = time.monotonic()
+        if self.doing:
+            self.spent["topics" if self.doing.startswith("topic ") else self.doing] += now - self.spent_at
+        self.doing, self.moved, self.spent_at = doing, now, now
+
+    def phases(self) -> dict:
+        """{what this look was at: seconds} until now (``mark``); told once, so a step that began no look adds none again."""
+        self.mark(self.doing)
+        spent, self.spent = self.spent, collections.Counter()
+        return dict(spent)
 
     def look_begins(self, chat, now) -> Path:
         """What every look reads first: who said each hand-on, the private chat's room, the collaborations. The state directory."""
         state = Path(self.env.state_dir)
         self.thread = threading.current_thread()
         self.now = now
+        self.doing, self.spent = "", collections.Counter()
         self.mark("room and collaborations")
         if self.origins is None or self.origins.chat != str(chat):
             self.origins = web_said.Origins(state, chat)
@@ -302,7 +319,9 @@ class Collector:
         a topic not acted on): one that only waits whose ``hot_inputs`` are those of its last build, not HOT_REBUILD_SECONDS old,
         is that build again, its seq and its items (a read older than what the page has of it is never sent after it: fresh_items)."""
         seq = self.shared.next_seq()
-        self.doing = f"topic {topic[:12]}"
+        moved = self.moved
+        self.mark(f"topic {topic[:12]}")
+        self.moved = moved  # Begun, not built: no progress yet.
         records = sorted(topic_job_records(state, topic, chat_id=chat), key=board_read.job_number)
         self.at = topic
         inputs = self.inputs(state, chat, topic, records) if sent is not None else None
@@ -1172,16 +1191,49 @@ class Collector:
                 out.append(web_sync.item("turn", f"subagent:{tid}:{idx}", st_item))
         if not butler:
             out += [web_sync.item("turn", f"{topic}:collab-{cid}", turn) for cid, turn in self.helper_rows(topic, turns, body["last_seq"])]
+        sources = self.question_sources(state, topic, body["project_key"], questions, records)
         for row in questions:
-            made = web_pairing.question(row, topic, count, body["project_key"], number, records, questions)
+            made = web_pairing.question_body(row, topic, count, body["project_key"], number, records, questions, state=state)
             if made:
+                made.update(web_pairing.source_fields(row, sources(row), state))
                 out.append(web_sync.item("question", row.get("token"), made))
         for track_records, track_questions in reads.values():
             for row in track_questions:
-                made = web_pairing.question(row, topic, count, body["project_key"], number, track_records, track_questions)
+                made = web_pairing.question(row, topic, count, body["project_key"], number, track_records, track_questions, state=state)
                 if made:
                     out.append(web_sync.item("question", row.get("token"), made))
         return out
+
+    def question_sources(self, state, topic, project, questions, records):
+        """``web_pairing.source_refs`` of a row of ``questions``, the cards ``topic`` asked. What the turns that asked them took from
+        the project's inbox is read for all of them at once, at the first asked: read card by card, a lead with many cards went
+        over its inbox repeatedly. A settled card's refs are kept (``Shared.question_refs``) until the card is written again or
+        QUESTION_REFS_SECONDS, once its turn ended and gives no receipt back (project_lead.gives_back). Titles are still read fresh."""
+        clock, kept, taken = time.monotonic(), {}, None
+        for row in questions:
+            held = self.shared.recall(self.shared.question_refs, row.get("token"))
+            if held is not None and held[0] == row.get("revision") and clock - held[1] < QUESTION_REFS_SECONDS:
+                kept[row.get("token")] = held[2]
+
+        def receipts(state_dir, project_id, key):
+            nonlocal taken
+            if taken is None:
+                turns = [web_pairing.asking_turn(row, records, state) for row in questions if row.get("token") not in kept]
+                taken = project_lead.taken_by_turn(state_dir, project_id, turns)
+            return taken.get(key, [])
+
+        def sources(row):
+            token = row.get("token")
+            if token in kept:
+                return kept[token]
+            refs = web_pairing.source_refs(row, topic, records, project=project, state=state, receipts=receipts)
+            if token and row.get("status") in SETTLED_QUESTIONS and row.get("revision") is not None:
+                turn = web_pairing.asking_job(row, records, state) or {}
+                if turn.get("status") in ENDED and not project_lead.gives_back(turn):
+                    self.shared.keep(self.shared.question_refs, token, (row["revision"], clock, refs), QUESTION_REFS_KEPT)
+            return refs
+
+        return sources
 
     def put_ran_with(self, turns, records, data) -> None:
         """Each answer's ``ran_with`` (data contract v27, web_turns.ran_with) from its task's record: the page writes it under the answer."""
@@ -1736,10 +1788,13 @@ class Collector:
             if job is not None:
                 self.mark_collab(data, job.get("message_id"))
             out.append((at, data, job))
+        begun = None  # job key -> its record, built lazily once: a lead has hundreds of wake-ups and as many records.
         for key, started in wakes.items():  # What a wake-up turn nobody sees started.
             if key in shown or key in running or not started:
                 continue
-            at = next((board_read.started_at(job) for job in records if job_key(job.get("message_id"), job.get("job_id")) == key), 0)
+            if begun is None:
+                begun = {job_key(job.get("message_id"), job.get("job_id")): job for job in reversed(records)}
+            at = board_read.started_at(begun[key]) if key in begun else 0
             words = "、".join((f"T{each['number']} " if each["number"] else "") + each["title"] for each in started)
             out.append((at, {"role": "event", "body": "负责人派出了 " + words, "status": "done", "job_id": "", "started_at": at, "ended_at": at,
                              "artifacts": [], "started_topics": started}, None))
@@ -1968,7 +2023,9 @@ class Collector:
         its folder: memory, meta, library), or with ``force`` (a pass started: True, every one; a set, those projects): a quick look
         every second reads no project's memory."""
         out = []
+        doing = self.doing
         for record in projects.records(state, chat) if records is None else records:
+            self.mark("projects")
             pid = record["id"]
             members = [topic for topic in record.get("threads") or () if isinstance(topic, str)]
             lead = str(record.get("lead_topic_id") or "")
@@ -1978,6 +2035,7 @@ class Collector:
             if kept is not None and kept[0] == basis and not (force is True or (isinstance(force, (set, frozenset)) and str(pid) in force)):
                 out.append(kept[1])
                 continue
+            self.mark("projects memory")
             try:
                 entries = project_memory.entries(state, record)
                 # The read a member topic's turn takes (app/project_context.py memory_view): one without redaction, and a line
@@ -1992,6 +2050,7 @@ class Collector:
                 version = view["version"]
             except (OSError, ValueError):  # the rest of the project is still worth pushing
                 memory, library, version = [], [], ""
+            self.mark("projects progress")
             from covey.core import project_checklist
             checklist_topics = sorted(project_checklist.active_topics(record))
             body = {
@@ -2033,6 +2092,7 @@ class Collector:
             with self.shared.lock:
                 self.shared.project_rows[pid] = (basis, item)
             out.append(item)
+        self.mark(doing)
         return out
 
     def topic_number(self, state, topic) -> int:
