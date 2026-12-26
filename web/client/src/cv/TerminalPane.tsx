@@ -29,14 +29,19 @@ import {
   HEARTBEAT_INTERVAL_MS,
   RECONNECT_DELAYS_MS,
   SPECIAL_KEY_SEQ,
+  beginConnectAttempt,
   clampDrawerHeight,
+  createConnectGuard,
   ctrlCombo,
   diagnoseTerminalError,
+  isCurrentAttempt,
   normalizeCwd,
   parseTerminalTicket,
   planTerminateAction,
   resolveTerminateClose,
   shortCwdName,
+  shouldSwitchWorkspaceOnCwdChange,
+  type ConnectGuard,
   type SpecialKeyName,
   type TerminalConnState,
 } from './terminalLogic';
@@ -96,6 +101,9 @@ const TerminalPane: React.FC<{ capability: TerminalCapability }> = ({ capability
   const terminatingRef = useRef<boolean>(false);
   const sessionIdRef = useRef<string>(ui.sessionId);
   const sessionCwdRef = useRef<string>(ui.sessionCwd || ui.cwd);
+  const connectGuardRef = useRef<ConnectGuard>(createConnectGuard(ui.sessionCwd || ui.cwd));
+  const connectSeqRef = useRef<number>(0);
+  const targetCwdRef = useRef<string>(normalizeCwd(ui.sessionCwd || ui.cwd));
   const stickyCtrlRef = useRef<boolean>(false);
   const mountedRef = useRef<boolean>(true);
 
@@ -163,18 +171,26 @@ const TerminalPane: React.FC<{ capability: TerminalCapability }> = ({ capability
     }
   }, [sendPacket]);
 
+  const closeSocketQuietly = useCallback((ws: WebSocket | null, reason: string) => {
+    if (!ws) return;
+    try {
+      ws.onopen = null;
+      ws.onmessage = null;
+      ws.onerror = null;
+      ws.onclose = null;
+      ws.close(1000, reason);
+    } catch {
+      // Ignore close errors
+    }
+  }, []);
+
   const connect = useCallback(async (opts?: { cwd?: string; attachId?: string; isRetry?: boolean }) => {
     clearTimers();
     manualClosedRef.current = false;
     terminatingRef.current = false;
     setTerminating(false);
     if (wsRef.current) {
-      try {
-        wsRef.current.onclose = null;
-        wsRef.current.close(1000, 'reconnect');
-      } catch {
-        // Ignore close errors
-      }
+      closeSocketQuietly(wsRef.current, 'superseded');
       wsRef.current = null;
     }
 
@@ -189,6 +205,15 @@ const TerminalPane: React.FC<{ capability: TerminalCapability }> = ({ capability
       sessionIdRef.current = '';
       sessionCwdRef.current = '';
     }
+    const seq = beginConnectAttempt(connectGuardRef.current, reqCwd, !reqAttach);
+    connectSeqRef.current = seq;
+    targetCwdRef.current = connectGuardRef.current.targetCwd;
+    const isStale = (): boolean => (
+      !mountedRef.current
+      || connectSeqRef.current !== seq
+      || !isCurrentAttempt(connectGuardRef.current, seq)
+    );
+
     setConnSync(opts?.isRetry ? 'reconnecting' : 'ticket');
     setBanner({
       tone: 'info',
@@ -209,10 +234,10 @@ const TerminalPane: React.FC<{ capability: TerminalCapability }> = ({ capability
         payload,
       },
       undefined,
-      () => !mountedRef.current,
+      isStale,
       10000,
     );
-    if (!mountedRef.current) return;
+    if (isStale()) return;
 
     if (opRes.phase !== 'done') {
       setConnSync('disconnected');
@@ -229,12 +254,14 @@ const TerminalPane: React.FC<{ capability: TerminalCapability }> = ({ capability
       setBanner({ tone: 'err', text: '本机返回的终端票据格式无效，请点击「重连」重试。' });
       return;
     }
+    if (isStale()) return;
 
     setConnSync('connecting');
     let ws: WebSocket;
     try {
       ws = new WebSocket(ticket.ws_url);
     } catch {
+      if (isStale()) return;
       setConnSync('disconnected');
       setBanner({ tone: 'err', text: diagnoseTerminalError(0) });
       return;
@@ -245,7 +272,10 @@ const TerminalPane: React.FC<{ capability: TerminalCapability }> = ({ capability
     let serverErrMsg: string | undefined;
 
     ws.onopen = () => {
-      if (!mountedRef.current || wsRef.current !== ws) return;
+      if (isStale() || wsRef.current !== ws) {
+        closeSocketQuietly(ws, 'stale_open');
+        return;
+      }
       const cols = termRef.current?.cols ?? 80;
       const rows = termRef.current?.rows ?? 24;
       ws.send(JSON.stringify({
@@ -257,8 +287,17 @@ const TerminalPane: React.FC<{ capability: TerminalCapability }> = ({ capability
       }));
     };
 
+    ws.onerror = () => {
+      if (isStale() || wsRef.current !== ws) {
+        closeSocketQuietly(ws, 'stale_error');
+      }
+    };
+
     ws.onmessage = (ev: MessageEvent<string>) => {
-      if (!mountedRef.current || wsRef.current !== ws) return;
+      if (isStale() || wsRef.current !== ws) {
+        closeSocketQuietly(ws, 'stale_message');
+        return;
+      }
       let msg: ServerMsg;
       try {
         msg = JSON.parse(String(ev.data)) as ServerMsg;
@@ -271,13 +310,17 @@ const TerminalPane: React.FC<{ capability: TerminalCapability }> = ({ capability
         setTerminating(false);
         const sid = typeof msg.session_id === 'string' ? msg.session_id : '';
         const readyCwd = typeof msg.cwd === 'string' && msg.cwd ? msg.cwd : reqCwd;
+        const normReady = normalizeCwd(readyCwd);
         sessionIdRef.current = sid;
-        sessionCwdRef.current = readyCwd;
+        sessionCwdRef.current = normReady;
+        targetCwdRef.current = normReady;
+        connectGuardRef.current.sessionCwd = normReady;
+        connectGuardRef.current.targetCwd = normReady;
         updateTerminalRuntime({
           sessionId: sid,
-          sessionCwd: readyCwd,
+          sessionCwd: normReady,
           connState: 'connected',
-          ...(readyCwd ? { cwd: readyCwd } : {}),
+          ...(normReady ? { cwd: normReady } : {}),
         });
         setConn('connected');
         setBanner(null);
@@ -313,6 +356,7 @@ const TerminalPane: React.FC<{ capability: TerminalCapability }> = ({ capability
         manualClosedRef.current = true;
         sessionIdRef.current = '';
         sessionCwdRef.current = '';
+        connectGuardRef.current.sessionCwd = '';
         updateTerminalRuntime({ sessionId: '', sessionCwd: '', connState: 'disconnected' });
         setConn('disconnected');
         if (wasTerminating) {
@@ -325,7 +369,7 @@ const TerminalPane: React.FC<{ capability: TerminalCapability }> = ({ capability
     };
 
     ws.onclose = (ev: CloseEvent) => {
-      if (!mountedRef.current || wsRef.current !== ws) return;
+      if (isStale() || wsRef.current !== ws) return;
       clearTimers();
       wsRef.current = null;
       if (terminatingRef.current) {
@@ -335,6 +379,7 @@ const TerminalPane: React.FC<{ capability: TerminalCapability }> = ({ capability
         sessionIdRef.current = res.nextSessionId;
         if (res.confirmed) {
           sessionCwdRef.current = '';
+          connectGuardRef.current.sessionCwd = '';
           updateTerminalRuntime({ sessionId: '', sessionCwd: '', connState: 'disconnected' });
           setConn('disconnected');
           setBanner({ tone: res.bannerTone, text: res.bannerText });
@@ -362,7 +407,7 @@ const TerminalPane: React.FC<{ capability: TerminalCapability }> = ({ capability
           text: `连接已断开，本机 PTY 在保活期内，${Math.round(delay / 1000)} 秒后自动重连（${attempt + 1}/${RECONNECT_DELAYS_MS.length}）…`,
         });
         reconnectTimerRef.current = window.setTimeout(() => {
-          if (mountedRef.current && !manualClosedRef.current) {
+          if (!isStale() && !manualClosedRef.current) {
             void connect({ attachId: sessionIdRef.current, isRetry: true });
           }
         }, delay);
@@ -371,7 +416,7 @@ const TerminalPane: React.FC<{ capability: TerminalCapability }> = ({ capability
         setBanner({ tone: 'err', text: diagnoseTerminalError(ev.code, serverErrCode, serverErrMsg) });
       }
     };
-  }, [activeCwd, clearTimers, sendPacket, setConnSync, syncResize, ui.topicKey]);
+  }, [activeCwd, clearTimers, closeSocketQuietly, sendPacket, setConnSync, syncResize, ui.topicKey]);
 
   // 初始化 xterm 实例并绑定直连输入
   useEffect(() => {
@@ -431,16 +476,12 @@ const TerminalPane: React.FC<{ capability: TerminalCapability }> = ({ capability
 
     return () => {
       mountedRef.current = false;
+      connectSeqRef.current = beginConnectAttempt(connectGuardRef.current, '', true);
       clearTimers();
       dataSub.dispose();
       ro?.disconnect();
       if (wsRef.current) {
-        try {
-          wsRef.current.onclose = null;
-          wsRef.current.close(1000, 'panel_hidden');
-        } catch {
-          // Ignore close errors
-        }
+        closeSocketQuietly(wsRef.current, 'panel_hidden');
         wsRef.current = null;
       }
       term.dispose();
@@ -506,16 +547,19 @@ const TerminalPane: React.FC<{ capability: TerminalCapability }> = ({ capability
     window.addEventListener('pointerup', onUp);
   };
 
-  // 面板保持打开时若从另一工作区话题切入（ui.sessionId 被清且目标 cwd 变化），立即新建对应目录会话
+  // 面板保持打开时（含票据等待中/握手中/已连接），若从另一工作区话题切入，立即作废旧代际并按新目录新建会话
   useEffect(() => {
-    if (!ui.cwd || ui.sessionId) return;
-    if (sessionCwdRef.current && normalizeCwd(ui.cwd) !== normalizeCwd(sessionCwdRef.current)) {
-      sessionIdRef.current = '';
-      sessionCwdRef.current = '';
-      termRef.current?.reset();
-      void connect({ cwd: ui.cwd, attachId: '' });
+    if (!shouldSwitchWorkspaceOnCwdChange(connectGuardRef.current, ui.cwd, ui.sessionId)) return;
+    sessionIdRef.current = '';
+    sessionCwdRef.current = '';
+    targetCwdRef.current = normalizeCwd(ui.cwd);
+    if (wsRef.current) {
+      closeSocketQuietly(wsRef.current, 'workspace_switch');
+      wsRef.current = null;
     }
-  }, [connect, ui.cwd, ui.sessionId]);
+    termRef.current?.reset();
+    void connect({ cwd: ui.cwd, attachId: '' });
+  }, [closeSocketQuietly, connect, ui.cwd, ui.sessionId]);
 
   const handleTerminate = (): void => {
     if (terminatingRef.current) return;

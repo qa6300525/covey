@@ -2,9 +2,12 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   SPECIAL_KEY_SEQ,
+  beginConnectAttempt,
   clampDrawerHeight,
+  createConnectGuard,
   ctrlCombo,
   diagnoseTerminalError,
+  isCurrentAttempt,
   isTerminalEnabled,
   normalizeCwd,
   parseTerminalTicket,
@@ -12,6 +15,7 @@ import {
   resolveOpenTerminal,
   resolveTerminateClose,
   shortCwdName,
+  shouldSwitchWorkspaceOnCwdChange,
   terminalCapabilityOf,
 } from '../client/src/cv/terminalLogic.ts';
 import { terminalTicketShape } from '../server/modules/workbench/workbench.v4.ts';
@@ -139,6 +143,162 @@ test('断线点结束保留 sessionId 与重连入口，在线点结束待服务
   assert.equal(dropped.confirmed, false);
   assert.equal(dropped.nextSessionId, 'sess-live-1');
   assert.match(dropped.bannerText, /保留/);
+});
+
+test('连接中（票据未返回 / 已握手未 ready / 乱序迟到）跨工作区切换不串台，最终仅指向新目录会话', async () => {
+  // 构造最小异步连接状态机，与 TerminalPane.tsx 共用同一套 ConnectGuard 代际与目录判定函数
+  class FakeWs {
+    constructor(url) {
+      this.url = url;
+      this.closed = false;
+      this.sent = [];
+      this.onopen = null;
+      this.onmessage = null;
+      this.onerror = null;
+      this.onclose = null;
+    }
+    send(data) {
+      this.sent.push(JSON.parse(data));
+    }
+    close() {
+      this.closed = true;
+    }
+  }
+
+  function makeHarness() {
+    const guard = createConnectGuard('/demo/A');
+    const sockets = [];
+    let activeWs = null;
+    let sessionId = '';
+    let sessionCwd = '';
+    const pendingTickets = new Map();
+
+    const closeQuietly = (ws) => {
+      if (!ws) return;
+      ws.onopen = null;
+      ws.onmessage = null;
+      ws.onerror = null;
+      ws.onclose = null;
+      ws.close();
+    };
+
+    const startConnect = (reqCwd) => {
+      if (activeWs) {
+        closeQuietly(activeWs);
+        activeWs = null;
+      }
+      sessionId = '';
+      sessionCwd = '';
+      const seq = beginConnectAttempt(guard, reqCwd, true);
+      let resolveTicket;
+      const ticketPromise = new Promise((r) => { resolveTicket = r; });
+      pendingTickets.set(seq, { cwd: reqCwd, resolve: resolveTicket });
+
+      const run = ticketPromise.then((ticket) => {
+        if (!isCurrentAttempt(guard, seq)) return null;
+        const ws = new FakeWs(ticket.ws_url);
+        sockets.push({ seq, cwd: reqCwd, ws });
+        activeWs = ws;
+        ws.onopen = () => {
+          if (!isCurrentAttempt(guard, seq) || activeWs !== ws) {
+            closeQuietly(ws);
+            return;
+          }
+          ws.send(JSON.stringify({ type: 'auth', ticket: ticket.ticket }));
+        };
+        ws.onmessage = (ev) => {
+          if (!isCurrentAttempt(guard, seq) || activeWs !== ws) {
+            closeQuietly(ws);
+            return;
+          }
+          const msg = JSON.parse(ev.data);
+          if (msg.type === 'ready') {
+            sessionId = msg.session_id;
+            sessionCwd = normalizeCwd(msg.cwd);
+            guard.sessionCwd = sessionCwd;
+            guard.targetCwd = sessionCwd;
+          }
+        };
+        ws.onclose = () => {
+          if (!isCurrentAttempt(guard, seq) || activeWs !== ws) return;
+          activeWs = null;
+        };
+        return ws;
+      });
+      return { seq, run };
+    };
+
+    const switchTopicTo = (nextCwd) => {
+      const uiNext = resolveOpenTerminal({ cwd: guard.targetCwd, topicKey: 'tA', sessionId, sessionCwd }, { cwd: nextCwd, topicKey: 'tB' });
+      assert.equal(shouldSwitchWorkspaceOnCwdChange(guard, uiNext.cwd, uiNext.sessionId), true);
+      return startConnect(uiNext.cwd);
+    };
+
+    return {
+      guard,
+      sockets,
+      pendingTickets,
+      startConnect,
+      switchTopicTo,
+      sendInput: (text) => activeWs?.send(JSON.stringify({ type: 'input', data: text })),
+      state: () => ({ activeWs, sessionId, sessionCwd, seq: guard.seq, targetCwd: guard.targetCwd }),
+    };
+  }
+
+  // 场景 1 & 3：A 票据未返回时切 B，且 A 票据迟于 B 返回 -> 旧票据被丢弃，仅 B 建连并接收输入
+  {
+    const h = makeHarness();
+    const a = h.startConnect('/demo/A');
+    // 此时 sessionCwd 尚未赋值，仅 targetCwd='/demo/A'；切到 B 必须触发新建连接
+    const b = h.switchTopicTo('/demo/B');
+
+    h.pendingTickets.get(b.seq).resolve({ ws_url: 'wss://b.example/ws', ticket: 'tok-B' });
+    const wsB = await b.run;
+    assert.ok(wsB);
+    wsB.onopen();
+    wsB.onmessage({ data: JSON.stringify({ type: 'ready', session_id: 'sess-B', cwd: '/demo/B' }) });
+
+    // A 的迟到票据到达：必须被代际守卫丢弃，绝不新建 WS 或覆盖 B 状态
+    h.pendingTickets.get(a.seq).resolve({ ws_url: 'wss://a.example/ws', ticket: 'tok-A' });
+    const wsA = await a.run;
+    assert.equal(wsA, null);
+    assert.equal(h.sockets.length, 1);
+    h.sendInput('pwd\n');
+    assert.equal(h.state().sessionId, 'sess-B');
+    assert.equal(h.state().sessionCwd, '/demo/B');
+    assert.deepEqual(wsB.sent.at(-1), { type: 'input', data: 'pwd\n' });
+  }
+
+  // 场景 2 & 3：A 已握手发 auth 但未收到 ready 时切 B，随后 A 迟到的 ready/onclose 到来 -> 被忽略且 wsA 已关，最终仅指向 B
+  {
+    const h = makeHarness();
+    const a = h.startConnect('/demo/A');
+    h.pendingTickets.get(a.seq).resolve({ ws_url: 'wss://a.example/ws', ticket: 'tok-A' });
+    const wsA = await a.run;
+    assert.ok(wsA);
+    wsA.onopen();
+    assert.deepEqual(wsA.sent, [{ type: 'auth', ticket: 'tok-A' }]);
+
+    // 尚未收到 A 的 ready 时切到 B：必须立刻关闭 wsA 并开启 B
+    const staleOnMessageA = wsA.onmessage;
+    const b = h.switchTopicTo('/demo/B');
+    assert.equal(wsA.closed, true);
+    assert.equal(wsA.onmessage, null);
+
+    h.pendingTickets.get(b.seq).resolve({ ws_url: 'wss://b.example/ws', ticket: 'tok-B' });
+    const wsB = await b.run;
+    assert.ok(wsB);
+    wsB.onopen();
+    wsB.onmessage({ data: JSON.stringify({ type: 'ready', session_id: 'sess-B', cwd: '/demo/B' }) });
+
+    // 即使 A 旧回调在事件队列里延迟触发，也不得覆盖 B 的 sessionId/cwd/activeWs
+    staleOnMessageA({ data: JSON.stringify({ type: 'ready', session_id: 'sess-A', cwd: '/demo/A' }) });
+    h.sendInput('ls\n');
+    assert.equal(h.state().activeWs, wsB);
+    assert.equal(h.state().sessionId, 'sess-B');
+    assert.equal(h.state().sessionCwd, '/demo/B');
+    assert.deepEqual(wsB.sent.at(-1), { type: 'input', data: 'ls\n' });
+  }
 });
 
 test('服务端 terminalTicketShape 参数校验与 vendor-xterm 独立分块', () => {

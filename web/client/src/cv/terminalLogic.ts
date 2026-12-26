@@ -195,3 +195,39 @@ export function resolveTerminateClose(code: number, currentSessionId: string): T
     bannerText: '未收到本机结束确认（连接已断开），已保留会话标识，请先重连后再结束。',
   };
 }
+
+/** 连接代际与目标目录守卫：防止票据等待中或握手未 ready 时跨目录切换被旧请求/旧连接回写覆盖 */
+export interface ConnectGuard {
+  seq: number;
+  targetCwd: string;
+  sessionCwd: string;
+}
+
+export function createConnectGuard(initialCwd = ''): ConnectGuard {
+  const norm = normalizeCwd(initialCwd);
+  return { seq: 0, targetCwd: norm, sessionCwd: norm };
+}
+
+export function beginConnectAttempt(guard: ConnectGuard, targetCwd: string, clearSessionCwd: boolean): number {
+  guard.seq += 1;
+  guard.targetCwd = normalizeCwd(targetCwd);
+  if (clearSessionCwd) {
+    guard.sessionCwd = '';
+  }
+  return guard.seq;
+}
+
+export function isCurrentAttempt(guard: ConnectGuard, seq: number): boolean {
+  return guard.seq === seq;
+}
+
+export function shouldSwitchWorkspaceOnCwdChange(
+  guard: ConnectGuard,
+  nextUiCwd: string,
+  nextUiSessionId: string,
+): boolean {
+  const nextNorm = normalizeCwd(nextUiCwd);
+  if (!nextNorm || nextUiSessionId) return false;
+  const activeTarget = normalizeCwd(guard.targetCwd || guard.sessionCwd);
+  return Boolean(activeTarget && nextNorm !== activeTarget);
+}
