@@ -555,6 +555,7 @@ python3 -B bin/covey_service.py set --state-dir "$STATE_DIR" \
 | `COVEY_PATROL_UNSEEN_MINUTES` | `core/patrol.py`（`number`） | 360：做完的结果这么多分钟没看算久（1 到 10080） | 否 |
 | `COVEY_PATROL_STALL_MINUTES` | `core/patrol.py`（`number`） | 180：在做的任务记录这么多分钟没变算没动静（1 到 10080） | 否 |
 | `COVEY_PROGRESS_STUCK_MINUTES` | `core/progress.py`（`stuck_seconds`）、`core/longtask.py`（`TaskMonitor`） | 30：在跑的一轮这么多分钟没有任何动静就算“可能卡住了”：任务卡状态行、看板、汇总里这么写，状态行下出「看看」按钮。1 到 1440 | 否 |
+| `COVEY_FIRST_OUTPUT_ALERT_MINUTES` | `core/first_output.py`（`alert_seconds`）、`core/longtask.py`（`TaskMonitor`） | 15：起轮阶段在收到首个输出前静默这么多分钟给出早提醒并记一条结构化诊断日志（不自动停止、不误判已在思考/重试/执行的轮次）。1 到 1440 | 否 |
 | `COVEY_PATROL_FAILS` | `core/patrol.py`（`number`） | 2：同一个话题连着失败几次算（2 到 20） | 否 |
 | `COVEY_PATROL_PROJECT_MINUTES` | `core/patrol.py`（`number`） | 720：专项有事没人动这么多分钟算（1 到 43200） | 否 |
 | `COVEY_PATROL_RELAY_MINUTES` | `core/patrol.py`（`number`） | 10：话题做完这么多分钟后，该回聊天区的结论还没确认发出就记一条 `unrelayed`（1 到 1440；只记，不交给小模型） | 否 |

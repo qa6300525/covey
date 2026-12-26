@@ -66,6 +66,26 @@ STREAM_CUT_MAX_RETRIES = 1
 STREAM_CUT_RETRY_DELAY = 2.0
 STREAM_CUT_RESUMED = "（刚才模型流式连接中途中断，尚未产生写入或命令副作用；请在当前会话接着完成上一条要求并给出完整答复。）"
 AUTH_MSG_RE = re.compile(r"\b401\b|unauthorized|invalid api key|authentication[_ ]?(?:error|failed)", re.I)
+# Deterministic thread/resume rejection (active writer lock conflict, cross-provider thread mismatch, missing rollout):
+# retrying the exact same thread/resume will always fail; the caller must clear/rebuild the session instead.
+RESUME_CONFLICT_RE = re.compile(
+    r"thread-?store conflict|already has an active writer|"
+    r"model.?provider.{0,40}(?:mismatch|does not match|different|conflict)|"
+    r"provider.{0,30}(?:mismatch|conflict)|different provider|"
+    r"thread not found|no rollout found|session not found|conversation not found",
+    re.I,
+)
+# Explicit transient transport drops eligible for retry only when zero side effects and zero 4xx/KEPT/policy/quota.
+TRANSIENT_TRANSPORT_RE = re.compile(
+    r"app server (?:connection closed|write failed)|response timed out|"
+    r"connection (?:reset|refused|closed|aborted|timed out)|broken pipe|unexpected eof|"
+    r"stream (?:closed|disconnected)|eof while|transport error:\s*network error",
+    re.I,
+)
+NON_RETRYABLE_TRANSPORT_RE = re.compile(
+    r"\b40[0-9]\b|\b422\b|bad request|invalid request|invalid_argument|malformed|unsupported",
+    re.I,
+)
 
 # Fast-fail bounds for Codex internal willRetry loops so dead/rate-limited routes cannot hang a turn for 10+ minutes.
 PRE_PROGRESS_MAX_RETRIES = 2
@@ -111,6 +131,48 @@ def can_continue_stream_cut(rpc, status: str, code: str) -> bool:
     return is_magpie_stream_cut(getattr(rpc, "turn_error", None))
 
 
+def is_resume_conflict(text) -> bool:
+    """Whether a Codex open/resume error text indicates a deterministic non-resumable thread conflict."""
+    return bool(RESUME_CONFLICT_RE.search(str(text or "")))
+
+
+def classify_transport_failure(
+    lines,
+    *,
+    stage: str = "open",
+    turn_sent: bool = False,
+    side_effect_seen: bool = False,
+    rpc_message: str = "",
+) -> str:
+    """Classify a Codex RPC/transport error safely without retrying deterministic conflicts, 4xx, KEPT, quota,
+    policy refusals or any turn that already had side effects (AGENTS rule 6)."""
+    parts = [part.strip() for part in (rpc_message, *(lines or ())) if isinstance(part, str) and part.strip()]
+    combined = "\n".join(parts)
+    if not combined:
+        return "transport_error"
+    if is_resume_conflict(combined):
+        return "transport_error"
+    if REGION_RE.search(combined):
+        return "region_blocked"
+    if REFUSED.search(combined):
+        return "policy_refusal"
+    if SPENT.search(combined):
+        return "quota_exhausted"
+    if AUTH_MSG_RE.search(combined):
+        return "authentication_error"
+    if RATE_RE.search(combined):
+        return "rate_limited"
+    if KEPT.search(combined):
+        return "root_failed"
+    if NON_RETRYABLE_TRANSPORT_RE.search(combined):
+        return "transport_error"
+    if side_effect_seen:
+        return "transport_error"
+    if (not turn_sent or stage == "turn") and (TRANSIENT_TRANSPORT_RE.search(combined) or FAULT_MSG_RE.search(combined)):
+        return account_fault(combined) or "server_fault"
+    return "transport_error"
+
+
 def codex_failure_code(error, *, last_retry_code=""):
     """Classify known failures without publishing backend text or request data. A limit (``rate_limited``) and a
     passing server fault (``server_fault``: overloaded, a 500/502/503/504/529, a connection that failed or dropped with
@@ -141,7 +203,9 @@ def codex_failure_code(error, *, last_retry_code=""):
         return "model_unavailable"
     if name in LIMITED or status == 429:
         return "quota_exhausted" if SPENT.search(message) else "rate_limited"
-    if name in FAULTED or (name in CONNECTION and (status is None or status in FAULT_STATUSES)):
+    if name in FAULTED or (name in CONNECTION and (status in (None, 0) or status in FAULT_STATUSES)):
+        if KEPT.search(message):
+            return "root_failed"
         # A gateway's lost sign-in or spent quota said with a 5xx is the account's, not a passing fault (T784).
         return account_fault(message) or "server_fault"
     if name in CONNECTION:

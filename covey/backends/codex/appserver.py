@@ -22,7 +22,9 @@ from covey.backends.codex.turn import (
     STREAM_CUT_RESUMED,
     STREAM_CUT_RETRY_DELAY,
     can_continue_stream_cut,
+    classify_transport_failure,
     close_turn,
+    is_resume_conflict,
     logged_words,
     paused_question_end,
     read_turn,
@@ -248,6 +250,18 @@ def start_turn(rpc, request, ctx, prompt, session_id, *, remote: bool = False, i
         raise failed("identity_mismatch")
 
 
+def _rpc_diag_lines(rpc, exc=None) -> list[str]:
+    lines: list[str] = []
+    rpc_msg = str(getattr(exc, "rpc_message", "") or "").strip() if exc is not None else ""
+    if rpc_msg:
+        lines.append(rpc_msg)
+    if rpc is not None:
+        for line in list(getattr(rpc, "error_lines", ()) or ()) + list(getattr(rpc, "stderr_tail", ()) or ()):
+            if isinstance(line, str) and line.strip() and line not in lines:
+                lines.append(line)
+    return lines
+
+
 def open_thread(rpc, request, state, observe, instructions, remote_files=None):
     """Initialize the app server and start, resume or fork the thread; check its identity."""
     ctx, session_id = request.context, request.session_id
@@ -295,6 +309,8 @@ def run_appserver(request, env, *, remote_files=None):
     paused_turn_id = ""
     legacy_exception = None
     failure_logged = False
+    resume_conflict = False
+    last_rpc_error = None
     try:
         # Bound before anything can fail, so that finally closes the server.
         # Pre-prompt thread initialization is side-effect-free: retry transient cold-start connection hiccups in-turn.
@@ -314,6 +330,11 @@ def run_appserver(request, env, *, remote_files=None):
                 open_thread(rpc, request, state, observe, instructions, remote_files=remote_files)
                 break
             except RpcError as exc:
+                last_rpc_error = exc
+                diag_lines = _rpc_diag_lines(rpc, exc)
+                if session_id and is_resume_conflict("\n".join(diag_lines)):
+                    resume_conflict = True
+                    raise
                 if (exc.code == "identity_mismatch" or type(rpc) is not AppServer
                         or open_attempts >= len(OPEN_DELAYS) or request.inputs.cancel_event.is_set()):
                     raise
@@ -381,7 +402,37 @@ def run_appserver(request, env, *, remote_files=None):
         status, code = "timed_out", "timeout"
         legacy_exception = subprocess.TimeoutExpired("codex app-server", ctx.timeout)
     except RpcError as exc:
-        status, code = "failed", "storage_failed" if state.storage_failed else exc.code
+        last_rpc_error = exc
+        if state.storage_failed:
+            status, code = "failed", "storage_failed"
+        elif exc.code == "transport_error" and not resume_conflict:
+            rpc_msg = str(getattr(exc, "rpc_message", "") or "").strip()
+            proc = getattr(rpc, "process", None) if rpc is not None else None
+            rc = proc.poll() if proc is not None and callable(getattr(proc, "poll", None)) else None
+            # Classify structured JSON-RPC errors or clean exit-code-0 mid-turn drops without breaking non-zero
+            # crash transport_error semantics.
+            if rpc_msg or (turn_sent and rc in (None, 0)):
+                has_control = False
+                if rpc is not None:
+                    with rpc.input_lock:
+                        has_control = bool(
+                            getattr(rpc, "input_ids", None)
+                            or getattr(rpc, "user_requests", None)
+                            or getattr(rpc, "control_error", False)
+                            or getattr(rpc, "pause_for_question", "")
+                        )
+                code = classify_transport_failure(
+                    _rpc_diag_lines(rpc, exc),
+                    stage="turn" if turn_sent else "open",
+                    turn_sent=turn_sent,
+                    side_effect_seen=bool(getattr(rpc, "side_effect_seen", False)) or has_control,
+                    rpc_message=rpc_msg or str(exc),
+                )
+            else:
+                code = exc.code
+            status = "failed"
+        else:
+            status, code = "failed", exc.code
         if code == "identity_mismatch":
             identity = False
     except Exception:
@@ -400,6 +451,13 @@ def run_appserver(request, env, *, remote_files=None):
                     if isinstance(line, str) and line.strip() and line not in stderr_lines:
                         stderr_lines.append(line)
                 data = {"status": status, "code": code, "stage": "turn" if turn_sent else "open", "stderr": stderr_lines}
+                if resume_conflict:
+                    data["resume_conflict"] = True
+                if last_rpc_error is not None:
+                    if getattr(last_rpc_error, "rpc_method", ""):
+                        data["rpc_method"] = last_rpc_error.rpc_method
+                    if type(getattr(last_rpc_error, "rpc_code", None)) is int:
+                        data["rpc_code"] = last_rpc_error.rpc_code
                 proc = getattr(rpc, "process", None)
                 rc = proc.poll() if proc is not None and callable(getattr(proc, "poll", None)) else None
                 if type(rc) is int:
@@ -414,7 +472,7 @@ def run_appserver(request, env, *, remote_files=None):
         status, code = refused
     if legacy_exception is not None and not state.enabled:
         raise legacy_exception
-    untouched = status != "completed" and not turn_sent and code != "identity_mismatch"
+    untouched = status != "completed" and not turn_sent and code != "identity_mismatch" and not resume_conflict
     # trace_finished went out with the controls (close_turn).
     result = state.finish(text, sid, status, code, identity=identity, cleanup=cleanup, protection=protection,
                           cancel_event=cancel, session_untouched=untouched)
@@ -424,4 +482,9 @@ def run_appserver(request, env, *, remote_files=None):
         lines = list(getattr(rpc, "error_lines", None) or ())
         code_of = rpc.process.poll() if getattr(rpc, "process", None) is not None else None
         said = said_of(lines[-1]) if lines else (f"codex app-server {code}，退出码 {code_of}" if type(code_of) is int else "")
-    return dataclasses.replace(result, backend_said=said) if said and result.is_error else result
+    extra = {}
+    if said and result.is_error:
+        extra["backend_said"] = said
+    if resume_conflict and result.is_error:
+        extra["limit"] = {**(result.limit if isinstance(result.limit, dict) else {}), "codex_resume_conflict": True}
+    return dataclasses.replace(result, **extra) if extra else result

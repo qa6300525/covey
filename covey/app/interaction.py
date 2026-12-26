@@ -27,6 +27,7 @@ from covey.core.statuses import ENDED
 from covey.app.card_actions import CardNotice, action_value, form_fields
 from covey.cards.trace_updates import panel_json
 from covey.cards.trace_view import BRIDGE_NOTE, TraceView
+from covey.core import first_output
 from covey.core.metrics import mark_first_output
 from covey.core.trace_store import load_trace
 
@@ -186,8 +187,9 @@ class Interaction:
         self.steering = steering
 
     def structured_harness_event(self, ctx, job, kind, data, rpc, *, from_backend=True):
-        # A note from the Bridge itself is shown like progress but is not the backend's first output.
-        if from_backend and kind in {'answer_snapshot', 'tool', 'progress_note', 'agent_state', 'turn_finished', 'question'}:
+        # A note from the Bridge itself, or an upstream retry progress note, is not the backend's first output.
+        if (from_backend and not first_output.is_retry_note(kind, data)
+                and kind in {'answer_snapshot', 'tool', 'progress_note', 'agent_state', 'turn_finished', 'question'}):
             if mark_first_output(job) and job.execution_started:
                 upsert_job_record(ctx.state_dir, job.message_id, timings=job.timings)
         with job.trace_lock:

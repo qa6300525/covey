@@ -10,12 +10,13 @@ import time
 from pathlib import Path
 
 from covey.core.checkpoint import checkpoint_delivery, checkpoint_steps, clock_steps, read_checkpoint
+from covey.core import first_output
 from covey.core.metrics import run_start
 from covey.core import progress as turn_progress
 from covey.core.turn_words import START_PHASE, UNSET_PHASES
 from covey.core import turn_words
 from covey.core.state import utc_now_iso, write_json
-from covey.core.status_line import (REASONING, THINKING, WAITING_FOR_MODEL, Facts, status_summary,
+from covey.core.status_line import (REASONING, THINKING, WAITING_FOR_MODEL, Facts, first_output_alert, status_summary,
                                              status_text, step_text, trace_progress)
 
 LIVE_STATE_MIN_INTERVAL = 0.2  # Minimum interval (seconds) between non-transition live-state.json writes.
@@ -109,6 +110,9 @@ class TaskMonitor:
         # When the trace's newest step, a command, started while it still runs (core/progress.py running_command): the turn
         # waits for it, which is not being stuck; kept on the record as ``command_since`` for the readers without the trace.
         self.command, self.command_kept = None, False
+        self.model_wait, self.wait_kept = None, False
+        self.first_output_alert_after = first_output.alert_seconds()
+        self.first_output_alert, self._first_output_alert_stage = None, ""
         # The background tasks the turn waits on once its reply is out (core/progress.py background_tasks), described.
         self.background = ()
         self.live_state_path = Path(live_state_path) if live_state_path is not None else None
@@ -317,8 +321,22 @@ class TaskMonitor:
             retry = facts.retry
             retry_changed = retry != self.last_retry
             self.last_retry = dict(retry)
+            alert = first_output_alert(facts)
+            alert_changed = False
+            if alert is not None and alert["stage"] != self._first_output_alert_stage:
+                self._first_output_alert_stage = alert["stage"]
+                self.first_output_alert = {**alert, "alerted_at": int(facts.wall)}
+                alert_changed = True
+                silent_s = int(max(0.0, facts.wall - alert["since"])) if alert.get("since") else int(facts.elapsed)
+                self.log(
+                    f"first_output_silent job=#{getattr(self.job, 'job_id', '')} stage={alert['stage']} "
+                    f"since={alert['since']} silent_s={silent_s} threshold_s={alert['threshold_seconds']} "
+                    f"switchable={str(alert['switchable']).lower()} process_alive={facts.alive} "
+                    f"harness={self.harness_name} model={getattr(self.job, 'model', '')}"
+                )
             step_fields = self.step_fields()
             cmd_fields = self.command_fields()
+            wait_fields = self.wait_fields()
             material = (
                 facts.alive,
                 self.phase,
@@ -330,8 +348,9 @@ class TaskMonitor:
                 facts.device,
                 step_fields,
                 cmd_fields,
+                wait_fields,
             )
-            if changed or retry_changed or material != self._last_persisted_material or now - self.last_persist >= self.persist_interval:
+            if changed or retry_changed or alert_changed or material != self._last_persisted_material or now - self.last_persist >= self.persist_interval:
                 self.last_persist = now
                 self._last_persisted_material = material
                 self.persist(
@@ -346,6 +365,7 @@ class TaskMonitor:
                        if found is not None and found["last_activity_at"] is not None else {}),
                     **step_fields,
                     **cmd_fields,
+                    **wait_fields,
                     **({"estimate_seconds": self.estimate} if self.estimate is not None else {}),
                     **({"device_state": facts.device} if facts.device else {}),
                 )
@@ -353,7 +373,7 @@ class TaskMonitor:
                 self.end_stream()
                 self.long_mode = True
             interval = self.long_interval if self.long_mode else 2
-            if changed or retry_changed or now - self.last_ui >= interval:
+            if changed or retry_changed or alert_changed or now - self.last_ui >= interval:
                 self.last_ui = now
                 self.update(status_text(facts))
                 self.frame += 1
@@ -374,6 +394,20 @@ class TaskMonitor:
             return {}
         self.command_kept = self.command is not None
         return {"command_since": self.command}
+
+    def wait_fields(self):
+        """The record's ``model_wait`` and optional ``first_output_alert``: written while waiting before first output,
+        emptied once (``model_wait: None``) once first output arrives; omitted thereafter."""
+        fields = {}
+        if self.model_wait is not None:
+            self.wait_kept = True
+            fields[first_output.WAIT] = self.model_wait
+        elif self.wait_kept:
+            self.wait_kept = False
+            fields[first_output.WAIT] = None
+        if self.first_output_alert is not None:
+            fields[first_output.ALERT] = self.first_output_alert
+        return fields
 
     def facts(self, now):
         """(Facts, whether the checkpoint changed): the checkpoint, the backend process and the trace at
@@ -405,6 +439,15 @@ class TaskMonitor:
         sub = getattr(trace, "subtask_usage", None)
         if isinstance(sub, dict):
             inputs.extend(level.get("input_tokens") for level in sub.get("levels") or () if isinstance(level, dict))
+        self.model_wait = first_output.wait_of(
+            self.job,
+            output_at=self.output_at,
+            reasoning_at=self.reasoning_at,
+            requested_at=self.requested_at,
+            starting=self.starting,
+            now=wall,
+            command_since=self.command,
+        )
         return Facts(
             input_tokens=sum(n for n in inputs if type(n) is int and n > 0),
             elapsed=elapsed, quiet=quiet, alive=alive, finished=alive is False and returncode == 0,
@@ -418,6 +461,7 @@ class TaskMonitor:
             retry=retry, epoch=time.time(), long_mode=self.long_mode or elapsed >= self.long_after,
             frame=self.frame, steps=steps, step_doing=step_doing, device=device, progress=found,
             stuck_after=self.stuck_after, background=self.background,
+            model_wait=self.model_wait, first_output_alert_after=self.first_output_alert_after,
         ), changed
 
     def progress(self, wall, quiet, elapsed, waiting, alive=None):

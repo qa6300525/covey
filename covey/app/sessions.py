@@ -14,6 +14,7 @@ unreadable or lost mark means the rules must travel in the message.
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import hashlib
 import json
@@ -88,6 +89,35 @@ def mark_system_rules(ctx, backend: str, sid: str, rules_text: str = "") -> None
         write_json(path, {**saved, "rules_text": rules_text})
 
 
+def session_model_path(session_path: Path) -> Path:
+    """Sidecar file recording which model created/owns the session stored in ``session_path``."""
+    path = Path(session_path)
+    return path.with_name(path.name + ".model")
+
+
+def write_session_model(session_path: Path, session_id: str, model: str) -> None:
+    """Record ``model`` as the owner of ``session_id`` next to ``session_path`` (best-effort)."""
+    if not session_id or not model:
+        return
+    try:
+        write_json(session_model_path(session_path), {"session_id": str(session_id), "model": str(model)})
+    except OSError:
+        pass
+
+
+def read_session_model(session_path: Path, session_id: str | None) -> str:
+    """Return the model recorded for ``session_id`` beside ``session_path``, or '' when unknown/mismatched."""
+    if not session_id:
+        return ""
+    try:
+        data = json.loads(session_model_path(session_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return ""
+    if isinstance(data, dict) and data.get("session_id") == session_id:
+        return str(data.get("model") or "")
+    return ""
+
+
 class Sessions:
     """- ``harness``: whose session pattern and name the pointers use.
     - ``runtime``: the process-wide session lock and the log."""
@@ -141,6 +171,7 @@ class Sessions:
             if not compare_and_set_session(ctx.session_path, self.harness.spec.session_pattern,
                                            revision, old_session_id, new_session_id):
                 return
+            write_session_model(ctx.session_path, new_session_id, str(ctx.model or ""))
             self.runtime.log(f"recorded {self.harness.spec.name} session {new_session_id}")
         self.append_session_index(ctx, new_session_id)
 
@@ -214,7 +245,9 @@ class Sessions:
             if not finish_native_session(ctx, self.harness.spec.name, sid, job.bridge_run_id, True):
                 return False
             if sid != old_sid:
-                self.record_session_from_worker(ctx, old_sid, sid, revision)
+                job_model = str(getattr(job, "model", "") or "")
+                record_ctx = dataclasses.replace(ctx, model=job_model) if job_model and job_model != ctx.model else ctx
+                self.record_session_from_worker(record_ctx, old_sid, sid, revision)
         except Exception as exc:  # noqa: BLE001 - the caller blocks the session instead
             self.runtime.log(f"{self.harness.spec.name} session not kept: {type(exc).__name__}")
             return False

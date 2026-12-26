@@ -24,7 +24,7 @@ from pathlib import Path
 from covey.app import auto_retry
 from covey.app.card_actions import action_value
 from covey.app.card_lanes import after_ack
-from covey.core import failure
+from covey.core import failure, first_output
 from covey.core import progress as turn_progress
 from covey.core import switches
 from covey.core.checkpoint import read_checkpoint
@@ -165,6 +165,9 @@ def summary(state_dir, record, *, bridge_release, generation="-") -> str:
                      + (f"（用时 {took_text(took)}）" if took is not None else ""))
     step = last_done_step(snapshot)
     lines.append("最近成功的一步：" + (step or "没有记下"))
+    wait_line = first_output.diagnostic_line(record)
+    if wait_line:
+        lines.append(wait_line)
     point = read_checkpoint(Path(record["checkpoint_path"])) if record.get("checkpoint_path") else {}
     if point.get("phase") or point.get("completed"):
         done = point.get("completed") if isinstance(point.get("completed"), list) else []

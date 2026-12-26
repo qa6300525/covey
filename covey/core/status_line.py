@@ -8,7 +8,7 @@ from typing import NamedTuple
 from covey.core.checkpoint import current_step, step_words
 from covey.core.metrics import clock_text, duration, step_age, took_text
 from covey.core.text import safe_text, step_event, step_label
-from covey.core import turn_words
+from covey.core import first_output, turn_words
 from covey.core.progress import BACKGROUND_CHARS, activity_line, ago_words, background_words, command_words, eta_words, stuck_words, usual_words
 from covey.core.trace import BRIDGE_NOTE
 from covey.core.turn_words import RUNNING, STUCK, UNSET_PHASES
@@ -137,13 +137,34 @@ class Facts(NamedTuple):
     # '' for one without; the line under 现在： says what the turn still waits for.
     background: tuple = ()
     input_tokens: int = 0
+    model_wait: dict | None = None
+    first_output_alert_after: int | None = None
+
+
+def first_output_alert(facts):
+    """Pre-first-output early-warning payload when silent past the alert threshold, else None."""
+    return first_output.early_alert(
+        facts.model_wait,
+        elapsed=facts.elapsed,
+        now=facts.wall,
+        alert_after=facts.first_output_alert_after,
+        finished=facts.finished,
+        waiting=facts.waiting,
+        native_question_active=facts.native_question_active,
+        has_command=waits_for_command(facts),
+        retry=facts.retry,
+    )
 
 
 def quiet_note(facts):
     """The line under a turn quiet for long: it may be stuck (core/progress.py maybe_stuck, with the 看看 button on its
-    card), else, from LONG_QUIET, that it may be waiting for something; '' otherwise."""
+    card), else a pre-first-output silent-hang early warning (core/first_output.py), else, from LONG_QUIET, that it
+    may be waiting for something; '' otherwise."""
     if facts.progress is not None and facts.progress.get("maybe_stuck"):
         return stuck_words(facts.stuck_after)
+    alert = first_output_alert(facts)
+    if alert is not None:
+        return first_output.alert_words(alert)
     if facts.quiet >= LONG_QUIET and not waits_for_command(facts):
         return "较长时间没有新进展，可能正在等待外部任务；尚不能据此判定失败。"
     return ""
@@ -292,7 +313,8 @@ def _summary(facts):
 def status_text(facts):
     """The status line a tick writes to the card (TaskMonitor.update): the summary, or, for a short task
     without a trace, its last checkpoint event or a moving ellipsis."""
-    if (usage_warning(facts) or facts.retry or facts.long_mode or facts.waiting or facts.traced
+    if (usage_warning(facts) or first_output_alert(facts) or facts.retry or facts.long_mode or facts.waiting
+            or facts.traced
             or (facts.device and (turn_words.device_status(facts.device) or turn_words.device_over(facts.device)))):
         return status_summary(facts)
     if facts.last_event != "尚无阶段进展":

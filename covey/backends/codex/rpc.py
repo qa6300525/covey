@@ -22,6 +22,12 @@ from covey.core.ttft import codex_marker
 class RpcError(ReplyError):
     """A failed exchange with the app server, or a failure the turn ends with (``code``)."""
 
+    def __init__(self, message, code="transport_error", *, rpc_code=None, rpc_message="", rpc_method=""):
+        super().__init__(message, code)
+        self.rpc_code = rpc_code
+        self.rpc_message = str(rpc_message or "")
+        self.rpc_method = str(rpc_method or "")
+
 
 def failed(code):
     """The RpcError that ends the turn with ``code``, worded as Codex's failure text."""
@@ -147,7 +153,19 @@ class AppServer:
             except queue.Empty as exc:
                 raise RpcError(f"{method} response timed out; delivery is unknown") from exc
             if "error" in row:
-                raise RpcError("Codex RPC 请求失败")
+                err = row.get("error")
+                err_code = err.get("code") if isinstance(err, dict) else None
+                raw_msg = err.get("message") if isinstance(err, dict) else err
+                redacted_msg = " ".join(redact(str(raw_msg or "")).split())[:ERROR_CHARS]
+                if redacted_msg:
+                    code_part = f" ({err_code})" if err_code is not None else ""
+                    self.error_lines.append(f"{method} RPC error{code_part}: {redacted_msg}"[:ERROR_CHARS])
+                raise RpcError(
+                    f"Codex RPC 请求失败（{method}）" + (f": {redacted_msg}" if redacted_msg else ""),
+                    rpc_code=err_code,
+                    rpc_message=redacted_msg,
+                    rpc_method=method,
+                )
             return row.get("result", {})
         finally:
             with self.lock:

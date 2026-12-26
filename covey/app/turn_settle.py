@@ -131,7 +131,9 @@ def _authorize_public_reply(turn, result, ctx, job, outcome, reply, *, sessions,
             if not protected:
                 observe_verified_reply(ctx, job, candidate.backend, None)
                 raise ValueError("原生会话保护未确认")
-            sessions.record_session_from_worker(ctx, session_id, new_session_id, revision)
+            job_model = str(getattr(job, "model", "") or "")
+            record_ctx = replace(ctx, model=job_model) if job_model and job_model != ctx.model else ctx
+            sessions.record_session_from_worker(record_ctx, session_id, new_session_id, revision)
         elif keep:
             if sessions.keep_session_from_worker(ctx, job, session_id, new_session_id, revision) is True:
                 turn.session_kept = True
@@ -182,7 +184,9 @@ def _finalize_without_public_reply(turn, result, ctx, job, reply, claimed_roots,
         raise ValueError("原生会话保护未确认")
     turn.session_finalized = True
     if turn.allow_resume and protected:
-        sessions.record_session_from_worker(ctx, session_id, new_session_id, revision)
+        job_model = str(getattr(job, "model", "") or "")
+        record_ctx = replace(ctx, model=job_model) if job_model and job_model != ctx.model else ctx
+        sessions.record_session_from_worker(record_ctx, session_id, new_session_id, revision)
 
 
 def _settle_status(turn, result, job, outcome, reply, is_error):

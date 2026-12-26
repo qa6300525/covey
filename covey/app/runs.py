@@ -21,6 +21,7 @@ from pathlib import Path
 from covey.app import (collab_channel, device_files, knowledge_turn, memory_turn, owner_send, project_context, repo_peers,
                        session_recovery, subagent_recovery, tool_limits, workspace_gists)
 from covey.core.statuses import ENDED
+from covey.app.sessions import read_session_model
 from covey.app.leftovers import stop_task_leftovers
 from covey.app.butler import butler_turn
 from covey.app.harnesses import filter_listed_fallbacks
@@ -103,7 +104,8 @@ def log_backend_failure(log, job_id, data) -> None:
             return
         facts = " ".join(f"{name}={str(data[name])[:80].replace(' ', '_')}" for name in (
             "status", "code", "stage", "exception", "reason", "errno", "process_exit_code", "exit_code", "write_size",
-            "write_offset", "lost_retries", "bare_400_exhausted") if type(data.get(name)) in (str, int, bool))
+            "write_offset", "lost_retries", "bare_400_exhausted", "resume_conflict", "rpc_method", "rpc_code")
+            if type(data.get(name)) in (str, int, bool))
         log(f"backend failure job=#{job_id} {facts}")
         lines = [cut_middle(line, 480, 120) for line in data.get("stderr") or () if isinstance(line, str)]
         for line in lines:
@@ -803,7 +805,8 @@ class Runs:
         when ``untouched_prev`` and ``_same_session_family`` hold, or cleanly releasing ``session_id`` and rebuilding
         a fresh-session prompt with recent history."""
         prev_model = ctx.model
-        keep_session = bool(session_id) and untouched_prev and self._same_session_family(prev_model, fb_model)
+        owner_model = read_session_model(ctx.session_path, session_id) or prev_model
+        keep_session = bool(session_id) and untouched_prev and self._same_session_family(owner_model, fb_model)
         for claimed in list(job.native_session_claims):
             try:
                 finish_native_session(
@@ -857,6 +860,7 @@ class Runs:
         words = (job.recovery_context or {}).get("submitted_words", job.prompt_text or job.user_text)
         tried = {str(ctx.model or "")}
         failovers = 0
+        resume_rebuilds = 0
         if (
             ctx.model
             and not job.cancel_event.is_set()
@@ -883,6 +887,38 @@ class Runs:
                                           f"模型 {prev_model} 仍在冷却中（{why}），本轮临时改用 {fb_model}")
                     except Exception as exc:
                         logging.getLogger(__name__).warning("cooldown skip card update failed: %s", type(exc).__name__)
+        if (
+            session_id
+            and ctx.model
+            and not job.cancel_event.is_set()
+            and not getattr(job, "interrupted", False)
+        ):
+            owner_model = read_session_model(ctx.session_path, session_id)
+            if owner_model and not self._same_session_family(owner_model, ctx.model):
+                for claimed in list(job.native_session_claims):
+                    try:
+                        finish_native_session(ctx, self.harness.spec.name, claimed, job.bridge_run_id, allow_resume=True)
+                    except (OSError, ValueError):
+                        pass
+                session_id = None
+                job.session_id = None
+                job.session_dropped = True
+                job.session_dropped_untouched = True
+                job.native_session_claims = set()
+                if live is not None:
+                    prev_reuse = getattr(job, "lead_reuse_receipts", False)
+                    job.lead_reuse_receipts = True
+                    try:
+                        prompt, rules, system, attachments = self._prompt(live, job, None)
+                    finally:
+                        job.lead_reuse_receipts = prev_reuse
+                    live.ctx = devices.spawn_extras(live.ctx, job.checkpoint_path)
+                    ctx = live.ctx
+                    system_rules = rules if system else ""
+                self.runtime.log(
+                    f"cross-provider session drop job=#{job.job_id} harness={self.harness.spec.name} "
+                    f"owner={owner_model} current={ctx.model}"
+                )
         while True:
             found = self._backend_refusal(ctx)
             if found:
@@ -915,6 +951,62 @@ class Runs:
                 and getattr(job, "verified_reply", None) is None
                 and not getattr(job, "native_question_deferred", False)
             )
+            is_codex_resume_conflict = (
+                result.is_error
+                and isinstance(getattr(result, "limit", None), dict)
+                and result.limit.get("codex_resume_conflict") is True
+            )
+            if (
+                is_codex_resume_conflict
+                and session_id
+                and resume_rebuilds < 1
+                and zero_progress
+                and not job.cancel_event.is_set()
+                and not getattr(job, "interrupted", False)
+            ):
+                again = self._at_saved_generation(ctx, job)
+                if again is not None:
+                    resume_rebuilds += 1
+                    for claimed in list(job.native_session_claims):
+                        try:
+                            finish_native_session(
+                                ctx, self.harness.spec.name, claimed, job.bridge_run_id, allow_resume=False,
+                            )
+                        except (OSError, ValueError):
+                            pass
+                    session_id = None
+                    job.session_id = None
+                    job.session_dropped = True
+                    job.session_dropped_untouched = False
+                    job.native_session_claims = set()
+                    job.backend_retry = {}
+                    job.verified_reply = None
+                    if not getattr(job, "verified_result_key", "") and not run_began(ctx.state_dir, job_key(job.message_id, job.job_id)):
+                        job.bridge_run_id = str(uuid.uuid4())
+                    if live is not None:
+                        prev_reuse = getattr(job, "lead_reuse_receipts", False)
+                        job.lead_reuse_receipts = True
+                        try:
+                            prompt, rules, system, attachments = self._prompt(live, job, None)
+                        finally:
+                            job.lead_reuse_receipts = prev_reuse
+                        live.ctx = devices.spawn_extras(live.ctx, job.checkpoint_path)
+                        ctx = live.ctx
+                        system_rules = rules if system else ""
+                    self.runtime.log(
+                        f"codex resume conflict rebuild job=#{job.job_id} harness={self.harness.spec.name} "
+                        f"model={ctx.model} generation={again.options[START_GENERATION]}"
+                    )
+                    try:
+                        self._bridge_note(
+                            ctx,
+                            job,
+                            "bridge-resume-conflict-rebuild",
+                            "旧会话当前不可续接（锁冲突或线路变更），已自动新建干净会话继续本轮",
+                        )
+                    except Exception as exc:
+                        logging.getLogger(__name__).warning("resume conflict rebuild note failed: %s", type(exc).__name__)
+                    continue
             can_failover = (
                 result.is_error
                 and fail_code in model_health.FAILOVER_CODES
