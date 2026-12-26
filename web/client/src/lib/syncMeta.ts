@@ -44,6 +44,21 @@ export function getLocalSyncedAt(): string | null {
   return state.localSyncedAt;
 }
 
+export function getSnapshotUpdatedAt(): number {
+  return state.lastFetchedAt;
+}
+
+const SNAP_UPDATED_NOTIFY_MS = 5000;
+
+/** 记下本页成功拉回快照的本机时刻（毫秒，按 5 秒粒度节流通知，避免高频轮询惊动订阅组件） */
+export function setSnapshotUpdatedAt(at: number = Date.now()): void {
+  if (!Number.isFinite(at) || at <= 0) return;
+  if (state.lastFetchedAt === 0 || at - state.lastFetchedAt >= SNAP_UPDATED_NOTIFY_MS) {
+    state = { ...state, lastFetchedAt: at };
+    emit();
+  }
+}
+
 export function setSyncedAt(v: string | null | undefined, localV?: string | null | undefined): void {
   const nextSynced: string | null = v === undefined ? state.syncedAt : v;
   const nextLocal: string | null = localV === undefined ? state.localSyncedAt : localV;
@@ -98,12 +113,45 @@ export function subscribeSyncMeta(fn: () => void): () => void {
   };
 }
 
+const NOOP_UNSUB = (): void => undefined;
+const NOOP_SUB = (): (() => void) => NOOP_UNSUB;
+const NULL_SYNCED = (): null => null;
+const ZERO_UPDATED = (): number => 0;
+
+function subscribeSyncedAtOnly(fn: () => void): () => void {
+  let prev: string | null = state.syncedAt;
+  return subscribeSyncMeta(() => {
+    if (state.syncedAt === prev) return;
+    prev = state.syncedAt;
+    fn();
+  });
+}
+
+function subscribeSnapshotUpdatedAtOnly(fn: () => void): () => void {
+  let prev: number = state.lastFetchedAt;
+  return subscribeSyncMeta(() => {
+    if (state.lastFetchedAt === prev) return;
+    prev = state.lastFetchedAt;
+    fn();
+  });
+}
+
 export function useSyncMeta(): SyncMeta {
   return useSyncExternalStore(subscribeSyncMeta, getSyncMeta, getSyncMeta);
 }
 
-export function useSyncedAt(): string | null {
-  return useSyncExternalStore(subscribeSyncMeta, getSyncedAt, getSyncedAt);
+/** 最后同步时刻（只有 syncedAt 变了才重画；enabled=false 时零订阅，供历史轮次复用） */
+export function useSyncedAt(enabled = true): string | null {
+  return useSyncExternalStore(enabled ? subscribeSyncedAtOnly : NOOP_SUB, enabled ? getSyncedAt : NULL_SYNCED, NULL_SYNCED);
+}
+
+/** 最近一次从线上成功取到快照的本机时刻（毫秒；enabled=false 时零订阅） */
+export function useSnapshotUpdatedAt(enabled = true): number {
+  return useSyncExternalStore(
+    enabled ? subscribeSnapshotUpdatedAtOnly : NOOP_SUB,
+    enabled ? getSnapshotUpdatedAt : ZERO_UPDATED,
+    ZERO_UPDATED,
+  );
 }
 
 const META_KEYS = new Set(['synced_at', 'local_synced_at']);

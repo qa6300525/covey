@@ -56,6 +56,7 @@ import {
   type TurnView,
   type SettingsAsks,
 } from '@shared/api.interface';
+import { normalizeJobId } from '@shared/liveStage';
 import { isProgressNode, isProgressSummary, type ProgressResponse } from '@shared/projectProgress';
 import { usageFromSnapshot } from '@shared/usage';
 import { WorkbenchWakeService } from './workbench.wake.service';
@@ -101,6 +102,7 @@ interface SnapTopicRow {
   started_at: number | null;
   context: Record<string, unknown> | null;
   rdata: Record<string, unknown> | null;
+  r_has_body?: boolean | null;
   gist: unknown;
   progress: unknown;
   latest_status: string | null;
@@ -172,14 +174,14 @@ const SNAP_TOPICS_COLS = sql`t.key, t.number, t.title, t.project_key, t.state, t
   case when jsonb_typeof(t.data->'pinned_at') = 'number' then (t.data->>'pinned_at')::float8 end as pinned_at,
   (t.data->>'archived') = 'true' as c_archived,
   case when jsonb_typeof(t.data->'archived_at') = 'number' then (t.data->>'archived_at')::float8 end as archived_at,
-  t.data->'revisit' as revisit, t.data->'owner_send' as owner_send, t.data->'session' as session, t.data->'subagents' as subagents, t.data->'councils' as councils, t.data->'queued_inputs' as queued_inputs, r.data as rdata`;
+  t.data->'revisit' as revisit, t.data->'owner_send' as owner_send, t.data->'session' as session, t.data->'subagents' as subagents, t.data->'councils' as councils, t.data->'queued_inputs' as queued_inputs, r.data as rdata, r.has_body as r_has_body`;
 
 const SNAP_TOPICS_FROM = sql`from topics t left join lateral (
     select ${SHOWN} as body, role, status, u.key as lkey, u.data->>'job_id' as ljob, u.data->'failure' as failure from turns u where u.topic_key = t.key and ${OWN_TURN}
       order by u.seq desc limit 1
   ) l on not (t.data ? '_latest_preview')
   left join lateral (
-    select data from turns w where w.topic_key = t.key and w.status = 'running' and w.role <> 'owner'
+    select data, coalesce(btrim(body), '') <> '' as has_body from turns w where w.topic_key = t.key and w.status = 'running' and w.role <> 'owner'
       order by w.seq desc limit 1
   ) r on (t.state = '在做' or t.data->>'tone' in ('running', 'stuck'))`;
 
@@ -262,17 +264,44 @@ function sayFiles(v: unknown): SayFile[] {
   });
 }
 
-function runningNow(d: Record<string, unknown>): RunningNow {
+function nonNegFinite(v: unknown): number | null {
+  const n: number | null = typeof v === 'number' && Number.isFinite(v) ? v : null;
+  return n !== null && n >= 0 ? n : null;
+}
+
+export function runningNow(d: Record<string, unknown>, hasBody = false): RunningNow {
   const steps: StepView[] = arr<StepView>(d.steps);
   const plan: PlanItem[] = arr<PlanItem>(d.plan);
   const live: StepView | undefined = [...steps].reverse().find((x: StepView) => x.status === 'running');
+  const jobId: string = normalizeJobId(d.job_id);
+  const firstOut: number | null = nonNegFinite(d.first_output);
+  const lastAt: number | null = nonNegFinite(d.last_activity_at);
+  const totalSteps: number = nonNegFinite(d.total_steps) ?? 0;
+  const hasSteps: boolean = d.has_steps === true || steps.length > 0 || totalSteps > 0;
+  const hasLiveEvents: boolean = Array.isArray(d.live_events) && d.live_events.length > 0;
+  const hasTtft: boolean = (nonNegFinite(d.ttft_ms) ?? 0) > 0;
+  const hasOutput: boolean =
+    d.has_output === true
+    || hasSteps
+    || hasBody
+    || hasLiveEvents
+    || hasTtft
+    || (firstOut !== null && firstOut > 0)
+    || Boolean(d.usage && typeof d.usage === 'object')
+    || typeof d.speed === 'number'
+    || Boolean(d.context && typeof d.context === 'object');
   return {
     step_label: unescapeHtml(str(live?.label)),
     step_kind: str(live?.kind),
     plan_done: plan.filter((x: PlanItem) => x.state === 'done').length,
     plan_total: plan.length,
     plan_doing: str(plan.find((x: PlanItem) => x.state === 'doing')?.title),
-    started_at: typeof d.started_at === 'number' ? d.started_at : null,
+    started_at: nonNegFinite(d.started_at),
+    ...(jobId ? { job_id: jobId } : {}),
+    ...(firstOut !== null && firstOut > 0 ? { first_output: firstOut } : {}),
+    ...(lastAt !== null && lastAt > 0 ? { last_activity_at: lastAt } : {}),
+    ...(hasSteps ? { has_steps: true } : {}),
+    ...(hasOutput ? { has_output: true } : {}),
   };
 }
 
@@ -379,6 +408,8 @@ function handedOf(v: unknown): HandedTarget[] {
 const ROOM_BUTLER = 160;
 const ROOM_LEAD = 60;
 const ROOM_RELAYED = 80;
+/** 房间增量游标回退重叠秒数：防止并发事务提交时按行 _updated_at 推进游标导致边界漏行 */
+export const CURSOR_OVERLAP_S = 60;
 const ROOM_PAGE = 40;
 /** 发到私聊的话题结论：relayed_at 是数的行，按它排 */
 const RELAYED = sql.raw(`jsonb_typeof(u.data->'relayed_at') = 'number'`);
@@ -543,6 +574,10 @@ export class WorkbenchQueryService {
       ended_at: typeof d.ended_at === 'number' ? d.ended_at : null,
       artifacts: artifactsOf(d.artifacts),
       ...(Array.isArray(d.steps) ? { steps: arr<StepView>(d.steps).map((x: StepView) => (typeof x.label === 'string' ? { ...x, label: unescapeHtml(x.label) } : x)) } : {}),
+      ...(typeof d.total_steps === 'number' && Number.isFinite(d.total_steps) && d.total_steps > 0 ? { total_steps: Math.round(d.total_steps) } : {}),
+      ...(typeof d.first_output === 'number' && Number.isFinite(d.first_output) && d.first_output > 0 ? { first_output: d.first_output } : {}),
+      ...(typeof d.last_activity_at === 'number' && Number.isFinite(d.last_activity_at) && d.last_activity_at > 0 ? { last_activity_at: d.last_activity_at } : {}),
+      ...(d.has_steps === true ? { has_steps: true } : {}),
       ...(Array.isArray(d.live_events) ? { live_events: arr<LiveProcessEvent>(d.live_events) } : {}),
       ...(Array.isArray(d.plan) ? { plan: arr<PlanItem>(d.plan) } : {}),
       ...(d.usage && typeof d.usage === 'object' ? { usage: obj(d.usage) } : {}),
@@ -581,7 +616,7 @@ export class WorkbenchQueryService {
       round: num(Number(r.round)),
       started_at: typeof r.started_at === 'number' ? r.started_at : null,
       context: typeof ctx.used === 'number' && typeof ctx.limit === 'number' ? { used: ctx.used, limit: ctx.limit } : null,
-      running: r.rdata ? runningNow(obj(r.rdata)) : null,
+      running: r.rdata ? runningNow(obj(r.rdata), r.r_has_body === true) : null,
       key: r.key,
       number: r.number,
       title: r.title,
@@ -1186,7 +1221,7 @@ export class WorkbenchQueryService {
       }
       return this.db.execute(sql`select * from (select ${cols} from turns u where u.topic_key = ${butler} and ${onNode('u', '')} ${fresh} order by u.seq desc limit ${ROOM_BUTLER}) x`);
     };
-    const [mine, leads, relayed, outRes, collabRes] = await Promise.all([
+    const [mine, leads, relayed, outRes, collabRes, cursorRes] = await Promise.all([
       butlerTurns(),
       scope
         ? this.db.execute(sql`select ${cols} from turns u where u.topic_key = ${scope.lead} and ${onNode('u', '')} and u.role <> 'event' ${fresh}
@@ -1205,9 +1240,10 @@ export class WorkbenchQueryService {
       this.db.execute(sql`select key, data, _updated_at as at from collabs${collabWhere.length ? sql` where ${sql.join(collabWhere, sql` and `)}` : sql``}
           order by updated_at desc limit 40`)
         .catch((e: unknown) => { if (missingTable(e)) return []; throw e; }),
+      this.db.execute(sql`select now() - make_interval(secs => ${CURSOR_OVERLAP_S}) as c`),
     ]);
     const rows: RoomRow[] = [...asRows<RoomRow>(mine), ...asRows<RoomRow>(leads), ...asRows<RoomRow>(relayed)];
-    const { turns, cursor: turnCursor } = this.roomTurns(rows, since);
+    const { turns } = this.roomTurns(rows, since);
     const maxSeqKeys: string[] = [...new Set<string>([
       ...rows.map((r: RoomRow) => r.topic_key),
       ...(scope?.lead ? [scope.lead] : []),
@@ -1222,11 +1258,10 @@ export class WorkbenchQueryService {
         if (r.topic_key && Number.isFinite(n)) topicMaxSeq[r.topic_key] = n;
       }
     }
-    let cursor: string | null = turnCursor;
+    const cursorRow = asRows<{ c: string | Date }>(cursorRes)[0];
+    const cursor: string = new Date(cursorRow?.c ?? (Date.now() - CURSOR_OVERLAP_S * 1000)).toISOString();
     const collabs: CollabView[] = [];
     for (const r of asRows<{ key: string; data: unknown; at: string | Date }>(collabRes)) {
-      const at: string = new Date(r.at).toISOString();
-      if (!cursor || at > cursor) cursor = at;
       const c: CollabView | null = collabOf(r.key, r.data);
       if (c) collabs.push(c);
     }
@@ -1310,7 +1345,7 @@ export class WorkbenchQueryService {
     }
     const outOlder = before === null ? sql`` : sql` and o._created_at < to_timestamp(${before})`;
     const keys: string[] = scope ? scopeKeys(scope) : [];
-    const [rowRes, outRes, collabRes] = await Promise.all([
+    const [rowRes, outRes, collabRes, cursorRes] = await Promise.all([
       take.length
         ? this.db.execute(sql`select u.topic_key, u.key, u.seq, u.role, u.status, u.body, u.data, u._updated_at as at from turns u
             where u.key in (${keyList(take)}) and ${onNode('u', '')}`)
@@ -1325,15 +1360,19 @@ export class WorkbenchQueryService {
         ? this.db.execute(sql`select key, data, _updated_at as at from collabs${scope ? sql` where ${collabIn(keys)}` : sql``} order by updated_at desc limit 40`)
             .catch((e: unknown) => { if (missingTable(e)) return []; throw e; })
         : Promise.resolve([]),
+      before === null
+        ? this.db.execute(sql`select now() - make_interval(secs => ${CURSOR_OVERLAP_S}) as c`)
+        : Promise.resolve([]),
     ]);
     const order = new Map<string, number>(take.map((k: string, i: number) => [k, i]));
     const rows: RoomRow[] = asRows<RoomRow>(rowRes).sort((a: RoomRow, b: RoomRow) => (order.get(a.key) ?? 0) - (order.get(b.key) ?? 0));
-    const { turns, cursor: turnCursor } = this.roomTurns(rows, null);
-    let cursor: string | null = before === null ? turnCursor : null;
+    const { turns } = this.roomTurns(rows, null);
+    const cursorRow = asRows<{ c: string | Date }>(cursorRes)[0];
+    const cursor: string | null = before === null
+      ? new Date(cursorRow?.c ?? (Date.now() - CURSOR_OVERLAP_S * 1000)).toISOString()
+      : null;
     const collabs: CollabView[] = [];
     for (const r of asRows<{ key: string; data: unknown; at: string | Date }>(collabRes)) {
-      const at: string = new Date(r.at).toISOString();
-      if (before === null && (!cursor || at > cursor)) cursor = at;
       const c: CollabView | null = collabOf(r.key, r.data);
       if (c) collabs.push(c);
     }

@@ -36,15 +36,17 @@ from pathlib import Path
 from covey.app import auto_retry
 from covey.app.answers import is_lead_answer
 from covey.cards import facts
-from covey.core import butler_opened, criteria, failure, projects
+from covey.core import butler_opened, criteria, failure, progress as turn_progress, projects
 from covey.core import revisits as revisits_core
 from covey.core.butler import LEAD, LEAD_OFF, traits_of
 from covey.core.checkpoint import artifact_key, artifact_paths, checkpoint_delivery, checkpoint_steps, read_checkpoint, shows_change, upload_ledger
 from covey.core.jobs import find_job_record
 from covey.core.look import WAITS
-from covey.core.metrics import run_seconds, timings_of
+from covey.core.metrics import finite, run_seconds, timings_of
 from covey.core.state import epoch_seconds, read_object
+from covey.core.statuses import RUNNING
 from covey.core.text import COMMAND_TITLES, command_core, command_purpose
+from covey.core.trace import BRIDGE_NOTE, ToolTrace, finish_record_trace, is_system_note
 from covey.core.trace_store import load_trace
 
 STEPS_KEPT = 80
@@ -270,10 +272,45 @@ def artifacts_of(state, record, now=None) -> list:
     return out
 
 
+def _has_open_trace(snapshot: dict) -> bool:
+    """Whether ``snapshot`` (or any nested child trace) still lacks ``ended_at`` or has live steps/agents."""
+    stack = [snapshot]
+    while stack:
+        node = stack.pop()
+        if not isinstance(node, dict):
+            continue
+        if node.get("ended_at") is None:
+            return True
+        steps = node.get("steps")
+        if isinstance(steps, dict) and any(isinstance(s, dict) and s.get("status") == "running" for s in steps.values()):
+            return True
+        agents = node.get("agents")
+        if isinstance(agents, dict) and any(
+            isinstance(a, dict) and a.get("status") in ("running", "pendingInit") for a in agents.values()
+        ):
+            return True
+        children = node.get("children")
+        if isinstance(children, dict):
+            stack.extend(children.values())
+    return False
+
+
+def _closed_snapshot(snapshot: dict, record: dict | None) -> dict:
+    """Close residual running steps/agents in an ended turn's historical trace without touching disk."""
+    if not isinstance(snapshot, dict) or not snapshot:
+        return snapshot if isinstance(snapshot, dict) else {}
+    status = str((record or {}).get("status") or "")
+    if status in RUNNING:
+        return snapshot
+    if not _has_open_trace(snapshot):
+        return snapshot
+    return finish_record_trace(ToolTrace.restore(snapshot), record or {}).snapshot()
+
+
 def ended_figures(state, record) -> dict:
     """``figures`` of the ended turn the job ``record`` made, its trace read from disk; {} when it cannot be read."""
     try:
-        snapshot = load_trace(Path(state), record) or {}
+        snapshot = _closed_snapshot(load_trace(Path(state), record) or {}, record)
         return figures(record, snapshot, False, time.time())
     except (OSError, ValueError, KeyError, TypeError):
         return {}
@@ -327,18 +364,94 @@ def notes_of(record) -> list:
     return out[-NOTES_KEPT:]
 
 
-def extras(state, record, running, now=None, snapshot=None) -> dict:
+_UNSET = object()
+
+
+def live_activity(record, snapshot=None, now=None, *, has_steps: bool | None = None, last_activity_at=_UNSET) -> dict:
+    """Real model-output and execution-activity signals for a running turn.
+
+    Reads the job record's ``timings.first_output``, ``last_activity_at``,
+    ``tool_step_count`` and the trace ``snapshot`` (excluding note-only / system-note
+    entries, never trusting ``snapshot.total`` which includes ``ToolTrace.note``)
+    so the web UI can distinguish genuine pre-first-output waits from active
+    generation or sync lag.
+    """
+    record = record if isinstance(record, dict) else {}
+    snapshot = snapshot if isinstance(snapshot, dict) else {}
+    out: dict = {}
+    raw_first = timings_of(record).get("first_output")
+    first_at = float(raw_first) if finite(raw_first) and float(raw_first) > 0 else None
+    if first_at is not None:
+        out["first_output"] = int(first_at)
+
+    step_found = bool(has_steps) if has_steps is not None else False
+    if not step_found:
+        raw_steps = snapshot.get("steps")
+        has_snapshot_steps = isinstance(raw_steps, dict) and bool(raw_steps)
+        if isinstance(snapshot.get("agents"), dict) and any(
+            isinstance(agent, dict) for agent in snapshot["agents"].values()
+        ):
+            step_found = True
+        elif has_snapshot_steps:
+            step_found = any(
+                isinstance(step, dict)
+                and step.get("status") != "note"
+                and step.get("title") != BRIDGE_NOTE
+                and not is_system_note(step)
+                for step in raw_steps.values()
+            )
+        else:
+            rec_steps = record.get("tool_step_count")
+            if isinstance(rec_steps, int) and not isinstance(rec_steps, bool) and rec_steps > 0:
+                step_found = True
+    if step_found:
+        out["has_steps"] = True
+
+    if last_activity_at is _UNSET:
+        at, _ = turn_progress.record_activity(record)
+        if snapshot:
+            trace_at, _ = turn_progress.newest_activity(snapshot, now)
+            if trace_at is not None and (at is None or trace_at > at):
+                at = trace_at
+    else:
+        at = float(last_activity_at) if finite(last_activity_at) and float(last_activity_at) > 0 else None
+    if first_at is not None and (at is None or first_at > at):
+        at = first_at
+    if at is not None and finite(at) and at > 0:
+        out["last_activity_at"] = int(at)
+    return out
+
+
+def extras(state, record, running, now=None, snapshot=None, *, activity: dict | None = None) -> dict:
     """The optional fields of the turn the job ``record`` made (its trace read from disk, unless the caller has ``snapshot``)."""
     now = time.time() if now is None else now
     try:
         snapshot = load_trace(Path(state), record) or {} if snapshot is None else snapshot
     except (OSError, ValueError, KeyError, TypeError):
         snapshot = {}
+    if not running:
+        try:
+            snapshot = _closed_snapshot(snapshot, record)
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
     out = {}
     try:
         steps, plan = steps_of(snapshot), plan_of(record)
+        rec_steps = record.get("tool_step_count") if isinstance(record, dict) else None
+        rec_count = rec_steps if isinstance(rec_steps, int) and not isinstance(rec_steps, bool) and rec_steps > 0 else 0
+        has_snapshot_steps = isinstance(snapshot.get("steps"), dict) and bool(snapshot["steps"])
         if steps:
             out["steps"] = steps
+        elif running and rec_count > 0 and not has_snapshot_steps:
+            out["total_steps"] = rec_count
+        if running:
+            if activity is not None:
+                out.update(activity)
+                if "steps" in out or "total_steps" in out:
+                    out["has_steps"] = True
+            else:
+                known_steps = True if ("steps" in out or "total_steps" in out) else None
+                out.update(live_activity(record, snapshot, now, has_steps=known_steps))
         if plan and not running and record.get("status") not in WAITS:
             # The turn has ended: a step its checkpoint left ``doing`` was not done, and nothing does it now.
             plan = [{**step, "state": "todo"} if step.get("state") == "doing" else step for step in plan]

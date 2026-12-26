@@ -16,7 +16,8 @@ import { Pill, useTick } from './ui';
 import { isTouchOnly } from './composerText';
 import { ctxLimitOk, fmtDur, fmtTok, fmtWindow, hhmm, turnStats } from './lib';
 import { replyFoldButtonText, replyStats, shouldFoldMobileReply } from './replyFold';
-import { isAnswerBody, resolveTurnLiveProgress, saidLabel, shownText } from './topicText';
+import { isAnswerBody, resolveTurnLiveProgress, resolveTurnLiveRunning, saidLabel, shownText } from './topicText';
+import { useSnapshotUpdatedAt, useSyncedAt } from '@client/src/lib/syncMeta';
 import { Notes, StartedChips } from './turnBits';
 import { STOPPING_WORD } from './opWords';
 import { useTurnOptimisticStopping } from './useStopController';
@@ -300,14 +301,19 @@ const AgentTurnInner: React.FC<{
   const desktop: boolean = useIsDesktop();
   const storeTopic: string = topicKey || turn.topic_key || '';
   const effectiveTopicKey: string = turn.topic_key ?? topicKey ?? liveTopic?.key ?? '';
+  const syncedAt: string | null = useSyncedAt(live);
+  const snapshotUpdatedAt: number = useSnapshotUpdatedAt(live);
   const optimisticStopping: boolean = useTurnOptimisticStopping(effectiveTopicKey, turn.job_id, live);
   const turnStopping: boolean = Boolean(turn.stopping) || (live && optimisticStopping);
   const turnProgress = live && liveTopic ? resolveTurnLiveProgress(turn, liveTopic.progress, turnStopping) : undefined;
+  const turnRunning = live && liveTopic ? resolveTurnLiveRunning(turn, liveTopic.running) : undefined;
   const alignedLiveTopic: SnapshotTopic | undefined = live && liveTopic
-    ? (turnProgress === liveTopic.progress ? liveTopic : { ...liveTopic, progress: turnProgress })
+    ? (turnProgress === liveTopic.progress && (turnRunning ?? null) === (liveTopic.running ?? null)
+      ? liveTopic
+      : { ...liveTopic, progress: turnProgress, running: turnRunning ?? null })
     : liveTopic;
   const livePhaseHint: string = turnProgress?.phase
-    || (turnProgress || !normalizeJobId(liveTopic?.progress?.job_id) ? (liveTopic?.running?.plan_doing ?? '') : '');
+    || (turnRunning?.plan_doing ?? '');
   const replyKey: string = replyExpandKey(turn);
   const [bodyExpanded, setBodyExpanded] = useState<boolean>(() => Boolean(storeTopic && replyKey && expandedReplyStore.isExpanded(storeTopic, replyKey)));
   // 手机端正在流式观看的回复在结束瞬间保持展开，避免 live: true -> false 突然裁切为 320px 触发整屏回弹
@@ -389,6 +395,8 @@ const AgentTurnInner: React.FC<{
           modelName={turn.ran_with?.actual_model || liveTopic?.model_name || liveTopic?.model}
           connectionLost={connectionLost}
           sseMode={sseMode}
+          syncedAt={syncedAt}
+          snapshotUpdatedAt={snapshotUpdatedAt}
           onReconnect={onReconnect}
           onStopAndRetry={onStopAndRetry}
           onStopAndSwitch={onStopAndSwitch}

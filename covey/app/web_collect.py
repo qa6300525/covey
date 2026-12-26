@@ -960,9 +960,54 @@ class Collector:
         found = None if butler else project_of(data)  # projects.topic_project's reading of the same topic.json.
         live = next((record for record in reversed(records) if record.get("status") in LIVE), None)
         _track_live_topic, track_live = self.track_live_job(reads) if reads else ("", None)
+        shown_live = live if live is not None else track_live
+        live_trace = None
+        live_activity = None
+        progress = None
+        if shown_live is not None:
+            try:
+                live_trace = load_trace(state, shown_live)
+            except (OSError, ValueError, KeyError, TypeError):
+                live_trace = None
+            progress_now = now or time.time()
+            # Pass ``live_trace or None`` so a trace read failure / empty trace falls back to record.command_since.
+            progress = turn_progress.progress(
+                shown_live,
+                now=progress_now,
+                history=turn_progress.turn_seconds(records, exclude=live.get("job_id") if live is not None else None),
+                trace=live_trace or None,
+            )
+            live_activity = web_turns.live_activity(
+                shown_live, live_trace, progress_now, last_activity_at=progress.get("last_activity_at"),
+            )
+            if "first_output" in live_activity:
+                progress["first_output"] = live_activity["first_output"]
+            if live_activity.get("has_steps"):
+                progress["has_steps"] = True
+            if progress.get("last_activity_at") is None and "last_activity_at" in live_activity:
+                progress["last_activity_at"] = live_activity["last_activity_at"]
+            live_job_id = shown_live.get("job_id")
+            if type(live_job_id) is int and live_job_id > 0:
+                # Which task the progress is of: a stop asked of one task ends with it, though a queued one takes the topic
+                # over at once and the topic never stops being 在做 (the page keeps its 正在停… to the task it asked).
+                progress["job_id"] = live_job_id
+            if shown_live.get("status") == "cancel_requested":
+                progress["stopping"] = True  # T1130: asked to stop, not stopped yet; the page says 正在停… where it says 在做.
+            ls = web_live.read_live_state(state, shown_live)
+            ls_obj = web_live.live_stage_object(ls, shown_live, state_dir=state)
+            if ls_obj is not None:
+                progress["live_stage"] = ls_obj
+                if ls_obj.get("heartbeat_at") is not None:
+                    progress["heartbeat_at"] = ls_obj["heartbeat_at"]
+                progress["process_alive"] = ls_obj.get("process_alive", True)
+                if ls_obj.get("retry") is not None:
+                    progress["retry"] = ls_obj["retry"]
+                if ls_obj.get("failover") is not None:
+                    progress["failover"] = ls_obj["failover"]
         turns, count = self.turns(
             state, topic, records, latest, word, project, now, questions,
             form=form, butler=butler, tracks=tracks, track_reads=reads, track_live=track_live,
+            live_record=shown_live, live_trace=live_trace, live_activity=live_activity,
         )
         all_records = [*records, *(r for tr, _ in reads.values() for r in tr)] if reads else records
         self.put_ran_with(turns, all_records, data)
@@ -1014,28 +1059,8 @@ class Collector:
         context = next((turn["context"] for turn in reversed(turns) if turn.get("context")), None)
         if context:
             body["context"] = context
-        shown_live = live if live is not None else track_live
-        if shown_live is not None:  # Its running turn's progress (core/progress.py), from the record the task monitor keeps.
-            body["progress"] = turn_progress.progress(shown_live, now=now or time.time(), history=turn_progress.turn_seconds(
-                records, exclude=live.get("job_id") if live is not None else None))
-            live_job_id = shown_live.get("job_id")
-            if type(live_job_id) is int and live_job_id > 0:
-                # Which task the progress is of: a stop asked of one task ends with it, though a queued one takes the topic
-                # over at once and the topic never stops being 在做 (the page keeps its 正在停… to the task it asked).
-                body["progress"]["job_id"] = live_job_id
-            if shown_live.get("status") == "cancel_requested":
-                body["progress"]["stopping"] = True  # T1130: asked to stop, not stopped yet; the page says 正在停… where it says 在做.
-            ls = web_live.read_live_state(state, shown_live)
-            ls_obj = web_live.live_stage_object(ls, shown_live, state_dir=state)
-            if ls_obj is not None:
-                body["progress"]["live_stage"] = ls_obj
-                if ls_obj.get("heartbeat_at") is not None:
-                    body["progress"]["heartbeat_at"] = ls_obj["heartbeat_at"]
-                body["progress"]["process_alive"] = ls_obj.get("process_alive", True)
-                if ls_obj.get("retry") is not None:
-                    body["progress"]["retry"] = ls_obj["retry"]
-                if ls_obj.get("failover") is not None:
-                    body["progress"]["failover"] = ls_obj["failover"]
+        if progress is not None:
+            body["progress"] = progress
         if (butler and butler_on()) or project:  # Data contract v47: 会话体检, how far its session is from a compaction or a new one (app/web_session.py).
             found_session = web_session.health(state, topic, records, butler=butler, model=choice["model"], running=live is not None,
                                                now=now or time.time())
@@ -1398,7 +1423,8 @@ class Collector:
         return rows
 
     def turns(self, state, topic, records, latest, word, project=None, now=0.0, questions=(), form=None, butler=False,
-              tracks=(), track_reads=None, track_live=None) -> tuple:
+              tracks=(), track_reads=None, track_live=None, *,
+              live_record=None, live_trace=None, live_activity=None) -> tuple:
         """([turn data with seq], number of turns in the history) for ``topic``: the newest TURNS_KEPT, and one more for the task that runs
         (its progress notes as the body), waits (for an answer, or for 开始 on the launch card ``form``: ``start_turn``) or ended without an
         answer. The newest EXTRA_TURNS answers of a task also carry its process, plan and figures (core web_turns.py). A project's lead
@@ -1483,11 +1509,17 @@ class Collector:
         if (job is None or job.get("status") not in LIVE) and track_live is not None:
             job = track_live
         if job is not None:
+            same_live = job is live_record
+            reuse_trace = (live_trace or {}) if same_live else None
+            reuse_activity = live_activity if same_live else None
             queued_owners = [t for t in out if t.get("role") == "owner" and t.get("status") == "queued"]
             if queued_owners and job.get("status") != "queued":
                 base_seq = out[0]["seq"] if out else 1
                 normal = [t for t in out if not (t.get("role") == "owner" and t.get("status") == "queued")]
-                live = self.live_turn(state, topic, total + 1, job, wakes, now, butler=butler)
+                live = self.live_turn(
+                    state, topic, total + 1, job, wakes, now,
+                    butler=butler, snapshot=reuse_trace, activity=reuse_activity,
+                )
                 self.mark_collab(live, job.get("message_id"))
                 out = [*normal, live, *queued_owners]
                 for idx, item in enumerate(out):
@@ -1495,7 +1527,10 @@ class Collector:
                 with self.shared.lock:
                     self.shared.live_turn_seq[job_key(job.get("message_id"), job.get("job_id"))] = int(live["seq"])
             else:
-                live = self.live_turn(state, topic, total + 1, job, wakes, now, butler=butler)
+                live = self.live_turn(
+                    state, topic, total + 1, job, wakes, now,
+                    butler=butler, snapshot=reuse_trace, activity=reuse_activity,
+                )
                 out.append(live)
                 self.mark_collab(out[-1], job.get("message_id"))
                 with self.shared.lock:
@@ -1842,11 +1877,12 @@ class Collector:
             if at:
                 turn["relayed_at"] = int(at)
 
-    def live_turn(self, state, topic, seq, job, wakes=None, now=0.0, butler=False) -> dict:
+    def live_turn(self, state, topic, seq, job, wakes=None, now=0.0, butler=False, *,
+                  snapshot=None, activity=None) -> dict:
         notes: list[tuple[float, str]] = []
-        snapshot = None
         try:
-            snapshot = load_trace(state, job) or {}
+            if snapshot is None:
+                snapshot = load_trace(state, job) or {}
             steps = snapshot.get("steps") or {}
             for key in snapshot.get("step_order") or list(steps):
                 step = steps.get(key) or {}
@@ -1866,7 +1902,9 @@ class Collector:
                 "started_at": board_read.started_at(job), "ended_at": 0, "artifacts": []}
         if job.get("status") == "cancel_requested":
             turn["stopping"] = True  # T1130: as the topic's progress ``stopping``.
-        turn.update(web_turns.extras(state, job, job.get("status") in RUNNING, now or time.time(), snapshot))
+        turn.update(web_turns.extras(
+            state, job, job.get("status") in RUNNING, now or time.time(), snapshot, activity=activity,
+        ))
         packed = _pack_live_events(events)
         if packed:
             turn["live_events"] = packed

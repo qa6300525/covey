@@ -30,7 +30,9 @@ import { isTopicSseConnected } from './use-turn-stream';
 import { loadCachedSnapshot, saveCachedSnapshot } from '@client/src/data/snapCache';
 import { dropOptimistic, postOutboxReconciled, putOptimistic, recheckAwaitingOps, shortOpWaitMs, trackOp, waitOutbox, watchAwaitingOps } from '@client/src/cv/sendOp';
 import type { Optimistic } from '@client/src/cv/opTrack';
-import { noteSyncFailure, reconcileSnapshotWithSyncMeta } from '@client/src/lib/syncMeta';
+import { getSnapshotUpdatedAt, noteSyncFailure, reconcileSnapshotWithSyncMeta, setSnapshotUpdatedAt, useSnapshotUpdatedAt } from '@client/src/lib/syncMeta';
+
+export { getSnapshotUpdatedAt as snapshotUpdatedAt, useSnapshotUpdatedAt };
 
 /** 空闲时默认轮询间隔；运行中或刚发完指令/刚交互时立刻走最快档，静置/报错自动退避（有上限） */
 export const POLL_MS = 2500;
@@ -193,6 +195,7 @@ const fetchSnapshotJoined = async ({ signal }: { signal?: AbortSignal } = {}): P
       await fetchSnapshot((peerOnly) => askCounts(asks(peerOnly, Date.now() / 1000)), signal),
     );
     getChannelPollCtrl('snapshot')?.recordFetchAt();
+    if (typeof setSnapshotUpdatedAt === 'function') setSnapshotUpdatedAt();
     saveCachedSnapshot(snap);
     return snap;
   } catch (err) {

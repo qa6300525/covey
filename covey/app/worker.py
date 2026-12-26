@@ -4,8 +4,11 @@ forms, the card's closing state)."""
 from __future__ import annotations
 
 from covey.core.trace import task_trace
+from covey.core.trace_store import save_trace
 from covey.core.turn_words import SEED_NEXT, device_restarted, retry_hint
 
+import contextlib
+import copy
 import datetime as _dt
 import functools
 import json
@@ -586,6 +589,52 @@ def _run_turn(job, ctx, *, harness, runtime, cards, sessions, runs, record_job_s
     return turn, snapshot
 
 
+def finalize_turn_trace(ctx, job, *, stopped: bool = False, log=None, close_updates: bool = False) -> dict | None:
+    """Close ``job.tool_trace`` and persist its final snapshot regardless of whether a Feishu task card exists.
+
+    Cardless turns (project leads, fast butler turns, pure-web turns, silent wake-ups) never reach
+    ``Cards.finalize_trace``; running this on the worker's settlement path keeps the trace on disk closed with
+    ``ended_at`` set and no step stuck in ``running``. Never raises so turn delivery is unaffected.
+    """
+    snapshot = None
+    trace = getattr(job, "tool_trace", None)
+    if trace is not None:
+        try:
+            with job.trace_lock:
+                trace.finish(stopped)
+                snapshot = copy.deepcopy(trace.snapshot())
+                step_count = trace.work_step_count()
+                next_seq = getattr(job, "trace_disk_seq", None)
+                if isinstance(next_seq, int):
+                    job.trace_disk_seq = next_seq + 1
+                    cur_seq = job.trace_disk_seq
+                else:
+                    cur_seq = None
+            key = job_key(job.message_id, job.job_id)
+            disk_lock = getattr(job, "trace_disk_lock", None)
+            with (disk_lock if disk_lock is not None else contextlib.nullcontext()):
+                save_trace(ctx.state_dir, key, snapshot)
+                if getattr(job, "trace_step_count", None) != step_count:
+                    job.trace_step_count = step_count
+                    upsert_job_record(ctx.state_dir, key, tool_step_count=step_count)
+                if cur_seq is not None and isinstance(getattr(job, "trace_disk_written_seq", None), int):
+                    if cur_seq > job.trace_disk_written_seq:
+                        job.trace_disk_written_seq = cur_seq
+                    job.trace_disk_saved_at = time.monotonic()
+        except Exception as exc:  # noqa: BLE001 - trace persistence must never block turn delivery
+            if log is not None:
+                log(f"final trace save failed job=#{job.job_id}: {type(exc).__name__}: {exc}")
+    if close_updates:
+        updates = getattr(job, "trace_card_updates", None)
+        if updates is not None and callable(getattr(updates, "close", None)):
+            try:
+                updates.close()
+            except Exception as exc:  # noqa: BLE001 - best-effort queue shutdown
+                if log is not None:
+                    log(f"trace queue close failed job=#{job.job_id}: {type(exc).__name__}: {exc}")
+    return snapshot
+
+
 def quick_answer(turn) -> bool:
     """Whether ``turn`` ended as a quick answer (追问只发答案卡, docs/cards.md): done, with its saved, authorized reply
     (rule 5), all of it: a topic's follow-up whose card is still held back then sends only its answer card."""
@@ -607,6 +656,9 @@ def _deliver_turn(job, ctx, turn, snapshot, *, harness, runtime, messenger, card
         # card goes out now, and its failure, stop or question is said there as on any task card.
         cards.reveal_held(ctx, job, "ended")
     show_outcome(cards, ctx, job, turn.status, runtime)
+    # Close and persist the trace on disk before TurnDelivery records terminal status, so cardless turns
+    # (project leads, fast butler replies, pure-web and silent wake-ups) never leave running steps on disk.
+    finalize_turn_trace(ctx, job, stopped=turn.status == "cancelled", log=runtime.log)
 
     retry = _sym("auto_retry").plan(harness, ctx, job, turn)
     delivery = TurnDelivery(job, ctx, turn, prefix=harness.spec.idempotency_prefix, cards=cards, runtime=runtime,
@@ -620,6 +672,12 @@ def _deliver_turn(job, ctx, turn, snapshot, *, harness, runtime, messenger, card
         delivery.deliver(snapshot)
         butler_reply.react_end(delivery)  # A quiet butler turn: OnIt on the owner's message becomes its end (D1).
     finally:
+        updates = getattr(job, "trace_card_updates", None)
+        if updates is not None and callable(getattr(updates, "close", None)):
+            try:
+                updates.close()
+            except Exception as exc:  # noqa: BLE001 - best-effort trace worker shutdown
+                runtime.log(f"trace queue close failed job=#{job.job_id}: {type(exc).__name__}")
         job.supplements_listed = delivery.listed  # Those still held at its end too (settle_held_at_end).
         if capabilities.steer_reads:  # After the result: the scan never holds it back.
             try:

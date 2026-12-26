@@ -92,10 +92,20 @@ export function staleWords(at: string | number | null | undefined, nowMs: number
   return `${Math.floor(m / 1440)} 天没同步`;
 }
 
+/** 等待或静默已过时长：按整分钟向下取整，与过程秒表（fmtDur）同口径，避免静默分钟数大于总耗时 */
 export function waitText(sec: number): string {
-  const m: number = Math.max(1, Math.round(sec / 60));
-  if (m >= 24 * 60) return `${Math.floor(m / 1440)} 天 ${Math.floor((m % 1440) / 60)} 小时`;
-  return m >= 60 ? `${Math.floor(m / 60)} 小时 ${m % 60} 分钟` : `${m} 分钟`;
+  const m: number = Math.max(1, Math.floor(Math.max(0, sec) / 60));
+  if (m >= 24 * 60) {
+    const d: number = Math.floor(m / 1440);
+    const h: number = Math.floor((m % 1440) / 60);
+    return h > 0 ? `${d} 天 ${h} 小时` : `${d} 天`;
+  }
+  if (m >= 60) {
+    const h: number = Math.floor(m / 60);
+    const rem: number = m % 60;
+    return rem > 0 ? `${h} 小时 ${rem} 分钟` : `${h} 小时`;
+  }
+  return `${m} 分钟`;
 }
 
 export const STEP_CLS: Record<string, string> = {

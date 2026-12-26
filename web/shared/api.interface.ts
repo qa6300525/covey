@@ -335,6 +335,10 @@ export interface TopicGist {
 export interface TopicProgress {
   /** 当前运行任务号（正整数或 null；旧版 Bridge 缺此字段时为 undefined，保持 v63 向后兼容） */
   job_id?: number | null;
+  /** 当前运行任务收到首个模型输出的时刻（秒）；未收到或旧快照省略 */
+  first_output?: number | null;
+  /** 当前运行任务是否已有真实执行步骤或轨迹事件；旧快照省略 */
+  has_steps?: boolean;
   /** 检查点的阶段那句话 */
   phase?: string;
   plan_done?: number;
@@ -514,6 +518,14 @@ export interface TurnView {
   failure?: TurnFailure;
   /** v3 新增，都可选 */
   steps?: StepView[];
+  /** 可选（保持 v63 契约兼容）：步骤截断或尚未下发明细时的总步数 */
+  total_steps?: number;
+  /** 运行轮次收到首个模型输出的时刻（秒，来自后端 timings.first_output）；未收到或旧快照省略 */
+  first_output?: number | null;
+  /** 运行轮次最近一次真实活动时刻（秒，来自后端任务记录与轨迹）；无或旧快照省略 */
+  last_activity_at?: number | null;
+  /** 运行轮次是否已有真实执行步骤或轨迹事件（即使明细未下发或已全部结束）；旧快照省略 */
+  has_steps?: boolean;
   plan?: PlanItem[];
   usage?: TokenUsage;
   seconds?: number;
@@ -979,6 +991,16 @@ export interface RunningNow {
   plan_done: number;
   plan_total: number;
   started_at: number | null;
+  /** 当前运行轮次任务号，供前端与 TurnView.job_id 对齐，防止跨轮串状态 */
+  job_id?: string | null;
+  /** 当前运行轮次收到首个模型输出的时刻（秒） */
+  first_output?: number | null;
+  /** 当前运行轮次最近一次真实活动时刻（秒） */
+  last_activity_at?: number | null;
+  /** 当前运行轮次是否已有真实执行步骤（即使此刻无 status=running 步骤） */
+  has_steps?: boolean;
+  /** 当前运行轮次是否已有模型输出（首包、步骤、进展、正文或用量） */
+  has_output?: boolean;
 }
 
 export interface SnapshotResponse {

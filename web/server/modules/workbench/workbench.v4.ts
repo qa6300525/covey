@@ -69,6 +69,9 @@ export function progressOf(v: unknown): TopicProgress | undefined {
   }
   const lastAt: number | undefined = finite(d.last_activity_at);
   if (lastAt !== undefined && lastAt > 0) p.last_activity_at = lastAt;
+  const firstOut: number | undefined = finite(d.first_output);
+  if (firstOut !== undefined && firstOut > 0) p.first_output = firstOut;
+  if (d.has_steps === true) p.has_steps = true;
   const last: string = str(d.last_activity).trim();
   if (last) p.last_activity = last;
   if ('eta_seconds' in d) {

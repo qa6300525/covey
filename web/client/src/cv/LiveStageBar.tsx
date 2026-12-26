@@ -1,6 +1,6 @@
 import React from 'react';
 import { AlertTriangle, Check, RefreshCw, Repeat2, Search, WifiOff } from 'lucide-react';
-import type { LiveStage, SnapshotTopic, TopicProgress, TurnView } from '@shared/api.interface';
+import type { LiveStage, RunningNow, SnapshotTopic, TopicProgress, TurnView } from '@shared/api.interface';
 import {
   evaluateLongWait,
   formatOverlayBadge,
@@ -14,7 +14,14 @@ import {
 } from '@shared/liveStage';
 import { fmtDur } from './lib';
 import { STOPPING_WORD } from './opWords';
-import { resolveTurnLiveProgress } from './topicText';
+import {
+  hasLiveTurnOutput,
+  latestLiveActivityAt,
+  resolveSnapshotSyncDelay,
+  resolveTurnLiveProgress,
+  resolveTurnLiveRunning,
+  SYNC_DELAY_WARN_SEC,
+} from './topicText';
 
 export { resolveLiveStageStopping };
 
@@ -30,6 +37,10 @@ export interface LiveStageBarProps {
   modelName?: string;
   connectionLost?: boolean;
   sseMode?: 'idle' | 'connecting' | 'sse' | 'degraded';
+  /** 服务端最近同步时间与本页最近拉取快照时刻（毫秒），用于快照同步滞后时改报延迟而不误报未收到首包 */
+  syncedAt?: string | null;
+  snapshotUpdatedAt?: number;
+  snapLive?: boolean;
   onReconnect?: () => void;
   onStopAndRetry?: () => void;
   onStopAndSwitch?: () => void;
@@ -50,6 +61,9 @@ export const LiveStageBar: React.FC<LiveStageBarProps> = ({
   modelName,
   connectionLost = false,
   sseMode,
+  syncedAt,
+  snapshotUpdatedAt,
+  snapLive = true,
   onReconnect,
   onStopAndRetry,
   onStopAndSwitch,
@@ -60,19 +74,39 @@ export const LiveStageBar: React.FC<LiveStageBarProps> = ({
   const alignedProgress: TopicProgress | undefined = turn
     ? resolveTurnLiveProgress(turn, liveTopic?.progress, effectiveStopping)
     : liveTopic?.progress;
+  const alignedRunning: RunningNow | undefined = turn
+    ? resolveTurnLiveRunning(turn, liveTopic?.running)
+    : (liveTopic?.running ?? undefined);
   const sameProgressJob: boolean = !turn || Boolean(alignedProgress) || !normalizeJobId(liveTopic?.progress?.job_id);
-  const hasSteps: boolean = Boolean(turn?.steps?.length);
   const hasStreamingText: boolean = Boolean(turn?.body && turn.body.trim().length > 0);
+  const hasOutput: boolean = hasLiveTurnOutput({
+    turn,
+    progress: alignedProgress,
+    running: alignedRunning,
+    stepHeadline: alignedRunning?.step_label || '',
+  });
+  const hasSteps: boolean = Boolean(
+    turn?.steps?.length
+    || turn?.has_steps
+    || (turn?.total_steps ?? 0) > 0
+    || alignedProgress?.has_steps
+    || alignedRunning?.has_steps,
+  );
   const rawStage: LiveStage | null | undefined = stage ?? turn?.live_stage ?? alignedProgress?.live_stage;
   const inferredCode = hasStreamingText
     ? 'streaming'
     : turn?.steps?.some((s) => s.status === 'running')
       ? 'tool_use'
-      : turn?.live_events?.some((e) => e.kind === 'reasoning')
+      : turn?.live_events?.some((e) => e.kind === 'reasoning') || hasOutput
         ? 'reasoning'
         : 'waiting_ttft';
+  const liveActivityAt: number | null = latestLiveActivityAt({
+    turn,
+    progress: alignedProgress,
+    running: alignedRunning,
+  });
   const parsed: NormalizedLiveStage = parseLiveStage(rawStage ?? inferredCode, {
-    heartbeatAt: turn?.heartbeat_at ?? alignedProgress?.heartbeat_at ?? alignedProgress?.last_activity_at,
+    heartbeatAt: turn?.heartbeat_at ?? alignedProgress?.heartbeat_at ?? liveActivityAt,
     processAlive: turn?.process_alive ?? alignedProgress?.process_alive,
     ttftMs: turn?.ttft_ms,
     retry: turn?.retry ?? alignedProgress?.retry,
@@ -96,27 +130,39 @@ export const LiveStageBar: React.FC<LiveStageBarProps> = ({
   };
 
   const activeIdx: number = liveStageStepIndex(parsed.code);
-  const lastSignalAt: number = parsed.heartbeat_at
-    ?? alignedProgress?.last_activity_at
-    ?? parsed.since
-    ?? turn?.started_at
-    ?? nowSec;
+  const lastSignalAt: number = Math.max(
+    parsed.heartbeat_at ?? 0,
+    liveActivityAt ?? 0,
+  ) || (parsed.since ?? turn?.started_at ?? nowSec);
   const quietSec: number = Math.max(0, nowSec - lastSignalAt);
   const stageLabel: string = liveStageLabel(parsed, modelName);
   const overlayBadge: string = formatOverlayBadge(parsed);
-  const phaseHint: string = alignedProgress?.phase || (sameProgressJob ? liveTopic?.running?.plan_doing : '') || parsed.detail || '';
+  const phaseHint: string = alignedProgress?.phase || (sameProgressJob ? alignedRunning?.plan_doing : '') || parsed.detail || '';
+  // T387 SSE 直推优先：SSE 已连接且近期有实时心跳或已收到实时首包时，不因轮询快照滞后误判同步延迟
+  const sseFresh: boolean = sseMode === 'sse' && (
+    (typeof parsed.heartbeat_at === 'number' && nowSec - parsed.heartbeat_at < SYNC_DELAY_WARN_SEC)
+    || hasOutput
+  );
+  const syncDelay = resolveSnapshotSyncDelay({
+    snapLive: Boolean(snapLive && (syncedAt !== undefined || snapshotUpdatedAt !== undefined)),
+    syncedAt,
+    snapshotUpdatedAt,
+    now: nowSec,
+  });
   const waitNotice = connectionLost
     ? { severity: 'warn' as const, text: '连接中断 · 状态可能已过期，计时已暂停', showActions: false, showDiagnose: false }
     : effectiveStopping
       ? { severity: 'none' as const, text: '', showActions: false, showDiagnose: false }
-      : evaluateLongWait({
-          stage: parsed,
-          elapsedSec,
-          quietSec,
-          hasSteps,
-          hasStreamingText,
-          modelName,
-        });
+      : syncDelay.delayed && !sseFresh
+        ? { severity: 'info' as const, text: syncDelay.text, showActions: false, showDiagnose: false }
+        : evaluateLongWait({
+            stage: parsed,
+            elapsedSec,
+            quietSec,
+            hasSteps: hasSteps || hasOutput,
+            hasStreamingText,
+            modelName,
+          });
 
   return (
     <div

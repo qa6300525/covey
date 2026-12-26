@@ -51,7 +51,7 @@ import statistics
 import time
 
 from covey.core import env as cenv
-from covey.core.trace import BRIDGE_NOTE
+from covey.core.trace import BRIDGE_NOTE, SYSTEM_NOTE_TITLES
 from covey.core.checkpoint import checkpoint_steps, current_step
 from covey.core.metrics import run_seconds, run_start, timings_of
 from covey.core.state import epoch_seconds
@@ -170,9 +170,7 @@ def running_command(trace, now=None):
     step is newer, the command ended, or its end was never recorded and the turn has ended (the trace then reads the
     step unconfirmed, core/trace.py close)."""
     _, _, step = _newest(trace, now)
-    if isinstance(step, dict) and step.get("status") == "running" and step.get("title") in COMMAND_TITLES:
-        return _number(step.get("started"))
-    return None
+    return _command_started(step)
 
 
 BACKGROUND_TITLES = {"后台命令", "启动后台命令"}
@@ -220,9 +218,11 @@ def background_tasks(trace) -> list:
 def _newest(trace, now=None):
     """(epoch seconds, words, the step) of ``newest_activity``; the step is None when an agent's state change is newest."""
     now = time.time() if now is None else now
+    lo = now - 7 * 86400
+    hi = now + 60
 
     def plausible(stamp):
-        return stamp is not None and -60 <= now - stamp < 7 * 86400
+        return (type(stamp) is float or type(stamp) is int) and lo < stamp <= hi
 
     nodes, seen, agents = [(trace, None)], {id(trace)}, {}
     for node, _ in nodes:
@@ -237,27 +237,41 @@ def _newest(trace, now=None):
         name = (agents.get(sid) or {}).get("name") if isinstance(agents.get(sid), dict) else None
         return f"子任务「{_cut(_plain(name), 20)}」" if name else "子任务"
 
-    best = (None, "", None)
+    best_stamp = None
+    best_words = ""
+    best_step = None
+    best_owner = None
     for sid, agent in agents.items():
         if not isinstance(agent, dict):
             continue
         for stamp, state in ((_number(agent.get("started_at")), "开始了"),
                              (_number(agent.get("ended_at")), AGENT_WORDS.get(agent.get("status"), "做完了"))):
-            if plausible(stamp) and (best[0] is None or stamp >= best[0]):
-                best = (stamp, who(sid) + state, None)
+            if plausible(stamp) and (best_stamp is None or stamp >= best_stamp):
+                best_stamp, best_words, best_step, best_owner = stamp, who(sid) + state, None, None
     for node, owner in nodes:
         steps, _, _ = _parts(node)
-        for key, step in (steps.items() if isinstance(steps, dict) else ()):
-            if not isinstance(step, dict) or step.get("agent_id") is not None or key in agents:
+        if not isinstance(steps, dict):
+            continue
+        for key, step in steps.items():
+            if type(step) is not dict or step.get("agent_id") is not None or key in agents:
                 continue
-            if step.get("title") == BRIDGE_NOTE:
-                continue  # The Bridge's own line (a restart, a reminder it sent): no sign of the turn (T1167).
-            ended = _number(step.get("ended"))
-            stamp = ended if plausible(ended) else _number(step.get("started"))
-            if plausible(stamp) and (best[0] is None or stamp >= best[0]):
-                words = activity_words(step)
-                best = (stamp, words if owner is None else who(owner) + words, step)
-    return best
+            title = step.get("title")
+            if title == BRIDGE_NOTE or (step.get("status") == "note" and title in SYSTEM_NOTE_TITLES):
+                continue  # The Bridge's / device link's own line: no sign of the turn (T1167).
+            ended = step.get("ended")
+            if (type(ended) is float or type(ended) is int) and lo < ended <= hi:
+                stamp = ended
+            else:
+                started = step.get("started")
+                if not ((type(started) is float or type(started) is int) and lo < started <= hi):
+                    continue
+                stamp = started
+            if best_stamp is None or stamp >= best_stamp:
+                best_stamp, best_words, best_step, best_owner = stamp, "", step, owner
+    if best_step is not None:
+        words = activity_words(best_step)
+        best_words = words if best_owner is None else who(best_owner) + words
+    return best_stamp, best_words, best_step
 
 
 def turn_seconds(records, exclude=None) -> list:
@@ -323,7 +337,7 @@ def estimate(elapsed, steps, times, now, history=()) -> tuple:
     return _minute(left), None
 
 
-def _record_activity(record):
+def record_activity(record):
     """(when, words) the record says the turn last moved: the task monitor's ``last_activity_at`` (core/longtask.py),
     else, a record of an older task runner, its last health check less ``last_progress_age_seconds``."""
     at = _number(record.get("last_activity_at"))
@@ -334,6 +348,9 @@ def _record_activity(record):
     if checked is not None and age is not None:
         return checked - age, ""
     return None, ""
+
+
+_record_activity = record_activity
 
 
 def progress(record, *, checkpoint=None, trace=None, history=(), now=None, stuck_after=None, waiting=False) -> dict:
@@ -352,16 +369,18 @@ def progress(record, *, checkpoint=None, trace=None, history=(), now=None, stuck
     phase = "" if phase in UNSET_PHASES else phase
     total = len(steps) or None
     done = sum(step["state"] == "done" for step in steps) if total else None
-    at, words = _record_activity(record)
+    at, words = record_activity(record)
+    newest_step = None
     if trace is not None:
-        stamp, said = newest_activity(trace, now)
+        stamp, said, newest_step = _newest(trace, now)
         if stamp is not None and (at is None or stamp >= at):
             at, words = stamp, said
     begun = run_start(timings_of(record))
     elapsed = max(0.0, now - begun) if begun is not None else None
     status = str(record.get("status") or "")
     stuck_after = stuck_seconds() if stuck_after is None else stuck_after
-    command = _command(record, trace, now, stuck_after) if status in RUNNING_STATUSES and not waiting else None
+    command = (_command(record, trace, now, stuck_after, newest_step=newest_step)
+               if status in RUNNING_STATUSES and not waiting else None)
     # Only from a known last activity: a record the task monitor never wrote says nothing of it.
     # A running command no longer holds a permanent exemption: with recent output/activity (now - at < stuck_after)
     # it stays not stuck; once silent for stuck_after or more, maybe_stuck turns True (command stays set so
@@ -378,9 +397,18 @@ def progress(record, *, checkpoint=None, trace=None, history=(), now=None, stuck
     return found
 
 
-def _command(record, trace, now, stuck_after):
+def _command_started(step):
+    if isinstance(step, dict) and step.get("status") == "running" and step.get("title") in COMMAND_TITLES:
+        return _number(step.get("started"))
+    return None
+
+
+def _command(record, trace, now, stuck_after, *, newest_step=None):
     """``progress``'s ``command``: the newest step a command still running, its process not known to be gone."""
-    since = running_command(trace, now) if trace is not None else _number(record.get("command_since"))
+    if trace is not None:
+        since = _command_started(newest_step) if newest_step is not None else None
+    else:
+        since = _number(record.get("command_since"))
     if since is None or not -60 <= now - since < 7 * 86400 or record.get("process_alive") is False:
         return None
     checked = epoch_seconds(record.get("health_checked_at"))

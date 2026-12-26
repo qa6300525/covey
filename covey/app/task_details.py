@@ -197,9 +197,10 @@ class TaskDetails:
                 if seq < job.trace_disk_written_seq or (not force and seq <= job.trace_disk_written_seq):
                     return
                 save_trace(ctx.state_dir, job.message_id, snap_now)
-                if job.trace_step_count != trace_now.total:
-                    job.trace_step_count = trace_now.total
-                    upsert_job_record(ctx.state_dir, job.message_id, tool_step_count=trace_now.total)
+                step_count = trace_now.work_step_count()
+                if job.trace_step_count != step_count:
+                    job.trace_step_count = step_count
+                    upsert_job_record(ctx.state_dir, job.message_id, tool_step_count=step_count)
                 job.trace_disk_written_seq = seq
                 job.trace_disk_saved_at = time.monotonic()
 
@@ -256,7 +257,7 @@ class TaskDetails:
         if trace is None:
             return False
         self.cards._end_trace(ctx, job, stopped)
-        upsert_job_record(ctx.state_dir, job.message_id, tool_step_count=trace.total)
+        upsert_job_record(ctx.state_dir, job.message_id, tool_step_count=trace.work_step_count())
         self.queue_trace(ctx, job, urgent=True)
         trace_closed = job.trace_card_updates.close()
         return self.trace_updates(job).close() and trace_closed

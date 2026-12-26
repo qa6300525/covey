@@ -29,6 +29,13 @@ RESTART_NOTE = "bridge-restart-"
 # The title of the Bridge's own lines in a turn's trace (a restart, a reminder it sent, what it left out): what the Bridge
 # did, never what the turn did (core/progress.py ``newest_activity`` passes them by).
 BRIDGE_NOTE = "机器人"
+# Infrastructure notes written into a trace by the Bridge or device link (never model work steps).
+SYSTEM_NOTE_TITLES = frozenset({BRIDGE_NOTE, "设备连接", "设备"})
+
+
+def is_system_note(step) -> bool:
+    """Whether a trace step entry is a Bridge/device system note rather than model work."""
+    return isinstance(step, dict) and step.get("status") == "note" and step.get("title") in SYSTEM_NOTE_TITLES
 
 
 def reduce_subtask_usage(data):
@@ -201,6 +208,11 @@ class ToolTrace:
         trace.subtask_usage = copy.deepcopy(usage) if isinstance(usage, dict) else None
         trace.accept("redaction", data.get("redaction") or {})
         return trace
+
+    def work_step_count(self) -> int:
+        """Step count written to job records (``tool_step_count``): ``self.total`` excluding Bridge/device system notes."""
+        system = sum(1 for step in self.steps.values() if is_system_note(step))
+        return max(0, self.total - system)
 
     def tree(self):
         """This trace and each subtask below it, at any depth, once (a nested subtask is also the root's child)."""

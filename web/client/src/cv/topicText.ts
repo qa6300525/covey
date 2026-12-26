@@ -1,7 +1,7 @@
 /* 话题页（样张 A）用的纯函数：把轮次分成“你问 → 结论”，取结论第一段、第一句，概括主人那句话。 */
-import type { SnapshotTopic, TopicProgress, TurnFailure, TurnView } from '@shared/api.interface';
-import { normalizeJobId } from '@shared/liveStage';
-import { isRunningTone, toneOf, waitText, type ToneKey } from './lib';
+import type { RunningNow, SnapshotTopic, TopicProgress, TurnFailure, TurnView } from '@shared/api.interface';
+import { normalizeJobId, parseLiveStage } from '@shared/liveStage';
+import { isRunningTone, shortWhen, toneOf, waitText, type ToneKey } from './lib';
 import { STOPPING_WORD } from './opWords';
 
 /** 一轮：主人的几句话 + Covey 的回答（还没回答时 agent 为 null）；event 行单独成一组 */
@@ -132,19 +132,256 @@ export function progressNote(p: TopicProgress | undefined, now: number): { text:
   return { text: '', stuck: false };
 }
 
-/** 对齐实时运行轮次与快照进度：快照 job_id 不匹配当前轮时丢弃过期进度，且停止态以实时 turn.stopping 或命中本轮 job_id 的在途停止意图为准 */
+/** 首包前无输出静默提醒线（3 分钟）：提醒用户仍在等待首包，不误判正在跑命令或已有进展的轮次 */
+export const PRE_OUTPUT_QUIET_WARN_SEC = 180;
+/** 快照同步延迟提醒线（3 分钟，与顶栏同步点、staleWords 统一口径）：超时未更新时提示同步延迟而非误报未收到首包 */
+export const SYNC_DELAY_WARN_SEC = 180;
+export const PRE_OUTPUT_WAIT_LABEL = '正在等待模型回应';
+export const POST_OUTPUT_GENERATING_LABEL = '模型思考或生成回复中';
+
+const validEpoch = (v: unknown): number =>
+  typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0;
+
+/** 把秒级时间戳、毫秒时间戳或 ISO 串统一解析为秒级 epoch（无效返回 null） */
+function parseEpochSec(v: string | number | null | undefined): number | null {
+  if (v === null || v === undefined || v === '') return null;
+  if (typeof v === 'number') {
+    if (!Number.isFinite(v) || v <= 0) return null;
+    return v >= 1e12 ? v / 1000 : v;
+  }
+  const ms: number = Date.parse(v);
+  return Number.isFinite(ms) && ms > 0 ? ms / 1000 : null;
+}
+
+export interface SnapshotSyncDelay {
+  delayed: boolean;
+  updatedAt: number | null;
+  text: string;
+}
+
+/** 统一判断快照同步是否停滞：服务端最近同步（syncedAt）或本页拉取（snapshotUpdatedAt）任一满 3 分钟未更新即报延迟 */
+export function resolveSnapshotSyncDelay(input: {
+  snapLive: boolean;
+  syncedAt?: string | number | null;
+  snapshotUpdatedAt?: number | null;
+  now: number;
+}): SnapshotSyncDelay {
+  if (!input.snapLive) return { delayed: false, updatedAt: null, text: '' };
+  const syncedSec: number | null = parseEpochSec(input.syncedAt);
+  const fetchedSec: number | null = parseEpochSec(input.snapshotUpdatedAt);
+  const staleSynced: boolean = syncedSec !== null && input.now - syncedSec >= SYNC_DELAY_WARN_SEC;
+  const staleFetched: boolean = fetchedSec !== null && input.now - fetchedSec >= SYNC_DELAY_WARN_SEC;
+  if (!staleSynced && !staleFetched) {
+    return { delayed: false, updatedAt: syncedSec ?? fetchedSec, text: '' };
+  }
+  const updatedAt: number =
+    staleSynced && staleFetched
+      ? Math.min(syncedSec as number, fetchedSec as number)
+      : (staleSynced ? (syncedSec as number) : (fetchedSec as number));
+  const when: string = shortWhen(updatedAt, input.now);
+  return {
+    delayed: true,
+    updatedAt,
+    text: when ? `状态同步延迟，最后更新于 ${when}` : '状态同步延迟',
+  };
+}
+
+export interface LiveOutputSignals {
+  turn?: Pick<
+    TurnView,
+    'status' | 'job_id' | 'started_at' | 'body' | 'steps' | 'total_steps'
+    | 'images' | 'usage' | 'speed' | 'context'
+    | 'first_output' | 'last_activity_at' | 'has_steps'
+    | 'live_events' | 'live_stage' | 'ttft_ms' | 'reasoning_preview' | 'reasoning_chars'
+  > | null;
+  /** 已按 job_id 对齐（或话题级运行胶囊传入）的运行进度 */
+  progress?: TopicProgress | null;
+  /** 已按 job_id 对齐（或话题级运行胶囊传入）的运行摘要 */
+  running?: RunningNow | null;
+  hideBody?: boolean;
+  stepHeadline?: string;
+}
+
+const POST_OUTPUT_STAGES = new Set(['reasoning', 'tool_use', 'streaming', 'settling']);
+
+/** 唯一公共入口：判断运行中的轮次或话题是否已收到模型输出（T387 SSE 实时首包优先，再认后端真实首包/步骤/正文/图片/用量与对齐进度） */
+export function hasLiveTurnOutput(input: LiveOutputSignals): boolean {
+  const { turn, progress, running, hideBody = false, stepHeadline = '' } = input;
+  if (stepHeadline.trim()) return true;
+  if (turn) {
+    // T387 SSE 实时首包信号优先于轮询快照
+    if (typeof turn.ttft_ms === 'number' && Number.isFinite(turn.ttft_ms) && turn.ttft_ms > 0) return true;
+    if ((turn.live_events?.length ?? 0) > 0) return true;
+    if ((turn.reasoning_chars ?? 0) > 0 || Boolean((turn.reasoning_preview || '').trim())) return true;
+    const stageCode = parseLiveStage(turn.live_stage)?.code;
+    if (stageCode && POST_OUTPUT_STAGES.has(stageCode)) return true;
+
+    if (validEpoch(turn.first_output) > 0) return true;
+    if (turn.has_steps === true) return true;
+    if ((turn.steps?.length ?? 0) > 0 || (turn.total_steps ?? 0) > 0) return true;
+    if (!hideBody && (turn.body || '').trim()) return true;
+    if ((turn.images?.length ?? 0) > 0) return true;
+    if (turn.usage || turn.speed || turn.context) return true;
+  }
+  if (running) {
+    if (validEpoch(running.first_output) > 0) return true;
+    if (running.has_steps === true || running.has_output === true) return true;
+    if ((running.step_label || '').trim() || (running.plan_doing || '').trim()) return true;
+    if ((running.plan_done ?? 0) > 0) return true;
+  }
+  if (progress) {
+    const progStageCode = parseLiveStage(progress.live_stage)?.code;
+    if (progStageCode && POST_OUTPUT_STAGES.has(progStageCode)) return true;
+    if (validEpoch(progress.first_output) > 0) return true;
+    if (progress.has_steps === true) return true;
+    if ((progress.phase || '').trim()) return true;
+    if (progress.command || progress.slow_step) return true;
+    if ((progress.plan_done ?? 0) > 0 || (progress.plan_total ?? 0) > 0) return true;
+  }
+  return false;
+}
+
+/** 统一取运行轮次/话题的最新真实活动时刻（秒） */
+export function latestLiveActivityAt(input: {
+  turn?: Pick<TurnView, 'heartbeat_at' | 'last_activity_at' | 'first_output'> | null;
+  progress?: TopicProgress | null;
+  running?: RunningNow | null;
+}): number | null {
+  const { turn, progress, running } = input;
+  let best = 0;
+  for (const cand of [
+    turn?.heartbeat_at,
+    turn?.last_activity_at,
+    turn?.first_output,
+    progress?.heartbeat_at,
+    progress?.last_activity_at,
+    progress?.first_output,
+    running?.last_activity_at,
+    running?.first_output,
+  ]) {
+    const t: number = validEpoch(cand);
+    if (t > best) best = t;
+  }
+  return best > 0 ? best : null;
+}
+
+export interface LiveCardPresentation {
+  headline: string;
+  waitSub: string;
+  stuck: boolean;
+}
+
+/** 运行中过程卡顶栏统一文案推导：清晰区分“真实尚未收到首包”“模型已出首包正在思考或跑步骤”和“状态同步延迟”，终态轮次永不误报等待首包 */
+export function liveCardPresentation(input: {
+  stopping: boolean;
+  stepHeadline?: string;
+  note: { text: string; stuck: boolean } | null;
+  phase?: string | null;
+  hasOutput: boolean;
+  startedAt?: number | null;
+  lastActivityAt?: number | null;
+  now: number;
+  snapLive: boolean;
+  syncedAt?: string | number | null;
+  snapshotUpdatedAt?: number | null;
+  turnStatus?: string | null;
+}): LiveCardPresentation {
+  if (input.turnStatus && input.turnStatus !== 'running') {
+    return { headline: '', waitSub: '', stuck: false };
+  }
+  if (input.stopping) {
+    return { headline: STOPPING_WORD, waitSub: '', stuck: false };
+  }
+  const syncDelay: SnapshotSyncDelay = resolveSnapshotSyncDelay({
+    snapLive: input.snapLive,
+    syncedAt: input.syncedAt,
+    snapshotUpdatedAt: input.snapshotUpdatedAt,
+    now: input.now,
+  });
+  const stepHead: string = (input.stepHeadline || '').trim();
+  const rawNoteText: string = (input.note?.text || '').trim();
+  const noteText: string = syncDelay.delayed && input.note?.stuck ? '' : rawNoteText;
+  const phase: string = (input.phase || '').trim();
+  const hasOutput: boolean = input.hasOutput || Boolean(stepHead) || Boolean(phase);
+  if (stepHead) {
+    const waitSub: string = syncDelay.delayed
+      ? syncDelay.text
+      : (noteText && noteText !== stepHead ? noteText : '');
+    return { headline: stepHead, waitSub, stuck: !syncDelay.delayed && Boolean(input.note?.stuck) };
+  }
+  const headline: string = noteText || phase || (hasOutput ? POST_OUTPUT_GENERATING_LABEL : PRE_OUTPUT_WAIT_LABEL);
+  if (syncDelay.delayed) {
+    return { headline, waitSub: syncDelay.text, stuck: false };
+  }
+  if (noteText) {
+    return { headline, waitSub: '', stuck: Boolean(input.note?.stuck) };
+  }
+  if (input.snapLive && !hasOutput) {
+    const base: number | null =
+      typeof input.lastActivityAt === 'number' && Number.isFinite(input.lastActivityAt) && input.lastActivityAt > 0
+        ? input.lastActivityAt
+        : typeof input.startedAt === 'number' && Number.isFinite(input.startedAt) && input.startedAt > 0
+          ? input.startedAt
+          : null;
+    if (base !== null) {
+      const quietSec: number = Math.max(0, input.now - base);
+      if (quietSec >= PRE_OUTPUT_QUIET_WARN_SEC) {
+        return {
+          headline,
+          waitSub: `已静默 ${waitText(quietSec)}，仍未收到首包`,
+          stuck: true,
+        };
+      }
+    }
+  }
+  return { headline, waitSub: '', stuck: false };
+}
+
+/** 对齐实时运行轮次与快照进度：
+ *  - turn 缺合法 job_id 时拒接快照进度，避免新一轮在空 job_id 窗口串用上一轮旧进度；
+ *  - 快照 job_id 与本轮不一致、或显式为 null/空时丢弃；
+ *  - 兼容缺 progress.job_id 的旧后端快照，但若其活动/首包时刻早于本轮启动超过 10 秒仍丢弃；
+ *  - 停止态以实时 turn.stopping 或命中本轮 job_id 的在途停止意图为准。 */
 export function resolveTurnLiveProgress(
-  turn: Pick<TurnView, 'job_id' | 'stopping'>,
+  turn: Pick<TurnView, 'job_id' | 'stopping'> & { started_at?: number | null },
   progress: TopicProgress | undefined,
   optimisticStopping = false,
 ): TopicProgress | undefined {
   if (!progress) return undefined;
   const turnJob: string = normalizeJobId(turn.job_id);
+  if (!turnJob) return undefined;
+  const hasExplicitProgJob: boolean = Object.prototype.hasOwnProperty.call(progress, 'job_id') && progress.job_id !== undefined;
   const progJob: string = normalizeJobId(progress.job_id);
-  if (turnJob && progJob && progJob !== turnJob) return undefined;
+  if (progJob && progJob !== turnJob) return undefined;
+  if (hasExplicitProgJob && !progJob) return undefined;
+  if (!progJob) {
+    const turnStart: number = validEpoch(turn.started_at);
+    const progAt: number = Math.max(validEpoch(progress.last_activity_at), validEpoch(progress.first_output));
+    if (turnStart > 0 && progAt > 0 && progAt < turnStart - 10) return undefined;
+  }
   const stopping: boolean = Boolean(turn.stopping) || optimisticStopping;
   if (Boolean(progress.stopping) === stopping) return progress;
   return { ...progress, stopping };
+}
+
+/** 对齐实时运行轮次与快照 running 摘要：防止上一轮残留的 step_label 或步骤存在态串到新一轮 */
+export function resolveTurnLiveRunning(
+  turn: Pick<TurnView, 'job_id'> & { started_at?: number | null },
+  running: RunningNow | null | undefined,
+): RunningNow | undefined {
+  if (!running) return undefined;
+  const turnJob: string = normalizeJobId(turn.job_id);
+  if (!turnJob) return undefined;
+  const hasExplicitRunJob: boolean = Object.prototype.hasOwnProperty.call(running, 'job_id') && running.job_id !== undefined;
+  const runJob: string = normalizeJobId(running.job_id);
+  if (runJob && runJob !== turnJob) return undefined;
+  if (hasExplicitRunJob && !runJob) return undefined;
+  if (!runJob) {
+    const turnStart: number = validEpoch(turn.started_at);
+    const runStart: number = validEpoch(running.started_at);
+    if (turnStart > 0 && runStart > 0 && Math.abs(runStart - turnStart) > 15) return undefined;
+  }
+  return running;
 }
 
 /** “3 分钟前”“2 小时前” */
