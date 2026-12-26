@@ -20,6 +20,18 @@ REQUEUE_UNCONFIRMED = "重新排队已提交，结果未确认；不会重复排
 REQUEUE_IN_FLIGHT = "正在重新排队，不会重复排队"
 
 
+def _extract_source_op(record, again, message_id="") -> str:
+    """Extract the web outbox op_id from a steer delivery record so requeued turns stay reconcilable."""
+    for raw in (record.get("mid"), message_id):
+        mid = str(raw or "").strip()
+        bare = mid.removeprefix(QUEUED_STEER).strip() if mid else ""
+        if bare.startswith("web-"):
+            op_id = bare[4:].strip()
+            if op_id:
+                return op_id
+    return str(record.get("source_op") or (again.get("source_op") if isinstance(again, dict) else "") or "").strip()
+
+
 class SteerReceiptFlow:
     """Steering's receipt cards and their clicks (its harness's voice, runtime, messenger, cards and queue)."""
 
@@ -213,17 +225,17 @@ class SteerReceiptFlow:
             raise ValueError("重新排队未成功，请直接在本话题再发送一次")
         updated = update_delivery(path, requeue_state="queued", requeued_job_id=job.job_id) or record
         origin_mid = str(record.get("mid") or "")
-        bare_origin = origin_mid.removeprefix(QUEUED_STEER)
-        source_op = bare_origin.removeprefix("web-") if bare_origin.startswith("web-") else ""
+        bare_origin = origin_mid.removeprefix(QUEUED_STEER) if origin_mid else ""
+        source_op = _extract_source_op(record, again, message_id)
         new_mid = str(getattr(job, "message_id", "") or message_id or ("requeue-" + token[:24]))
-        if source_op and getattr(ctx, "state_dir", None):
+        if source_op and new_mid and getattr(ctx, "state_dir", None):
             try:
                 upsert_job_record(Path(ctx.state_dir), new_mid, source_op=source_op)
             except OSError as exc:
                 self.runtime.log(f"requeued source_op not stamped: {type(exc).__name__}")
-        shown_body = str(again.get("text") or "").strip()
+        shown_body = str(record["shown"]) if record.get("shown") else str(again.get("text") or "")
         history_path = getattr(ctx, "history_path", None)
-        if shown_body and isinstance(history_path, Path) and history_path.parent.exists():
+        if shown_body.strip() and isinstance(history_path, Path) and history_path.parent.exists():
             try:
                 receipt = record.get("receipt")
                 receipt_key = str(receipt.get("key") or "") if isinstance(receipt, dict) else ""

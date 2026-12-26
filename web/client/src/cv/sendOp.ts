@@ -4,17 +4,18 @@ import { toast } from 'sonner';
 import type { OutboxRequest, OutboxResponse, OutboxStatus, RoomResponse, SnapshotResponse, TurnsResponse } from '@shared/api.interface';
 import { fetchOutboxStatus, getSnapshotEtag, postOutbox } from '@client/src/api/workbench';
 import { ROOM_KEY, SETTINGS_KEY, SNAPSHOT_KEY, TIDY_KEY, turnsKey } from '@client/src/hooks/use-workbench';
+import { getSyncedAt, subscribeSyncMeta } from '@client/src/lib/syncMeta';
 import { errorText } from '@client/src/lib/workbench-format';
 import { snapshotOptimisticGuard } from './optimisticGuard';
 import { OP_WAIT_MS, opDelay, opWords, type OpPhase } from './opWords';
 import {
-  applyOptimistic, expectation, isMemoryPullKey, patchedPulls, pullId, pullPlan, QUIET_MS, QUIET_WAIT_S, quietGap, settle, settleMs, shouldUndo, trackReceipt, undoOptimistic,
+  applyOptimistic, expectation, httpStatusOf, isMemoryPullKey, parseOutboxStatus, patchedPulls, pullId, pullPlan, QUIET_MS, QUIET_WAIT_S, quietGap, reconcilePostError, settle, settleMs, shouldUndo, trackReceipt, undoOptimistic,
   type Optimistic, type Pull, type TrackDeps, type TrackResult, type View,
 } from './opTrack';
 
 /* 发件箱的操作统一从这里发、在这里等回执和拉数据（T647 P1-C2，T765 F1）：说法在 opWords.ts，等法和拉数据的节奏在 opTrack.ts。 */
 
-const sleep = (ms: number): Promise<void> => new Promise<void>((r: () => void) => window.setTimeout(r, ms));
+const sleep = (ms: number): Promise<void> => new Promise<void>((r: () => void) => globalThis.setTimeout(r, ms));
 
 /** 发一条操作的结果：done、failed 带 Covey 的回执；unsent 是请求没发出去；timeout 是等满了还没回音（操作还在发件箱里） */
 export interface OpResult {
@@ -64,14 +65,31 @@ export interface Tracked {
   settled: boolean;
   at: number;
 }
+interface AwaitingMeta {
+  body: OutboxRequest;
+  before: Set<string>;
+  peer?: string;
+  quiet?: boolean;
+  createdAt: number;
+}
 const tracked = new Map<string, Tracked>();
+const awaitingMeta = new Map<string, AwaitingMeta>();
+const activeTracks = new Set<string>();
+const rechecking = new Set<string>();
 const listeners = new Set<() => void>();
 const KEEP_TRACKED = 80;
+function emitTracked(): void {
+  listeners.forEach((l: () => void) => l());
+}
 function setTracked(t: Tracked): void {
   tracked.delete(t.opId);
   tracked.set(t.opId, t);
-  while (tracked.size > KEEP_TRACKED) tracked.delete(tracked.keys().next().value as string);
-  listeners.forEach((l: () => void) => l());
+  while (tracked.size > KEEP_TRACKED) {
+    const oldest = tracked.keys().next().value as string;
+    tracked.delete(oldest);
+    awaitingMeta.delete(oldest);
+  }
+  emitTracked();
 }
 const patchTracked = (opId: string, patch: Partial<Tracked>): void => {
   const cur: Tracked | undefined = tracked.get(opId);
@@ -79,6 +97,14 @@ const patchTracked = (opId: string, patch: Partial<Tracked>): void => {
 };
 
 export const trackedOf = (opId: string): Tracked | undefined => tracked.get(opId);
+
+/** 清除单条已跟踪操作的状态与待复查元信息（供单测隔离或显式清理使用） */
+export function clearTrackedOp(opId: string): void {
+  const removed: boolean = tracked.delete(opId) || awaitingMeta.delete(opId);
+  activeTracks.delete(opId);
+  rechecking.delete(opId);
+  if (removed) emitTracked();
+}
 
 export function useTrackedOp(opId: string | undefined): Tracked | undefined {
   return useSyncExternalStore(
@@ -133,7 +159,7 @@ function depsFor(qc: QueryClient, body: Pick<OutboxRequest, 'topic_key'>, peer?:
   return {
     before,
     deps: {
-      now: Date.now,
+      now: () => Date.now(),
       sleep,
       status: (opId: string, waitSec: number) => fetchOutboxStatus(opId, { waitMs: waitSec > 0 ? waitSec * 1000 : 0, peer }),
       pull: (p: Pull) => pullOf(qc, p),
@@ -185,8 +211,62 @@ export function dropOptimistic(qc: QueryClient, mark: Optimistic): void {
 }
 
 function toImmediateResult(res: OutboxResponse | undefined): TrackResult | null {
-  if (!res || (res.state !== 'done' && res.state !== 'failed')) return null;
-  return { phase: res.state, message: res.message ?? '' };
+  return res ? parseOutboxStatus(res as { state: string; message?: string; patched?: unknown }) : null;
+}
+
+/**
+ * T503-2：发 POST /api/outbox；遇到非 4xx 明确拒收的网络/超时/5xx 异常时，按同一 op_id 对账探测。
+ * 若服务端已入队或已落终态，无缝返回对账得到的 OutboxResponse，避免误报 unsent。
+ */
+export async function postOutboxReconciled(
+  body: OutboxRequest,
+  opts?: { waitMs?: number; signal?: AbortSignal; peer?: string; gone?: () => boolean; reconcileDelays?: readonly number[] },
+): Promise<OutboxResponse> {
+  const waitMs: number = opts?.waitMs ?? 0;
+  const peer: string | undefined = opts?.peer;
+  try {
+    return await postOutbox(
+      body,
+      waitMs > 0 || peer || opts?.signal
+        ? {
+            ...(waitMs > 0 ? { waitMs } : {}),
+            ...(peer ? { peer } : {}),
+            ...(opts?.signal ? { signal: opts.signal } : {}),
+          }
+        : undefined,
+    );
+  } catch (e) {
+    if (opts?.signal?.aborted) throw e;
+    const found: OutboxStatus | null = await reconcilePostError(
+      {
+        sleep,
+        status: (opId: string) => fetchOutboxStatus(opId, { waitMs: 0, peer, signal: opts?.signal }),
+      },
+      body.op_id,
+      e,
+      { gone: opts?.gone, delays: opts?.reconcileDelays },
+    );
+    if (!found) throw e;
+    const patched: unknown = (found as { patched?: unknown }).patched;
+    return {
+      seq: 0,
+      op_id: found.op_id || body.op_id,
+      state: found.state,
+      message: found.message ?? '',
+      ...(patched !== undefined ? { patched } : {}),
+    } as OutboxResponse;
+  }
+}
+
+function settleTrackedOp(qc: QueryClient, body: OutboxRequest, before: Set<string>, r: TrackResult, peer?: string): Promise<boolean> {
+  const { deps } = depsFor(qc, body, peer);
+  const turnsActive: boolean = !body.topic_key || !!qc.getQueryCache().find({ queryKey: turnsKey(body.topic_key), type: 'active' });
+  const plan = pullPlan(body, turnsActive);
+  if (r.patchedItems?.length) {
+    const have = new Set<string>(plan.all.map(pullId));
+    for (const p of patchedPulls(r.patchedItems, body.topic_key)) if (!have.has(pullId(p))) plan.all.push(p);
+  }
+  return settle(deps, plan, r, expectation(body, before, r.message), settleMs(body.kind)).catch(() => false);
 }
 
 export async function trackOp(
@@ -195,26 +275,36 @@ export async function trackOp(
   o: { gone?: () => boolean; ms?: number; quiet?: boolean; peer?: string; initialResult?: OutboxResponse; mark?: Optimistic | null } = {},
 ): Promise<OpResult> {
   const { deps, before } = depsFor(qc, body, o.peer);
-  setTracked({ opId: body.op_id, phase: 'waiting', message: '', settled: false, at: Date.now() });
+  const nowMs: number = Date.now();
+  const prevMeta: AwaitingMeta | undefined = awaitingMeta.get(body.op_id);
+  awaitingMeta.set(body.op_id, {
+    body,
+    before: prevMeta?.before ?? before,
+    peer: o.peer,
+    quiet: o.quiet,
+    createdAt: prevMeta?.createdAt ?? nowMs,
+  });
+  activeTracks.add(body.op_id);
+  setTracked({ opId: body.op_id, phase: 'waiting', message: '', settled: false, at: nowMs });
   const mark: Optimistic | null = o.mark !== undefined ? o.mark : putOptimistic(qc, body);
-  const immediate: TrackResult | null = toImmediateResult(o.initialResult);
-  const r: TrackResult = immediate ?? await trackReceipt(deps, body.op_id, o.quiet
-    ? { ms: o.ms ?? QUIET_MS, gone: o.gone, waitSec: QUIET_WAIT_S, gap: quietGap }
-    : { ms: o.ms, gone: o.gone });
+  let r: TrackResult;
+  try {
+    const immediate: TrackResult | null = toImmediateResult(o.initialResult);
+    r = immediate ?? await trackReceipt(deps, body.op_id, o.quiet
+      ? { ms: o.ms ?? QUIET_MS, gone: o.gone, waitSec: QUIET_WAIT_S, gap: quietGap }
+      : { ms: o.ms, gone: o.gone });
+  } finally {
+    activeTracks.delete(body.op_id);
+  }
   if (mark && shouldUndo(r.phase, !!o.gone?.())) dropOptimistic(qc, mark);
   if (r.phase === 'timeout') {
     if (mark) snapshotOptimisticGuard.release(mark);
     patchTracked(body.op_id, { phase: 'timeout', settled: true });
     return { phase: 'timeout', message: '' };
   }
+  awaitingMeta.delete(body.op_id);
   patchTracked(body.op_id, { phase: r.phase, message: r.message });
-  const turnsActive: boolean = !body.topic_key || !!qc.getQueryCache().find({ queryKey: turnsKey(body.topic_key), type: 'active' });
-  const plan = pullPlan(body, turnsActive);
-  if (r.patchedItems?.length) {
-    const have = new Set<string>(plan.all.map(pullId));
-    for (const p of patchedPulls(r.patchedItems, body.topic_key)) if (!have.has(pullId(p))) plan.all.push(p);
-  }
-  const settled: Promise<boolean> = settle(deps, plan, r, expectation(body, before, r.message), settleMs(body.kind)).catch(() => false);
+  const settled: Promise<boolean> = settleTrackedOp(qc, body, prevMeta?.before ?? before, r, o.peer);
   void settled.then(() => {
     if (mark) snapshotOptimisticGuard.release(mark);
     patchTracked(body.op_id, { settled: true });
@@ -222,9 +312,157 @@ export async function trackOp(
   return { phase: r.phase, message: r.message, settled };
 }
 
+/** 前台存在“等 Covey 确认”（timeout）或失联 waiting 操作时，低频复查回执的间隔（毫秒） */
+export const AWAITING_RECHECK_MS = 10_000;
+/** 收到 Covey 新同步（synced_at 前进）或窗口重聚焦时主动复查的最小冷却间隔（毫秒） */
+export const SYNC_RECHECK_COOLDOWN_MS = 5_000;
+
+function isRecheckableEntry(t: Tracked | undefined): boolean {
+  if (!t || !awaitingMeta.has(t.opId)) return false;
+  return t.phase === 'timeout' || (t.phase === 'waiting' && !activeTracks.has(t.opId));
+}
+
+/** 当前是否存在需要前台主动复查回执的待确认操作（timeout 或失联 waiting） */
+export function hasRecheckableOps(): boolean {
+  for (const opId of awaitingMeta.keys()) {
+    if (isRecheckableEntry(tracked.get(opId))) return true;
+  }
+  return false;
+}
+
+async function recheckSingleOp(qc: QueryClient, opId: string): Promise<void> {
+  if (rechecking.has(opId)) return;
+  const cur: Tracked | undefined = tracked.get(opId);
+  const meta: AwaitingMeta | undefined = awaitingMeta.get(opId);
+  if (!cur || !meta || !isRecheckableEntry(cur)) return;
+  rechecking.add(opId);
+  try {
+    const r: OutboxStatus = await fetchOutboxStatus(opId, { waitMs: 0, peer: meta.peer });
+    const verdict: TrackResult | null = parseOutboxStatus(r as { state: string; message?: string; patched?: unknown });
+    if (verdict) {
+      awaitingMeta.delete(opId);
+      patchTracked(opId, { phase: verdict.phase, message: verdict.message, settled: false, at: Date.now() });
+      await settleTrackedOp(qc, meta.body, meta.before, verdict, meta.peer);
+      patchTracked(opId, { settled: true });
+      return;
+    }
+    // 仍在发件箱等待执行（state === 'new'）：已进入 timeout（等 Covey 确认）的不闪回 waiting、不重开 60 秒轮询
+    if (cur.phase === 'timeout') return;
+    const nowMs: number = Date.now();
+    if (nowMs - meta.createdAt >= OP_WAIT_MS) {
+      patchTracked(opId, { phase: 'timeout', settled: true });
+      return;
+    }
+    void trackOp(qc, meta.body, {
+      peer: meta.peer,
+      quiet: meta.quiet,
+      ms: Math.max(1_000, OP_WAIT_MS - (nowMs - meta.createdAt)),
+      mark: null,
+    });
+  } catch (err) {
+    // 服务端明确 404（没有这条发件）时摘除，避免持续轮询已清理记录
+    if (httpStatusOf(err) === 404) awaitingMeta.delete(opId);
+  } finally {
+    rechecking.delete(opId);
+  }
+}
+
+/** 切回前台、恢复联网、窗口聚焦或 Covey 推进 synced_at 时复查所有待确认的 tracked op 并自动收敛 */
+export async function recheckAwaitingOps(qc: QueryClient): Promise<void> {
+  const targets: string[] = [];
+  for (const opId of awaitingMeta.keys()) {
+    if (isRecheckableEntry(tracked.get(opId))) targets.push(opId);
+  }
+  if (!targets.length) return;
+  await Promise.all(targets.map((opId: string) => recheckSingleOp(qc, opId)));
+}
+
+/**
+ * FEAT-059①：前台常驻监听待确认操作与 Covey 同步恢复。
+ * 有 timeout / 失联 waiting 操作时，随 synced_at 前进（5 秒冷却）、10 秒低频定时器、
+ * visibilitychange / online / focus 自动复查回执收敛；无待确认操作或切到后台时自动停表零开销。
+ */
+export function watchAwaitingOps(qc: QueryClient): () => void {
+  let timer: ReturnType<typeof globalThis.setTimeout> | undefined;
+  let lastAutoAt = 0;
+  let lastSyncedAt: string | null = getSyncedAt();
+  const visible = (): boolean =>
+    typeof document === 'undefined' || (!document.hidden && document.visibilityState !== 'hidden');
+  const stop = (): void => {
+    if (timer !== undefined) {
+      globalThis.clearTimeout(timer);
+      timer = undefined;
+    }
+  };
+  const arm = (): void => {
+    if (!visible() || !hasRecheckableOps()) {
+      stop();
+      return;
+    }
+    if (timer !== undefined) return;
+    timer = globalThis.setTimeout(() => {
+      timer = undefined;
+      if (!visible() || !hasRecheckableOps()) return;
+      lastAutoAt = Date.now();
+      void recheckAwaitingOps(qc);
+      arm();
+    }, AWAITING_RECHECK_MS);
+  };
+  const triggerNow = (respectCooldown: boolean): void => {
+    if (!visible() || !hasRecheckableOps()) return;
+    const nowMs: number = Date.now();
+    if (respectCooldown && nowMs - lastAutoAt < SYNC_RECHECK_COOLDOWN_MS) return;
+    lastAutoAt = nowMs;
+    stop();
+    void recheckAwaitingOps(qc);
+    arm();
+  };
+  const onTracked = (): void => {
+    arm();
+  };
+  listeners.add(onTracked);
+  const offSync: () => void = subscribeSyncMeta(() => {
+    const nextSyncedAt: string | null = getSyncedAt();
+    if (nextSyncedAt === lastSyncedAt) return;
+    lastSyncedAt = nextSyncedAt;
+    if (!nextSyncedAt) return;
+    triggerNow(true);
+  });
+  const onVis = (): void => {
+    if (visible()) triggerNow(false);
+    else stop();
+  };
+  const onOnline = (): void => {
+    triggerNow(false);
+  };
+  const onFocus = (): void => {
+    triggerNow(true);
+  };
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', onVis);
+  }
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('online', onOnline);
+    window.addEventListener('focus', onFocus);
+  }
+  arm();
+  return () => {
+    stop();
+    listeners.delete(onTracked);
+    offSync();
+    if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+      document.removeEventListener('visibilitychange', onVis);
+    }
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('focus', onFocus);
+    }
+  };
+}
+
 export function sendQuiet(qc: QueryClient, body: OutboxRequest): void {
   const mark: Optimistic | null = putOptimistic(qc, body);
-  postOutbox(body).then(
+  postOutboxReconciled(body).then(
     () => void trackOp(qc, body, { quiet: true, mark }),
     () => { if (mark) dropOptimistic(qc, mark); },
   );
@@ -255,7 +493,7 @@ export async function sendOp(
     const waitMs: number = shortOpWaitMs(body.kind);
     let posted: OutboxResponse;
     try {
-      posted = await postOutbox(body, waitMs > 0 || peer ? { ...(waitMs > 0 ? { waitMs } : {}), ...(peer ? { peer } : {}) } : undefined);
+      posted = await postOutboxReconciled(body, { waitMs, peer, gone });
     } catch (e) {
       if (mark) dropOptimistic(qc, mark);
       return { phase: 'unsent', message: errorText(e) };
@@ -270,7 +508,7 @@ export async function sendOp(
   const waitMs: number = shortOpWaitMs(body.kind);
   let posted: OutboxResponse;
   try {
-    posted = await postOutbox(body, waitMs > 0 || peer ? { ...(waitMs > 0 ? { waitMs } : {}), ...(peer ? { peer } : {}) } : undefined);
+    posted = await postOutboxReconciled(body, { waitMs, peer, gone });
   } catch (e) {
     return { phase: 'unsent', message: errorText(e) };
   }
@@ -309,7 +547,7 @@ function putShared(key: string, v: Shared | null): void {
   else shared.delete(key);
   sharedListeners.forEach((l: () => void) => l());
   if (v && v.phase !== 'sending' && v.phase !== 'waiting') {
-    window.setTimeout(() => {
+    globalThis.setTimeout(() => {
       if (shared.get(key) === v) putShared(key, null);
     }, SHARED_KEEP_MS);
   }

@@ -311,3 +311,37 @@ test('回执随带补丁（K5，OutboxStatus.patched）：数据已经在库里�
   assert.ok(q.calls.length <= 9, `问了 ${q.calls.length} 次`);
   assert.match(read('cv/sendOp.ts'), /\(\) => void trackOp\(qc, body, \{ quiet: true/u);
 });
+
+test('T503-2 纯函数对账：4xx（非 408）直拒不探，网络/408/5xx 按退避探测并在 200/404 时立刻收口', async () => {
+  const errWith = (status, msg = 'err') => Object.assign(new Error(msg), { response: { status } });
+  assert.equal(K.httpStatusOf(errWith(409)), 409);
+  assert.equal(K.httpStatusOf(new Error('Network Error')), null);
+  assert.equal(K.isDefiniteClientReject(errWith(400)), true);
+  assert.equal(K.isDefiniteClientReject(errWith(404)), true);
+  assert.equal(K.isDefiniteClientReject(errWith(409)), true);
+  assert.equal(K.isDefiniteClientReject(errWith(429)), true);
+  assert.equal(K.isDefiniteClientReject(errWith(408)), false, '408 超时可能已入队，须对账');
+  assert.equal(K.isDefiniteClientReject(errWith(502)), false);
+  assert.equal(K.isDefiniteClientReject(new Error('Network Error')), false);
+
+  // 1) 4xx 客户端拒收：0 次探测直接 null
+  const c400 = clock(() => ({ op_id: 'op1', kind: 'say', state: 'done', message: '', created_at: '' }));
+  assert.equal(await K.reconcilePostError({ sleep: c400.sleep, status: (id) => c400.status(id, 0) }, 'op1', errWith(400)), null);
+  assert.equal(c400.calls.length, 0);
+
+  // 2) 网络报错后第 2 次探到 new：按 POST_RECONCILE_DELAYS_MS 退避并返回
+  const cRetry = clock((_t, n) => (n === 1 ? new Error('ECONNRESET') : { op_id: 'op2', kind: 'say', state: 'new', message: '', created_at: '' }));
+  const got = await K.reconcilePostError({ sleep: cRetry.sleep, status: (id) => cRetry.status(id, 0) }, 'op2', new Error('Network Error'));
+  assert.equal(got?.state, 'new');
+  assert.deepEqual(cRetry.sleeps, [K.POST_RECONCILE_DELAYS_MS[1]]);
+
+  // 3) 网络报错后探到 404：确认未落库，立刻停探
+  const c404 = clock(() => errWith(404, '没有这条发件'));
+  assert.equal(await K.reconcilePostError({ sleep: c404.sleep, status: (id) => c404.status(id, 0) }, 'op3', new Error('Network Error')), null);
+  assert.equal(c404.calls.length, 1);
+
+  // 4) 持续断网：探测次数有严格上限
+  const cOff = clock(() => new Error('Failed to fetch'));
+  assert.equal(await K.reconcilePostError({ sleep: cOff.sleep, status: (id) => cOff.status(id, 0) }, 'op4', new Error('Failed to fetch')), null);
+  assert.equal(cOff.calls.length, K.POST_RECONCILE_DELAYS_MS.length);
+});
