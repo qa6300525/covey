@@ -427,6 +427,7 @@
 | `core/subagents.py` | Persistent subagent tracker for Codex sub-agents (and grandchildren) |
 | `core/switches.py` | The optional switches: what a new service starts with, the 演示套餐, and which a service has set |
 | `core/task_processes.py` | What a task's commands leave running once its Harness has closed, found by the marker its runner puts in its … |
+| `core/task_stop.py` | The owner's stop of a task in its task runner |
 | `core/text.py` | Text shown on a card from what a task or a tool said: secrets hidden, bounded, escaped |
 | `core/timing.py` | Millisecond timing of the live flows |
 | `core/toml_compat.py` | A TOML reader for Python 3.10, which has no tomllib |
