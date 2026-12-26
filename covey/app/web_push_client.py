@@ -250,6 +250,7 @@ class Client:
             "semaphore_timeouts": 0,
         }
         self.loaded, self.config, self.stamp = 0.0, None, None
+        self._refusals = 0
 
     def _now(self) -> float:
         return time.monotonic() if self._clock is None else float(self._clock())
@@ -543,19 +544,16 @@ class Client:
     def settings(self) -> web_sync.Config:
         now = time.monotonic()
         with self._config_lock:
-            cached, loaded, old_stamp = self.config, self.loaded, self.stamp
-        if cached is not None and now - loaded <= CHECK_SECONDS:
-            return cached
+            old, known, refusals = self.config, self.stamp, self._refusals
+            if old is not None and now - self.loaded <= CHECK_SECONDS:
+                return old
         stamp = config_stamp()
-        if cached is not None and stamp == old_stamp:
-            with self._config_lock:
-                if self.config is cached and self.stamp == old_stamp:
-                    self.loaded = now
-            return cached
-        fresh = web_sync.load_config()
+        config = web_sync.load_config() if old is None or stamp != known else old
         with self._config_lock:
-            self.config, self.stamp, self.loaded = fresh, stamp, now
-        return fresh
+            if self.config is not None and (self._refusals != refusals or self.config is not old):
+                return self.config  # Another thread put a newer one there, or auth failed, as this read went on.
+            self.config, self.loaded, self.stamp = config, now, stamp
+        return config
 
     def known(self, name, default):
         """The config's ``name`` (push_seconds, poll_seconds) as last read, ``default`` before the first read: no file is touched,
@@ -679,7 +677,7 @@ class Client:
             retry_after = parse_retry_after(resp_headers.get("retry-after")) if status in (429, 503) else None
             if status in AUTH_RESET_STATUSES:
                 with self._config_lock:
-                    self.loaded, self.stamp = 0.0, None  # Auth rejected: reload config/key on the next request.
+                    self.loaded, self.stamp, self._refusals = 0.0, None, self._refusals + 1  # Auth rejected: reload config/key on the next request.
             self._note_http_failure(status, retry_after, is_long_poll=is_long_poll)
             raise WebError(f"http {status}", status, retry_after=retry_after)
         self._note_success(is_long_poll=is_long_poll)

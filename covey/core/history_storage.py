@@ -6,8 +6,9 @@ from __future__ import annotations
 import datetime as _dt
 import functools
 import gzip
+import itertools
 import threading
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -116,6 +117,20 @@ def history_lines(path: Path, newest_first=False):
         yield from chunk
 
 
+def user_line_known(path: Path, message_ids, rows: int = 50) -> bool:
+    """Whether one of the newest ``rows`` lines of the history is a user's of one of ``message_ids``. Read from the end: the
+    archived segments (.jsonl.gz) are not unpacked while the newer lines are enough."""
+    with closing(history_lines(path, newest_first=True)) as lines:  # Closed early, it lets go of the history's lock.
+        for line in itertools.islice(lines, rows):
+            try:
+                row = fast_json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, dict) and row.get("role") == "user" and str(row.get("message_id") or "") in message_ids:
+                return True
+    return False
+
+
 CHAT_ROLES = ("user", "assistant")
 
 
@@ -202,6 +217,7 @@ def append_history(path: Path, role: str, content: str, event: dict[str, Any] | 
             "sender",
             "user_agent",
             "job_id",
+            "source_op",
         ):
             value = event.get(key)
             if value not in (None, "", [], {}):
@@ -209,11 +225,22 @@ def append_history(path: Path, role: str, content: str, event: dict[str, Any] | 
     append_private_text(path, fast_json.dumps_str(record) + "\n")
 
 
+def append_user_once(path: Path, message_ids, content: str, event: dict[str, Any]) -> bool:
+    """``append_history`` of the user's line ``content``, unless one of the newest lines is already of one of ``message_ids``
+    (``user_line_known``); whether it was written. Of two threads that come with the same words one writes: the look and the
+    write are under a lock of their own, not the history's (a thread inside HISTORY_LOCK's ``shared`` must not enter it again:
+    a compression waiting for it would hold both for ever)."""
+    with resource_lock("user-line", Path(path).absolute()):
+        if user_line_known(path, message_ids):
+            return False
+        append_history(path, "user", content, event)
+        return True
+
+
 def recent_history(path: Path, limit: int = 12) -> list[dict[str, Any]]:
     rows = []
     try:
         # Explicit close releases the per-history lock even on an early break.
-        from contextlib import closing
         with closing(history_lines(path, newest_first=True)) as lines:
             for line in lines:
                 try:
@@ -236,7 +263,6 @@ def recent_rounds(path: Path, rounds: int) -> list[dict[str, Any]]:
     """The last `rounds` rounds (each ends with an assistant reply), plus any newer user rows."""
     rows, replies = [], 0
     try:
-        from contextlib import closing
         with closing(history_lines(path, newest_first=True)) as lines:
             for line in lines:
                 try:

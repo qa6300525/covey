@@ -223,7 +223,10 @@ def _serve(setup, directory) -> _Inbox:
 
     def serve():
         while not stop.is_set():
-            runner_ipc.take_inbox(gateway, app, job, ctx, directory)
+            try:
+                runner_ipc.take_inbox(gateway, app, job, ctx, directory)
+            except OSError as exc:  # The run directory's disk failed for a moment: a thread that ended here takes no 停止 any more.
+                gateway.runtime.log(f"runner inbox not read, asked again: {type(exc).__name__} errno={exc.errno}")
             if woken is None:
                 stop.wait(0.3)
             else:

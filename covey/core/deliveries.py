@@ -30,8 +30,12 @@ from pathlib import Path
 from covey.core.attachments import without_original
 from covey.core.locks import resource_lock
 from covey.core.process_env import env_flag
-from covey.core.run_dir import ACKS, EXIT, INBOX, OP
+from covey.core.run_dir import ACKS, EXIT, OP, runner_gone, withdraw
 from covey.core.state import keyed_json_path, read_each, read_json, write_json
+
+# A queued message's delivery id: this prefix and its message id (app/steering.py steer_queued_job; app/relay_targets.py
+# hand-on of a reply in a topic).
+QUEUED_STEER = "queued-steer-"
 
 # A topic's message sent while the topic's task runs goes into that task as a supplement (app/submission.py
 # steers_on_arrival), unless 0: then it is queued as the next round, as before (docs/configuration.md).
@@ -136,11 +140,25 @@ def end_unread(state_dir, job_key, since=0.0):
     return ended
 
 
+# The statuses of a supplement that went, or may still go or have gone, into its task.
+ACTIVE = ("submitting", "held", "sent", "read", "uncertain")
+
+
+def job_has_active_delivery(state_dir, job_key, *, exclude_token="", since=0.0) -> bool:
+    """Whether a supplement of someone's words, other than ``exclude_token``'s, went or may have gone into the task ``job_key``
+    (``ACTIVE``; the Bridge's own, ``internal``, are nobody's). Records last written before ``since`` (less CLOCK_SLACK) are
+    not read, as in ``end_unread``."""
+    since = float(since or 0) - CLOCK_SLACK
+    records = [read_delivery(path) for path in written_since(state_dir, since) if path.stem != exclude_token]
+    return any(isinstance(record, dict) and record.get("job_key") == job_key and record.get("status") in ACTIVE
+               and not internal(record) for record in records)
+
+
 def marked(record) -> bool:
     """Whether ``record`` waits to be queued as a turn of its own: a butler supplement's ``requeue_auto``, or a topic's
-    message's that went in as it arrived, ``requeue_next`` (``on_arrival``; its own name, so a release before it, which
+    message's that went in as it arrived, ``requeue_next`` (``in_topic``; its own name, so a release before it, which
     reads every ``requeue_auto`` as the butler's, leaves it to its receipt's 重新排队)."""
-    return bool(record.get("requeue_next") if on_arrival(record) else record.get("requeue_auto"))
+    return bool(record.get("requeue_next") if in_topic(record) else record.get("requeue_auto"))
 
 
 def lost(state_dir, job_key=None, since=0.0):
@@ -175,8 +193,9 @@ def _late_ack(record):
         return read_json(Path(run_dir) / ACKS / (op + ".json"))
     except (OSError, ValueError):
         pass
-    directory = Path(run_dir)
-    if (directory / EXIT).exists() and (directory / INBOX / (op + ".json")).exists():
+    # Past exit.json, or dead without one (killed). Taken back, not only seen there: a runner past exit.json whose inbox thread is
+    # still at work cannot take it after this.
+    if ((Path(run_dir) / EXIT).exists() or runner_gone(Path(run_dir))) and withdraw(run_dir, op):
         return {"ok": False, "refused": True, "error": "任务已结束，补充没有发出"}
     return None
 
@@ -206,6 +225,33 @@ def on_arrival(record) -> bool:
     app/steering.py steer_on_arrival), not by a click: its receipt, the message's queued card, is marked ``auto``."""
     receipt = record.get("receipt") if isinstance(record, dict) else None
     return isinstance(receipt, dict) and receipt.get("kind") == "job" and receipt.get("auto") is True
+
+
+def handed(record) -> bool:
+    """Whether ``record`` is of words handed into a topic's running task without a receipt card (the web page's say, or a
+    forwarded message into a topic): ``requeue`` names ``topic: True``, so a refusal queues them in that topic rather than
+    through the butler's reply path."""
+    again = record.get("requeue") if isinstance(record, dict) else None
+    return isinstance(again, dict) and again.get("topic") is True and not record.get("receipt")
+
+
+def in_topic(record) -> bool:
+    """Whether ``record`` is a topic's words (arrived there with a receipt, or handed in from the web page)."""
+    return on_arrival(record) or handed(record)
+
+
+def bound(record) -> bool:
+    """Whether the page bound ``record``'s words to the one turn it showed (``target_job_id``, app/web_ops.py say; a lead's
+    wake-up is not such a turn). Its page was told they may have arrived and may have sent them again since: found refused
+    only later, they are said to be lost, never queued as a turn of their own."""
+    again = record.get("requeue") if isinstance(record, dict) else None
+    return isinstance(again, dict) and again.get("bound") is True
+
+
+def internal(record) -> bool:
+    """Whether ``record`` is a supplement the Bridge sent on its own (``internal``: a reminder to the model, not anyone's
+    words): never queued again and never said when its turn does not read it."""
+    return isinstance(record, dict) and record.get("internal") is True
 
 
 def unread(record) -> bool:
