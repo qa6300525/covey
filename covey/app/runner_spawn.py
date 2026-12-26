@@ -21,7 +21,7 @@ from covey.core.state import ensure_private_dir, read_json, write_json
 from covey.app import idle_compaction
 from covey.app.task_card import StreamingReply
 from covey.core.jobs import BridgeReplyJob
-from covey.core.process import process_identity, signal_group
+from covey.core.process import open_log_fd, process_identity, signal_group
 from covey.core.run_dir import (ACKS, DONE, EXIT, HANDOFF, INBOX, LOG, REPLIES, REQUESTS, RUNNER, WAKE,
                                          queued_path, read_steady, run_dir, runner_here as here, runner_info)
 from covey.core.task_processes import OWNER_JOB_ENV, OWNER_TOPIC_ENV, format_owner_job
@@ -203,14 +203,11 @@ def _spawn(runtime, directory: Path, *args, job=None, ctx=None):
     # The runner is the bridge's own release: the same code from start to delivery.
     release = Path(runtime.script_path).resolve().parents[1]
     command = [sys.executable, "-B", str(release / "bin" / "covey_runner.py"), "--run-dir", str(directory), *args]
-    fd = os.open(directory / LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-    try:
+    with open_log_fd(directory / LOG) as fd:
         # Its own session: stopping the bridge's process group never reaches it. Its cwd is its run
         # directory, which exists: the bridge's (a NAS checkout) once failed to read at interpreter start.
         process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=fd, stderr=fd, cwd=directory,
                                    start_new_session=True, env=runner_env(job=job, ctx=ctx))
-    finally:
-        os.close(fd)
     try:
         threading.Thread(target=process.wait, daemon=True, name="task-runner-reaper").start()
     except BaseException:

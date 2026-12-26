@@ -182,13 +182,49 @@ def load_config(path=None) -> Config:
 
 # -- items ----------------------------------------------------------------------------------------------------------------------
 
+def _has_nul(value) -> bool:
+    """Whether a payload tree contains a literal U+0000 in any string (keys included). Short-circuits on the first hit."""
+    if isinstance(value, str):
+        return "\x00" in value
+    if isinstance(value, dict):
+        return any(_has_nul(key) or _has_nul(val) for key, val in value.items())
+    if isinstance(value, (list, tuple)):
+        return any(_has_nul(val) for val in value)
+    return False
+
+
+def _strip_nul(value):
+    if isinstance(value, str):
+        return value.replace("\x00", "")
+    if isinstance(value, dict):
+        return {key.replace("\x00", "") if isinstance(key, str) else key: _strip_nul(val) for key, val in value.items()}
+    if isinstance(value, list):
+        return [_strip_nul(val) for val in value]
+    if isinstance(value, tuple):
+        return tuple(_strip_nul(val) for val in value)
+    return value
+
+
+def strip_nul(value):
+    """递归删掉出站同步载荷里的字面 NUL（U+0000）；没有 NUL 时原样返回同一对象（不重建容器）。
+
+    PostgreSQL 的 jsonb 不接受 ``\\u0000``（服务端报 ``22P05``、整批 HTTP 500），而一轮 turn 的正文或进度里
+    可能混进 NUL；不剥掉它，这一批就永远发不出去。只删真实的 NUL 字符，文本里写成六个字符的 ``\\u0000``
+    转义不动。"""
+    return _strip_nul(value) if _has_nul(value) else value
+
+
 def rev(data) -> str:
     """The hash of an item's data."""
     return hashlib.sha1(fast_json.dumps_bytes(data, sort_keys=True, default=str)).hexdigest()[:16]
 
 
 def item(kind, key, data) -> dict:
-    return {"type": kind, "key": str(key), "rev": rev(data), "data": data}
+    # Clean NUL before hashing so the rev matches the bytes actually sent. The key is cleaned too (a key with NUL would
+    # itself be rejected by the page's database); strip_nul returns the same object when there is no NUL.
+    clean_data = strip_nul(data)
+    clean_key = strip_nul(str(key))
+    return {"type": kind, "key": clean_key, "rev": rev(clean_data), "data": clean_data}
 
 
 def clip(text) -> str:

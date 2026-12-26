@@ -7,6 +7,7 @@ the configured mount. No imports from the NAS are needed while waiting for it.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -57,7 +58,7 @@ def manager_log(root):
     when it cannot be opened, so a log problem never keeps the Manager from starting."""
     try:
         Path(root).mkdir(parents=True, exist_ok=True, mode=0o700)
-        return os.open(Path(root) / 'manager.log', os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        return os.open(Path(root) / 'manager.log', os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_CLOEXEC, 0o600)
     except OSError:
         return subprocess.DEVNULL
 
@@ -134,26 +135,69 @@ def _peer_uid(conn):
     return None
 
 
-def serve(sock, snapshot, stop):
+def serve(sock, snapshot, stop, log=None):
     """Answer each connection on a listening health socket with ``snapshot()`` as JSON until ``stop``,
     to this user's processes only. The Bridge's and the Manager's health servers use it too."""
+    def emit(msg):
+        if len(msg) > 240:
+            msg = msg[:237] + '...'
+        try:
+            if log is not None:
+                log(msg)
+            else:
+                print(msg, file=sys.stderr, flush=True)
+        except (OSError, ValueError):
+            pass
+
     sock.listen(4)
     sock.settimeout(.5)
+    last_accept_err = None
     while not stop.is_set():
         try:
             conn, _ = sock.accept()
         except socket.timeout:
             continue
-        except OSError:
-            return
-        with conn:
+        except OSError as exc:
+            if stop.is_set():
+                return
+            try:
+                fileno = sock.fileno()
+            except OSError:
+                return
+            if isinstance(fileno, int) and fileno < 0:
+                return
+            err_key = f'{type(exc).__name__}:{exc.errno}'
+            if err_key != last_accept_err:
+                emit(f'health accept failed: {type(exc).__name__}: {exc}')
+                last_accept_err = err_key
+            if stop.wait(0.2):
+                return
+            continue
+        last_accept_err = None
+        try:
             conn.settimeout(1)
             try:
                 uid = _peer_uid(conn)
-                if uid == os.getuid():
-                    conn.sendall(json.dumps(snapshot()).encode())
-            except (OSError, ValueError):
+            except OSError:
+                continue
+            if uid != os.getuid():
+                continue
+            try:
+                payload = json.dumps(snapshot()).encode()
+            except Exception as exc:  # noqa: BLE001 - isolate snapshot errors so the health thread stays alive
+                emit(f'health snapshot failed: {type(exc).__name__}: {exc}')
+                continue
+            try:
+                conn.sendall(payload)
+            except OSError:
                 pass
+        except OSError as exc:
+            emit(f'health connection failed: {type(exc).__name__}: {exc}')
+        finally:
+            try:
+                conn.close()
+            except OSError as exc:
+                emit(f'health connection close failed: {type(exc).__name__}: {exc}')
 
 
 class _ManagerWatch:
@@ -216,7 +260,9 @@ class _ManagerWatch:
                                                'LARK_BRIDGE_REQUIRED_MOUNT': cfg['mountpoint']})
         finally:
             if log != subprocess.DEVNULL:
-                os.close(log)
+                closing, log = log, subprocess.DEVNULL
+                with contextlib.suppress(OSError):
+                    os.close(closing)
         self.spawned_at = time.monotonic()
         status['recoveries'] += 1
         self.failures += 1
