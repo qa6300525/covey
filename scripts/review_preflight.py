@@ -53,6 +53,9 @@ CORE_INVARIANT_MODULES = (
     "test_core_invariants",
 )
 MAX_SHOWN_FILES = 50
+# Node's default --test concurrency uses host os.availableParallelism() (e.g. 216 on a cgroup-capped container),
+# launching every test file at once and triggering CPU throttling; cap multi-file runs by test_host.JOBS.
+WEB_TEST_JOBS: int | None = None
 
 
 @dataclass(frozen=True)
@@ -247,7 +250,16 @@ def run_python_tests(tree: Path, *, base_sha: str | None = None, full: bool = Fa
     }
 
 
-def run_web_checks(tree: Path, build_targets: tuple[str, ...] = ()) -> dict:
+def web_test_concurrency(file_count: int, jobs: int | None = None) -> int | None:
+    """Return ``--test-concurrency`` cap for multi-file ``node --test`` runs, or None for a single file."""
+    if file_count <= 1:
+        return None
+    cap = WEB_TEST_JOBS if WEB_TEST_JOBS is not None else test_host.JOBS
+    limit = min(int(jobs), int(cap)) if (jobs is not None and jobs > 0) else int(cap)
+    return max(1, min(limit, file_count))
+
+
+def run_web_checks(tree: Path, build_targets: tuple[str, ...] = (), *, jobs: int | None = None) -> dict:
     t0 = time.perf_counter()
     scripts_dir = tree / "web" / "scripts"
     test_files = sorted(str(p) for p in scripts_dir.glob("*.test.mjs")) if scripts_dir.is_dir() else []
@@ -255,9 +267,21 @@ def run_web_checks(tree: Path, build_targets: tuple[str, ...] = ()) -> dict:
     ok = True
     node = shutil.which("node")
     if test_files and node:
-        p = subprocess.run([node, "--test", *test_files], cwd=tree, capture_output=True, text=True, timeout=300)
-        steps.append({"step": "node_test", "ok": p.returncode == 0, "files": len(test_files),
-                      "tail": "\n".join((p.stdout + "\n" + p.stderr).strip().splitlines()[-15:])})
+        concurrency = web_test_concurrency(len(test_files), jobs=jobs)
+        cmd = [node, "--test"]
+        if concurrency is not None:
+            cmd.append(f"--test-concurrency={concurrency}")
+        cmd.extend(test_files)
+        p = subprocess.run(cmd, cwd=tree, capture_output=True, text=True, timeout=300)
+        step = {
+            "step": "node_test",
+            "ok": p.returncode == 0,
+            "files": len(test_files),
+            "tail": "\n".join((p.stdout + "\n" + p.stderr).strip().splitlines()[-15:]),
+        }
+        if concurrency is not None:
+            step["concurrency"] = concurrency
+        steps.append(step)
         if p.returncode != 0:
             ok = False
     npm = shutil.which("npm")
@@ -406,7 +430,7 @@ def preflight(repo: Path, options: PreflightOptions | None = None) -> dict:
             f_py = pool.submit(run_python_tests, target_tree, base_sha=base_sha if not effective_full else None,
                                full=effective_full, modules=selected_modules if not effective_full else None,
                                jobs=opts.jobs, isolated=opts.isolated)
-            f_web = pool.submit(run_web_checks, target_tree, opts.web_build) if run_web else None
+            f_web = pool.submit(run_web_checks, target_tree, opts.web_build, jobs=opts.jobs) if run_web else None
             f_xrel = pool.submit(run_cross_release, target_tree, opts.live_release, opts.jobs) if run_xrel else None
 
             py_res = f_py.result()

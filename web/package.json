@@ -40,7 +40,7 @@
     "test:tags": "node --test scripts/short-tags.test.mjs",
     "test:scroll": "node --test scripts/scroll-follow.test.mjs",
     "test:composer": "node --test scripts/composer-text.test.mjs",
-    "test:switch": "node --test scripts/switch-config.test.mjs",
+    "test:switch": "node --import ./scripts/alias.mjs --test scripts/switch-config.test.mjs",
     "test:rich": "node --test scripts/rich-text.test.mjs",
     "test:md-table": "node --test scripts/markdown-table.test.mjs",
     "test:rail": "node --test scripts/jump-rail.test.mjs",

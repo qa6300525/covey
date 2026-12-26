@@ -45,6 +45,7 @@ from pathlib import Path
 
 SCRIPT = Path(__file__).resolve()
 STATE = "covey-land"  # Under the shared git directory.
+LEDGER = "test-ledger.jsonl"  # Under STATE: flaky-pass entries recorded by the driver.
 MAP = "tests/test_map.json"
 WAIT = 540  # Seconds submit and wait wait by default: under a shell tool's ten minutes.
 REMOTE, MAIN = "origin", "main"
@@ -57,9 +58,13 @@ HOOK = "covey.land-hook"
 # batch's full run (T1174). A clone without them (a test's) skips the gate.
 GATE = ("test_glossary", "test_privacy_check", "test_copy")
 GATE_SECONDS = 300
+FAILED_SHOWN = 5  # Flaky failures named in driver output; the rest counted.
+FLAKY_DETAIL_LIMIT = 240  # Max characters kept for a flaky first-run key error line.
 # unittest's lines as test_map.py prints them: "FAIL: name (test_x.Case.test_y)", and a module whose child process
 # ended without its report "ERROR: test_x (exit code 3)".
 FAILED = re.compile(r"^(?:FAIL|ERROR): (?:.*?\((test_\w+(?:\.\w+)+)\)|(test_\w+) \()", re.M)
+PASSED_SECOND_TIME = re.compile(r"^passed the second time: .+? \(failed the first time: ([^)]+)\)\s*$", re.M)
+FIRST_RUN_MARKER = "# first-run failure: "
 
 
 class LandError(Exception):
@@ -219,7 +224,136 @@ def suite(batch: Path, why: str, paths=(), diff=None) -> tuple[bool, set[str], s
     # test_map.py prints the first run's failures, then, when it retried, the retried modules' own: the last say.
     last = out.rfind("retrying the failed module")
     final = out[last:] if last >= 0 else out
-    return code == 0, {test or module for test, module in FAILED.findall(final)}, "\n".join(out.splitlines()[-30:])
+    final_failed = {test or module for test, module in FAILED.findall(final)}
+    lines = out.splitlines()
+    tail_lines = lines[-30:]
+    if len(lines) > 30:
+        head_out = out[:last] if last >= 0 else out
+        retried_ids, _ = parse_python_retried(out)
+        wanted = list(dict.fromkeys([*retried_ids, *sorted(final_failed)]))
+        if wanted:
+            tail_text = "\n".join(tail_lines)
+            already = {item["test"]: item["error"] for item in python_failure_details(tail_text, wanted)}
+            extra = [
+                f"{FIRST_RUN_MARKER}{detail['test']} | {detail['error']}"
+                for detail in python_failure_details(head_out, wanted)
+                if detail["error"] and not already.get(detail["test"])
+            ]
+            if extra:
+                tail_lines = extra + tail_lines
+    return code == 0, final_failed, "\n".join(tail_lines)
+
+
+def clip_text(text: str, limit: int = FLAKY_DETAIL_LIMIT) -> str:
+    """Fold whitespace and trim ``text`` to ``limit`` characters, marking truncation with an ellipsis."""
+    clean = " ".join(text.split())
+    return clean if len(clean) <= limit else clean[:limit - 1] + "…"
+
+
+def format_flaky_item(item: dict[str, str]) -> str:
+    """Format one structured flaky record into a readable identifier naming check, script and test case."""
+    check_name = item.get("check", "")
+    file_path = item.get("file", "")
+    test_name = item.get("test", "")
+    if check_name == "tests":
+        return test_name or file_path or "tests"
+    body = f"{file_path} :: {test_name}" if file_path and test_name and test_name != file_path else (test_name or file_path)
+    if check_name and body:
+        return f"{check_name}: {body}"
+    return check_name or body
+
+
+def python_failure_details(output: str, tests) -> list[dict[str, str]]:
+    """Extract key first-run error lines per Python test id from ``test_map.py`` / unittest output."""
+    ordered = list(dict.fromkeys(tests))
+    if not ordered:
+        return []
+    wanted = set(ordered)
+    errors: dict[str, str] = {}
+    lines = output.splitlines()
+    for line in lines:
+        if line.startswith(FIRST_RUN_MARKER):
+            body = line[len(FIRST_RUN_MARKER):]
+            if " | " in body:
+                tid, err = body.split(" | ", 1)
+                if tid in wanted and err.strip():
+                    errors[tid] = clip_text(err)
+    current = ""
+    buf: list[str] = []
+
+    def flush() -> None:
+        nonlocal current, buf
+        if current and current in wanted and current not in errors:
+            picked = ""
+            for raw in reversed(buf):
+                s = raw.strip()
+                if not s or set(s) <= {"-", "="} or s.startswith(("Traceback ", "File \"", "Ran ")):
+                    continue
+                picked = clip_text(s)
+                break
+            if picked:
+                errors[current] = picked
+        current, buf = "", []
+
+    for line in lines:
+        if line.startswith(("retrying the failed module", "passed the second time:")):
+            flush()
+            break
+        if match := FAILED.match(line):
+            flush()
+            current = match.group(1) or match.group(2) or ""
+            continue
+        if current:
+            if set(line.strip()) == {"="} and len(line.strip()) >= 10:
+                flush()
+            else:
+                buf.append(line)
+    flush()
+    return [
+        {"check": "tests", "file": f"tests/{tid.split('.')[0]}.py", "test": tid, "error": errors.get(tid, "")}
+        for tid in ordered
+    ]
+
+
+def parse_python_retried(output: str) -> tuple[list[str], list[dict[str, str]]]:
+    """Return ``(retried_test_ids, details)`` for modules ``test_map.py`` retried and passed on the second run."""
+    names: list[str] = []
+    for match in PASSED_SECOND_TIME.finditer(output):
+        for item in match.group(1).split(","):
+            tid = item.strip()
+            if tid and tid not in names:
+                names.append(tid)
+    if not names:
+        return [], []
+    head = output[:pos] if (pos := output.rfind("retrying the failed module")) >= 0 else output
+    return names, python_failure_details(head + "\n" + output, names)
+
+
+def record_flaky_ledger(state: Path, ledger_rel: str, root: Path, why: str, command: str,
+                        scope: list[str], details: list[dict[str, str]], seconds: float) -> None:
+    """Append a flaky-pass record to ``state / ledger_rel`` so ``test_map.py flaky`` aggregates retried failures."""
+    if not details:
+        return
+    flaky_names = list(dict.fromkeys(format_flaky_item(item) for item in details))
+    head = git("rev-parse", "--short", "HEAD", cwd=root, check=False).strip()
+    stamp = now()
+    record = {
+        "start": stamp,
+        "end": stamp,
+        "seconds": round(seconds, 1),
+        "why": why,
+        "command": command,
+        "scope": scope,
+        "head": head,
+        "tree": "",
+        "result": "pass",
+        "flaky": flaky_names,
+        "flaky_details": details,
+    }
+    ledger_path = state / ledger_rel
+    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(ledger_path, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
 def modules(tests) -> list[str]:
@@ -304,8 +438,20 @@ def drive(cwd=None, why_prefix="批量合入") -> int:
             why = f"{why_prefix}：{'、'.join(names)}"
             write(state / "driver.json", {"pid": os.getpid(), "at": now(), "base": base, "batch": names,
                                           "phase": "full suite"})
+            suite_began = time.monotonic()
             passed, failed, tail = suite(batch, why)
             notes = {}
+            retried_names, retried_details = parse_python_retried(tail)
+            if retried_names:
+                notes["flaky"] = list(dict.fromkeys([*notes.get("flaky", ()), *retried_names]))
+                notes["flaky_details"] = [*notes.get("flaky_details", ()), *retried_details]
+                for item in retried_details[:FAILED_SHOWN]:
+                    err = f": {item['error']}" if item.get("error") else ""
+                    print(f"flaky test passed on retry ({format_flaky_item(item)}){err}", flush=True)
+                if len(retried_details) > FAILED_SHOWN:
+                    print(f"…and {len(retried_details) - FAILED_SHOWN} more flaky tests", flush=True)
+                record_flaky_ledger(state, LEDGER, batch, why, "suite_retry", modules(retried_names),
+                                    retried_details, time.monotonic() - suite_began)
             if not passed:
                 if not failed:  # Red without a test id (a crash before any test): the batch cannot land.
                     for entry, _ in applied:
@@ -326,7 +472,18 @@ def drive(cwd=None, why_prefix="批量合入") -> int:
                         finish(state, applied[index][0], "kicked", cwd=cwd, reason="tests", failed=sorted(breaks),
                                tail=tail, note="整批全量里这些测试失败，二分下来是这个分支带进来的；修好后重新交卷")
                         continue
-                    notes["flaky"] = sorted(failed)  # Failed in the full run only, not again.
+                    chance_list = sorted(failed)
+                    chance_details = python_failure_details(tail, chance_list)
+                    notes["flaky"] = list(dict.fromkeys([*notes.get("flaky", ()), *chance_list]))
+                    if chance_details:
+                        notes["flaky_details"] = [*notes.get("flaky_details", ()), *chance_details]
+                        for item in chance_details[:FAILED_SHOWN]:
+                            err = f": {item['error']}" if item.get("error") else ""
+                            print(f"flaky test passed on bisect rerun ({format_flaky_item(item)}){err}", flush=True)
+                        if len(chance_details) > FAILED_SHOWN:
+                            print(f"…and {len(chance_details) - FAILED_SHOWN} more flaky tests", flush=True)
+                        record_flaky_ledger(state, LEDGER, batch, why, "suite_bisect", modules(chance_list),
+                                            chance_details, time.monotonic() - suite_began)
                 git("checkout", "-q", "--detach", "-f", applied[-1][1], cwd=batch)
             if git("status", "--porcelain", "--", MAP, cwd=batch).strip():
                 git("add", "--", MAP, cwd=batch)
