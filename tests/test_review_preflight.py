@@ -199,6 +199,104 @@ class CacheAndGatingTests(unittest.TestCase):
             ["test_harness_switch", "test_launch", "test_alpha", "test_beta", "test_gamma"],
         )
 
+    def test_run_web_checks_caps_node_test_concurrency_by_web_test_jobs(self):
+        tree = self.root / "web-multi"
+        scripts_dir = tree / "web" / "scripts"
+        scripts_dir.mkdir(parents=True)
+        for name in ("a.test.mjs", "b.test.mjs", "c.test.mjs"):
+            (scripts_dir / name).write_text("", encoding="utf-8")
+        seen_cmds: list[list[str]] = []
+
+        def fake_run(cmd, **kw):
+            seen_cmds.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+
+        with (
+            mock.patch.object(rp, "WEB_TEST_JOBS", 2),
+            mock.patch.object(rp.shutil, "which", side_effect=lambda name: "/usr/bin/node" if name == "node" else None),
+            mock.patch.object(rp.subprocess, "run", side_effect=fake_run),
+        ):
+            res = rp.run_web_checks(tree)
+        self.assertTrue(res["ok"])
+        self.assertEqual(len(seen_cmds), 1)
+        self.assertEqual(seen_cmds[0][:3], ["/usr/bin/node", "--test", "--test-concurrency=2"])
+        self.assertEqual(res["steps"][0]["concurrency"], 2)
+
+    def test_run_web_checks_respects_lower_jobs_arg_and_caps_higher_jobs_arg(self):
+        tree = self.root / "web-jobs"
+        scripts_dir = tree / "web" / "scripts"
+        scripts_dir.mkdir(parents=True)
+        for idx in range(5):
+            (scripts_dir / f"t{idx}.test.mjs").write_text("", encoding="utf-8")
+        seen_cmds: list[list[str]] = []
+
+        def fake_run(cmd, **kw):
+            seen_cmds.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+
+        with (
+            mock.patch.object(rp, "WEB_TEST_JOBS", 3),
+            mock.patch.object(rp.shutil, "which", side_effect=lambda name: "/usr/bin/node" if name == "node" else None),
+            mock.patch.object(rp.subprocess, "run", side_effect=fake_run),
+        ):
+            res_low = rp.run_web_checks(tree, jobs=2)
+            res_high = rp.run_web_checks(tree, jobs=16)
+        self.assertTrue(res_low["ok"])
+        self.assertTrue(res_high["ok"])
+        self.assertIn("--test-concurrency=2", seen_cmds[0])
+        self.assertEqual(res_low["steps"][0]["concurrency"], 2)
+        self.assertIn("--test-concurrency=3", seen_cmds[1])
+        self.assertEqual(res_high["steps"][0]["concurrency"], 3)
+        # Never exceeds file count even when cap is larger.
+        self.assertEqual(rp.web_test_concurrency(2, jobs=None), min(rp.test_host.JOBS, 2))
+
+    def test_run_web_checks_omits_concurrency_flag_for_single_file(self):
+        tree = self.root / "web-single"
+        scripts_dir = tree / "web" / "scripts"
+        scripts_dir.mkdir(parents=True)
+        (scripts_dir / "only.test.mjs").write_text("", encoding="utf-8")
+        seen_cmds: list[list[str]] = []
+
+        def fake_run(cmd, **kw):
+            seen_cmds.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+
+        self.assertIsNone(rp.web_test_concurrency(1, jobs=4))
+        with (
+            mock.patch.object(rp, "WEB_TEST_JOBS", 4),
+            mock.patch.object(rp.shutil, "which", side_effect=lambda name: "/usr/bin/node" if name == "node" else None),
+            mock.patch.object(rp.subprocess, "run", side_effect=fake_run),
+        ):
+            res = rp.run_web_checks(tree, jobs=4)
+        self.assertTrue(res["ok"])
+        self.assertEqual(len(seen_cmds), 1)
+        self.assertFalse(any(arg.startswith("--test-concurrency=") for arg in seen_cmds[0]))
+        self.assertNotIn("concurrency", res["steps"][0])
+
+    def test_preflight_forwards_jobs_to_run_web_checks_and_preserves_core_invariants(self):
+        sha = "e" * 40
+        rp.save_baseline_cache(self.root, sha, "full", {"ok": True, "wall_seconds": 10.0})
+        seen_py: list[dict] = []
+
+        def fake_py(tree, **kw):
+            seen_py.append(kw)
+            return {"ok": True, "wall_seconds": 1.0, "failing_modules": []}
+
+        with (
+            mock.patch.object(rp, "resolve_base", return_value=sha),
+            mock.patch.object(rp, "changed_files", return_value=["covey/core/statuses.py", "web/package.json"]),
+            mock.patch.object(rp, "select_modules_for_diff", return_value=["test_statuses"]),
+            mock.patch.object(rp, "run_python_tests", side_effect=fake_py),
+            mock.patch.object(rp, "run_web_checks", return_value={"ok": True, "wall_seconds": 0.5, "steps": []}) as web_run,
+        ):
+            report = rp.preflight(REPO, rp.PreflightOptions(base=sha, cache_dir=self.root, jobs=2))
+        self.assertTrue(report["ok"])
+        self.assertTrue(report["core_invariants"]["triggered"])
+        self.assertEqual(report["core_invariants"]["modules"], ["test_core_invariants"])
+        self.assertIn("test_core_invariants", seen_py[0]["modules"])
+        self.assertIn("test_statuses", seen_py[0]["modules"])
+        web_run.assert_called_once_with(REPO, (), jobs=2)
+
 
 if __name__ == "__main__":
     unittest.main()
