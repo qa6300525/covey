@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import pty
+import re
 import secrets
 import socket
 import struct
@@ -866,14 +867,21 @@ class WebTerminalHardeningTest(unittest.TestCase):
                 kill_grace=0.3,
             )
             try:
-                sess.write_input('printf "ENV_CHK:%s|%s|%s\\n" "$COVEY_TEST_SECRET" "$ARK_API_KEY" "$KRB5CCNAME"\n')
-                deadline = time.monotonic() + 3.0
-                out = ""
-                while "ENV_CHK:" not in out and time.monotonic() < deadline:
+                sess.write_input(
+                    'printf "%s%s:%s|%s|%s:%s%s\\n" "ENV_" "CHK" '
+                    '"$COVEY_TEST_SECRET" "$ARK_API_KEY" "$KRB5CCNAME" "E" "ND"\n'
+                )
+                deadline = time.monotonic() + 5.0
+                matched_line = ""
+                while not matched_line and time.monotonic() < deadline:
                     with sess._lock:
-                        out = sess._ring.decode("utf-8", errors="replace")
+                        out = sess._ring.decode("utf-8", errors="replace").replace("\r\n", "\n")
+                    m = re.search(r"ENV_CHK:[^\n]*:END", out)
+                    if m:
+                        matched_line = m.group(0)
+                        break
                     time.sleep(0.05)
-                self.assertIn("ENV_CHK:||FILE:/tmp/krb5_demo_live", out)
+                self.assertEqual(matched_line, "ENV_CHK:||FILE:/tmp/krb5_demo_live:END")
             finally:
                 sess.terminate("test_done")
 
