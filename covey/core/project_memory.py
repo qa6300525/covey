@@ -66,6 +66,8 @@ SIDECAR = "memory-v2.json"  # Optional v2 sidecar beside memory.json (read only 
 DECISIONS = "decisions.jsonl"  # Optional decision log beside memory.json (read only here).
 WATERLINE_ACTIVE_LIMIT = 50  # Active project effective-entry count threshold (strictly greater triggers warning).
 WATERLINE_PAUSED_DAYS = 7  # Days paused before an unarchived project is flagged for archive review.
+LEAD_WATERLINE_LIMIT = 60  # Active project effective-entry count above which the lead gets a compacting reminder.
+LEAD_WATERLINE_TIERS = (100, 80)  # Upper waterline bucket boundaries (checked descending, above LEAD_WATERLINE_LIMIT).
 _DECISION_ID = re.compile(r"^[0-9A-Za-z][0-9A-Za-z_\-]{0,80}$")
 _INACTIVE_V2_STATUSES = frozenset({"archived", "done", "void"})
 ANSWERS_DIR = "answers"
@@ -217,6 +219,8 @@ def _file_rows(path, *, writing=False, archive=False) -> list:
         if entry and archive:
             at = row.get("archived")
             entry["archived"] = at if isinstance(at, (int, float)) and not isinstance(at, bool) else 0
+            if isinstance(row.get("archive_reason"), str) and row["archive_reason"].strip():
+                entry["archive_reason"] = clean(row["archive_reason"], 40)
             if _meta(row.get("meta")):
                 entry["meta"] = _meta(row.get("meta"))
         if entry:
@@ -350,22 +354,157 @@ def _fit(rows, now, meta=None) -> list:
     return _fitted(rows, now, meta)[0]
 
 
-def _keep_gone(state_dir, project_id, gone, now, meta) -> None:
-    """The live entries a full memory let go, at the end of memory-archive.json (the last ``ARCHIVE_ENTRIES`` of them) with the
-    time they went and their meta: what was there is not lost when it no longer fits. Written before the memory itself, under
-    the same lock: a failure here leaves the memory as it was."""
+def _keep_gone(state_dir, project_id, gone, now, meta, *, reason="") -> None:
+    """The live entries a full memory or an ended project let go, at the end of memory-archive.json (the last
+    ``ARCHIVE_ENTRIES`` of them) with the time they went, optional ``archive_reason``, and their meta: what was there
+    is not lost when it no longer fits or the project ends. Written before the memory itself, under the same lock:
+    a failure here leaves the memory as it was."""
     if not gone:
         return
     path = archive_path(state_dir, project_id)
+    why = clean(reason, 40) if reason else ""
     rows = [*_file_rows(path, writing=True, archive=True),
-            *({**row, "archived": now, **({"meta": meta[row["id"]]} if meta.get(row["id"]) else {})} for row in gone)]
+            *({**row, "archived": now,
+               **({"archive_reason": why} if why else {}),
+               **({"meta": meta[row["id"]]} if meta.get(row["id"]) else {})} for row in gone)]
     write_json(path, {"schema_version": SCHEMA, "entries": rows[-ARCHIVE_ENTRIES:]}, ensure_ascii=False, indent=1)
 
 
 def archived(state_dir, project_id) -> list:
-    """The entries a full memory let go (``_keep_gone``), the oldest first, each with ``archived`` and its ``meta``; [] when
-    there are none."""
+    """The entries a full memory or ended project let go (``_keep_gone``), the oldest first, each with ``archived``,
+    optional ``archive_reason``, and its ``meta``; [] when there are none."""
     return _file_rows(archive_path(state_dir, project_id), archive=True)
+
+
+def archive_on_end(state_dir, project_id, *, reason="", now=None, require_ended=True) -> int:
+    """Idempotently archive live non-style entries of an ended project into ``memory-archive.json`` under the
+    project record lock. Keeps the ``style`` line and tombstones in ``memory.json`` and never touches ``answers/``.
+    Writes ``memory-archive.json`` before updating ``memory.json`` and ``memory-meta.json`` so a write error never
+    drops memory. Returns the number of entries newly archived (0 when already archived, invalid/missing project, or
+    when ``require_ended`` is True and the project has been reopened to a non-ended state)."""
+    if not projects.valid_id(project_id):
+        return 0
+    stamp = time.time() if now is None else now
+    why = clean(reason, 40) if reason else "project_end"
+    box = [0]
+
+    def change(record):
+        if require_ended and record.get("state") not in (projects.DONE, projects.CANCELLED):
+            return
+        path, kept = memory_path(state_dir, project_id), meta_path(state_dir, project_id)
+        before = _merge(_file_rows(path, writing=True), [])
+        meta_before = _meta_rows(kept, writing=True)
+        rows = _merge([dict(row) for row in before], _legacy_rows(record))
+        to_archive = [row for row in rows if not row["deleted"] and row["kind"] != "style"]
+        remaining = [row for row in rows if row["deleted"] or row["kind"] == "style"]
+        if not to_archive:
+            if "memory" in record:
+                if remaining != before:
+                    write_json(path, {"schema_version": SCHEMA, "entries": remaining}, ensure_ascii=False, indent=1)
+                record.pop("memory", None)
+            return
+        _keep_gone(state_dir, project_id, to_archive, stamp, meta_before, reason=why)
+        write_json(path, {"schema_version": SCHEMA, "entries": remaining}, ensure_ascii=False, indent=1)
+        keep_ids = {row["id"] for row in remaining}
+        meta_after = {key: _meta(value) for key, value in meta_before.items() if key in keep_ids and _meta(value)}
+        if meta_after != meta_before:
+            write_json(kept, {"schema_version": SCHEMA, "entries": meta_after}, ensure_ascii=False, indent=1)
+        record.pop("memory", None)
+        box[0] = len(to_archive)
+
+    try:
+        projects.update(state_dir, project_id, change)
+    except KeyError:
+        return 0
+    return box[0]
+
+
+def restore_archived(state_dir, project_id, *, reason=None, now=None) -> int:
+    """Idempotently restore end-archived entries (with their ``meta``) from ``memory-archive.json`` back into
+    ``memory.json`` under the project record lock (for reopen recovery). By default (``reason=None``) restores entries
+    carrying a non-empty ``archive_reason``; pass a string or collection of strings to match specific reasons.
+    Skips entries whose id is already present (including tombstones) or whose (kind, text) already exists live.
+    Writes ``memory.json`` and ``memory-meta.json`` before trimming ``memory-archive.json`` so a failure loses nothing.
+    Returns the number of entries restored."""
+    if not projects.valid_id(project_id):
+        return 0
+    stamp = time.time() if now is None else now
+    wanted = None
+    if isinstance(reason, str):
+        wanted = {clean(reason, 40)}
+    elif reason is not None:
+        wanted = {clean(item, 40) for item in reason if item}
+    box = [0]
+
+    def matches(item) -> bool:
+        tag = str(item.get("archive_reason") or "")
+        if wanted is None:
+            return bool(tag)
+        return tag in wanted
+
+    def change(record):
+        arch_path = archive_path(state_dir, project_id)
+        arch_rows = _file_rows(arch_path, writing=True, archive=True)
+        if not arch_rows:
+            return
+        matched = [item for item in arch_rows if matches(item)]
+        if not matched:
+            return
+        stay = [item for item in arch_rows if not matches(item)]
+        path, kept = memory_path(state_dir, project_id), meta_path(state_dir, project_id)
+        before = _merge(_file_rows(path, writing=True), [])
+        meta_before = _meta_rows(kept, writing=True)
+        rows = _merge([dict(row) for row in before], _legacy_rows(record))
+        meta = {key: dict(value) for key, value in meta_before.items()}
+        existing_ids = {row["id"] for row in rows}
+        existing_live = {(row["kind"], row["text"]) for row in rows if not row["deleted"]}
+        restored_ids = set()
+        skipped = []
+        for item in matched:
+            if item["id"] in existing_ids or (item["kind"], item["text"]) in existing_live:
+                skipped.append(item)
+                continue
+            restored_row = {
+                "id": item["id"],
+                "text": item["text"],
+                "kind": item["kind"],
+                "source": item["source"],
+                "at": item["at"],
+                "deleted": 0,
+                **({"redacted": True} if item.get("redacted") is True else {}),
+            }
+            rows.append(restored_row)
+            existing_ids.add(restored_row["id"])
+            existing_live.add((restored_row["kind"], restored_row["text"]))
+            item_meta = _meta(item.get("meta"))
+            if item_meta:
+                meta[restored_row["id"]] = item_meta
+            restored_ids.add(restored_row["id"])
+        if not restored_ids:
+            return
+        rows = _merge(rows, [])
+        rows, overflow = _fitted(rows, stamp, meta)
+        ids = {row["id"] for row in (*rows, *before)}
+        meta_after = {key: _meta(value) for key, value in meta.items() if key in ids and _meta(value)}
+        if meta_after != meta_before:
+            write_json(kept, {"schema_version": SCHEMA, "entries": meta_after}, ensure_ascii=False, indent=1)
+        if rows != before:
+            write_json(path, {"schema_version": SCHEMA, "entries": rows}, ensure_ascii=False, indent=1)
+        overflow_rows = [
+            {**row, "archived": stamp, **({"meta": meta[row["id"]]} if meta.get(row["id"]) else {})}
+            for row in overflow
+        ]
+        new_archive = [*stay, *skipped, *overflow_rows][-ARCHIVE_ENTRIES:]
+        write_json(arch_path, {"schema_version": SCHEMA, "entries": new_archive}, ensure_ascii=False, indent=1)
+        record.pop("memory", None)
+        overflow_ids = {row["id"] for row in overflow}
+        box[0] = len(restored_ids - overflow_ids)
+
+    try:
+        projects.update(state_dir, project_id, change)
+    except KeyError:
+        return 0
+    return box[0]
 
 
 def _edit(state_dir, project_id, edit, also=None, now=None):
@@ -793,7 +932,7 @@ def _active_decision_count(state_dir, project_id) -> int:
     return sum(1 for row in found.values() if str(row.get("status") or "active") == "active")
 
 
-def effective_count(state_dir, record) -> int:
+def effective_count(state_dir, record, *, rows=None) -> int:
     """Read-only count of active, unarchived memory entries of ``record``: live non-style entries not settled into
     history (``SETTLED``) and not archived/done/void or mirrored in ``memory-v2.json``, plus active rows in
     ``decisions.jsonl``. Never writes any file or acquires any lock."""
@@ -801,8 +940,9 @@ def effective_count(state_dir, record) -> int:
     if not projects.valid_id(pid):
         return 0
     sidecar = _sidecar_rows(state_dir, pid)
+    source_rows = entries(state_dir, record) if rows is None else rows
     count = 0
-    for row in entries(state_dir, record):
+    for row in source_rows:
         if row["deleted"] or row["kind"] == "style":
             continue
         if row.get("valid") in SETTLED:
@@ -814,6 +954,18 @@ def effective_count(state_dir, record) -> int:
             continue
         count += 1
     return count + _active_decision_count(state_dir, pid)
+
+
+def waterline_bucket(count: int, *, limit: int = LEAD_WATERLINE_LIMIT) -> str:
+    """Waterline tier for active-project lead compacting reminders: '' at or below ``limit`` (default 60),
+    else '60+', '80+', or '100+'."""
+    n = int(count or 0)
+    if n <= limit:
+        return ""
+    for tier in LEAD_WATERLINE_TIERS:
+        if n >= tier and tier > limit:
+            return f"{tier}+"
+    return f"{limit}+"
 
 
 def _memory_bytes(state_dir, project_id) -> int:
