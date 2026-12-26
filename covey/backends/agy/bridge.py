@@ -59,7 +59,8 @@ import traceback
 
 from covey.backends.agy import accounts, trajectory
 from covey.backends.agy.custom_agents import BUILTIN_SUBAGENTS, custom_subagent
-from covey.backends.agy.home import STORES, PrivateHome, store, write_consult_hooks, write_scratch_rules
+from covey.backends.agy.home import (STORES, PrivateHome, attachments_out_of_reach, home_config, store,
+                                     write_consult_hooks, write_scratch_rules)
 from covey.backends.agy.transcript import NoteWatch
 from covey.core.harness import (BackendConfig, BackendRuntime, HARNESS_REGISTRY, HarnessCapabilities, HarnessSpec,
                                 CONSULT, JobCancelled, LEAD, READ, TOOL_LIMIT, UUID_RE, for_device, split_turn)
@@ -1659,7 +1660,9 @@ class AntigravityBackend(BackendRuntime):
         if consulting(ctx):
             return "Antigravity 权限模式：只读咨询，只能读文件和搜索，写文件、执行命令、联网和子代理都会被拒绝"
         if ctx.options.get(TOOL_LIMIT) == LEAD:
-            return "Antigravity 权限模式：只读，这一轮写文件、执行命令和读网址都会被拒绝，Bridge 工具照常可用"
+            return ("Antigravity 权限模式：只读，这一轮写文件、执行命令和读网址都会被拒绝，Bridge 工具照常可用"
+                    + ("；话题收到的附件（incoming_media 里的绝对路径）用 bridge_workspace 的 workspace_read_file 读"
+                       if attachments_out_of_reach(ctx) else ""))
         target = remote_target(ctx)
         if target is not None:
             root_note = f"（根目录 {target.remote_root}）" if target.remote_root else ""
@@ -1804,7 +1807,7 @@ class Homes:
             raise RuntimeError(config_error)
         if target is not None:
             return self.remote_env(env, target)
-        config = self.ctx.options.get("mcp_config")
+        config = home_config(self.ctx)
         key = "" if device_of(self.ctx) else str(getattr(self.ctx, "topic_id", "") or "")
         if not config and not self.rules and not key:
             return with_auto_compact_env(env)

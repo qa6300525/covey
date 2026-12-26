@@ -974,7 +974,7 @@ def _enqueue(env, app, request, record, chat, prompt, event, token, label) -> bo
         task_prompt = (f"注：源目录存在未提交改动；本话题运行在自动创建的独立 worktree（分支 {wt.get('branch')}，"
                        f"基于 {ref_label} {short_base}），未带入源目录未提交改动。\n\n{prompt}")
     sent = butler_handoff.handoff_prompt(butler_handoff.START, label=label, title=record["title"], task=task_prompt, owner=owner,
-                                       items=items, read_only=read_only)
+                                       items=items, read_only=read_only, keep=(env.state_dir, ctx.topic_id, mid))
     append_history(ctx.history_path, "user", content, {"message_id": mid})
     return app.submission.enqueue_chat_job(ctx, content, chat, mid, prompt_content=sent, title=record["title"],
                                            read_only=read_only) is None
@@ -1148,12 +1148,13 @@ def topic_send(env, request):
                 send_intent.commit()
                 return end(reply(False, f"{label} 已不在当前专项内，未派活。", **data, membership_changed=True))
 
+            keep = (env.state_dir, ctx.topic_id, mid)  # Where the owner's words go when they are too long to stand in the message.
             if job is not None:
                 shown = butler_handoff.shown(owner, text, items)
                 steer = butler_handoff.handoff_prompt(butler_handoff.STEER, label=label, title=title, task=text, owner=owner,
-                                                    items=items, extra=note)
+                                                    items=items, extra=note, keep=keep)
                 next_prompt = butler_handoff.handoff_prompt(butler_handoff.NEXT, label=label, title=title, task=text, owner=owner,
-                                                            items=items, extra=note)
+                                                            items=items, extra=note, keep=keep)
                 if expected_pid:
                     # Serialize final membership re-check + local steer against project_members.move_topic via
                     # topic_lock; projects.lock_records is released BEFORE deliver_steer (zero network under record lock).
@@ -1216,7 +1217,7 @@ def topic_send(env, request):
                         content = butler_handoff.shown(owner, text, items)
                         append_history(ctx.history_path, "user", content, {"message_id": mid})
                         sent = butler_handoff.handoff_prompt(butler_handoff.NEXT, label=label, title=title, task=text, owner=owner,
-                                                           items=items, extra=note)
+                                                           items=items, extra=note, keep=keep)
                         if app.submission.enqueue_chat_job(ctx, content, chat, mid, prompt_content=sent, title=title) is None:
                             send_intent.commit()
                             return end(reply(False, f"{label} 的下一轮没有提交：模型配置无法确认。", **data))
@@ -1240,7 +1241,7 @@ def topic_send(env, request):
                 content = butler_handoff.shown(owner, text, items)
                 append_history(ctx.history_path, "user", content, {"message_id": mid})
                 sent = butler_handoff.handoff_prompt(butler_handoff.NEXT, label=label, title=title, task=text, owner=owner,
-                                                   items=items, extra=note)
+                                                   items=items, extra=note, keep=keep)
                 # Its card is headed by the topic's title, not the owner's words about where it goes.
                 if app.submission.enqueue_chat_job(ctx, content, chat, mid, prompt_content=sent, title=title) is None:
                     send_intent.commit()
@@ -1332,7 +1333,7 @@ def topic_fork(env, request):
                 owner, items = handed(env, request, target)
                 content = butler_handoff.shown(owner, prompt, items)
                 sent = butler_handoff.handoff_prompt(butler_handoff.FORK, label=new_label, title=title, task=prompt, owner=owner,
-                                                   items=items, source=label)
+                                                   items=items, source=label, keep=(env.state_dir, target.topic_id, mid))
                 append_history(target.history_path, "user", content, {"message_id": mid})
                 target_app.submission.enqueue_chat_job(target, content, chat, mid, prompt_content=sent, title=title)
             data = {"topic_id": fork["topic_id"], "label": new_label, "root_message_id": fork["root_id"],

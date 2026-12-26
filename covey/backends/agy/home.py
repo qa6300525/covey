@@ -43,7 +43,11 @@ import tempfile
 import time
 
 from covey.core import env as cenv
+from covey.core.attachments import MEDIA_DIR
 from covey.core.file_lock import open_lock
+from covey.core.harness import CONSULT, LEAD, READ, TOOL_LIMIT
+from covey.core.paths import entry_script
+from covey.core.process import device_of
 from covey.core.state import ensure_private_dir
 
 TOOL_SECONDS = 150  # Above core/butler_requests.py's 120 seconds.
@@ -516,3 +520,54 @@ class PrivateHome:
         if self.lock is not None:  # After the removal: the next turn of the topic makes it again.
             os.close(self.lock)
             self.lock = None
+
+
+_READ_ONLY_LIMITS = (LEAD, READ, CONSULT)
+
+
+def attachments_out_of_reach(ctx) -> Path | None:
+    """The topic's incoming_media (the files sent to it and the words a hand-on kept whole, core/attachments.py) when a turn on
+    this machine cannot read it: agy's file tools stop at the workspace, its commands are refused (READ_ONLY_SETTINGS) or
+    skipped, and the folder is outside the workdir (a lead that works in a repository, a data root of its own). None for any
+    other: a turn that runs commands reads it as it reads any file, a consult turn has OUTSIDE."""
+    options = getattr(ctx, "options", None) or {}
+    limit = options.get(TOOL_LIMIT)
+    if device_of(ctx) or limit == CONSULT or options.get("council_read_only"):
+        return None
+    if getattr(ctx, "skip_permissions", False) and limit not in _READ_ONLY_LIMITS:
+        return None
+    topic, workdir, state_dir = (
+        str(getattr(ctx, "topic_id", "") or ""),
+        getattr(ctx, "workdir", None),
+        getattr(ctx, "state_dir", None),
+    )
+    if not topic or not workdir or not state_dir or "/" in topic or "\\" in topic or topic in (".", ".."):
+        return None
+    media = Path(state_dir).absolute() / "topics" / topic / MEDIA_DIR
+    try:
+        return media if not media.resolve().is_relative_to(Path(workdir).resolve()) else None
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def workspace_server(ctx) -> dict:
+    """When a turn's attachments are out of its reach (``attachments_out_of_reach``), a read-only ``bridge_workspace``
+    MCP server scoped solely to that topic's ``incoming_media`` folder; {} otherwise. agy's own reach stays as it was:
+    no ``allowNonWorkspaceAccess``."""
+    media = attachments_out_of_reach(ctx)
+    if media is None:
+        return {}
+    return {"command": sys.executable, "args": ["-B", str(entry_script("covey_workspace_reader.py")), "--extra-root", str(media)]}
+
+
+def home_config(ctx) -> dict | None:
+    """The --mcp-config of a turn's private home: existing ``options['mcp_config']`` plus ``bridge_workspace`` when this
+    turn's attachments are out of reach (``workspace_server``); None when there are none."""
+    base = (getattr(ctx, "options", None) or {}).get("mcp_config")
+    servers = dict((base or {}).get("mcpServers") or {})
+    workspace = workspace_server(ctx)
+    if workspace and "bridge_workspace" not in servers:
+        servers["bridge_workspace"] = workspace
+    if not servers:
+        return None
+    return {**(base or {}), "mcpServers": servers}
