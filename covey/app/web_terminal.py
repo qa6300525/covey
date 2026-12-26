@@ -9,7 +9,8 @@ Data plane stays 100% browser <-> local host over direct WebSocket (WSS behind M
 from __future__ import annotations
 
 import codecs
-from collections import deque
+from collections import OrderedDict, deque
+from collections.abc import Mapping
 import dataclasses
 import errno
 import fcntl
@@ -39,8 +40,59 @@ _DEFAULT_KILL_GRACE = 3.0
 _DEFAULT_MAX_PENDING = 16
 _DEFAULT_HANDSHAKE_TIMEOUT = 5.0
 _DEFAULT_WRITE_TIMEOUT = 2.0
+_DEFAULT_RATE_LIMIT_MAX_KEYS = 4096
 _POLL_READ = getattr(select, "POLLIN", 1) | getattr(select, "POLLERR", 8) | getattr(select, "POLLHUP", 16)
 _POLL_WRITE = getattr(select, "POLLOUT", 4) | getattr(select, "POLLERR", 8) | getattr(select, "POLLHUP", 16)
+
+_SENSITIVE_ENV_PREFIXES = (
+    "COVEY_",
+    "LARK_",
+    "FEISHU_",
+    "ARK_",
+    "OPENAI_",
+    "ANTHROPIC_",
+    "GEMINI_",
+    "DEEPSEEK_",
+    "CLAUDE_",
+)
+_SENSITIVE_ENV_MARKERS = (
+    "SECRET",
+    "API_KEY",
+    "PRIVATE_KEY",
+    "ENCRYPT_KEY",
+    "AUTH_KEY",
+    "ACCESS_KEY",
+    "PASSWORD",
+    "PASSWD",
+    "CREDENTIAL",
+    "BEARER",
+    "COOKIE",
+    "NODE_KEYS",
+    "TLS_KEY",
+)
+
+
+def _is_sensitive_env(name: str) -> bool:
+    """Return True for Bridge/provider credential env vars that should not leak into interactive PTY shells."""
+    upper = str(name or "").upper()
+    if not upper.startswith(_SENSITIVE_ENV_PREFIXES):
+        return False
+    if any(marker in upper for marker in _SENSITIVE_ENV_MARKERS):
+        return True
+    if upper.endswith("_KEY"):
+        return True
+    if "TOKEN" in upper and not upper.endswith("_TOKENS"):
+        return True
+    return False
+
+
+def _child_shell_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Build sanitized environment for the PTY child shell, keeping daily-ops vars (PATH/HOME/KRB5CCNAME/etc.)."""
+    src = os.environ if base_env is None else base_env
+    env = {k: v for k, v in src.items() if not _is_sensitive_env(k)}
+    env["TERM"] = "xterm-256color"
+    env["COLORTERM"] = "truecolor"
+    return env
 
 # Post-exec stdlib helper: sets controlling terminal (TIOCSCTTY) after exec without using preexec_fn in a multithreaded parent.
 _PTY_CTTY_LAUNCHER = (
@@ -108,30 +160,68 @@ class TicketStore:
 
 
 class _RateLimiter:
-    """Per-source-IP sliding window counter for failed handshakes/auth."""
+    """Per-source-IP sliding window counter with global expiry pruning and bounded key count."""
 
-    def __init__(self, limit: int = 20, window_seconds: float = 60.0) -> None:
-        self._limit = limit
-        self._window = window_seconds
+    def __init__(
+        self,
+        limit: int = 20,
+        window_seconds: float = 60.0,
+        *,
+        max_keys: int = _DEFAULT_RATE_LIMIT_MAX_KEYS,
+    ) -> None:
+        self._limit = max(1, int(limit))
+        self._window = max(0.05, float(window_seconds))
+        self._max_keys = max(1, int(max_keys))
         self._lock = threading.Lock()
-        self._hits: dict[str, deque[float]] = {}
+        self._hits: OrderedDict[str, deque[float]] = OrderedDict()
+        self._last_prune: float = 0.0
+
+    def _prune_all_locked(self, ts: float) -> None:
+        expired_ips: list[str] = []
+        for ip, q in self._hits.items():
+            while q and ts - q[0] > self._window:
+                q.popleft()
+            if not q:
+                expired_ips.append(ip)
+        for ip in expired_ips:
+            self._hits.pop(ip, None)
+        self._last_prune = ts
+
+    def key_count(self) -> int:
+        with self._lock:
+            return len(self._hits)
 
     def is_limited(self, ip: str, now: float | None = None) -> bool:
         ts = time.monotonic() if now is None else now
         with self._lock:
+            if ts - self._last_prune >= self._window:
+                self._prune_all_locked(ts)
             q = self._hits.get(ip)
             if not q:
                 return False
             while q and ts - q[0] > self._window:
                 q.popleft()
+            if not q:
+                self._hits.pop(ip, None)
+                return False
+            self._hits.move_to_end(ip)
             return len(q) >= self._limit
 
     def record_failure(self, ip: str, now: float | None = None) -> None:
         ts = time.monotonic() if now is None else now
         with self._lock:
-            q = self._hits.setdefault(ip, deque())
-            while q and ts - q[0] > self._window:
-                q.popleft()
+            if ts - self._last_prune >= self._window or len(self._hits) >= self._max_keys:
+                self._prune_all_locked(ts)
+            q = self._hits.get(ip)
+            if q is None:
+                while len(self._hits) >= self._max_keys:
+                    self._hits.popitem(last=False)
+                q = deque()
+                self._hits[ip] = q
+            else:
+                while q and ts - q[0] > self._window:
+                    q.popleft()
+                self._hits.move_to_end(ip)
             q.append(ts)
 
 
@@ -245,6 +335,8 @@ class WsConn:
         while len(self._buf) < n:
             if self._closed or self._sock_closed:
                 raise WsClosed("closed")
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("ws read timeout")
             try:
                 chunk = self.sock.recv(max(4096, n - len(self._buf)))
             except BlockingIOError:
@@ -268,6 +360,8 @@ class WsConn:
         frag_op: int | None = None
         frag_data = bytearray()
         while True:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("ws read timeout")
             head = self._read_exact(2, deadline)
             fin = bool(head[0] & 0x80)
             opcode = head[0] & 0x0F
@@ -286,7 +380,13 @@ class WsConn:
             mask = self._read_exact(4, deadline)
             payload = core_term.unmask_bytes(self._read_exact(length, deadline), mask) if length else b""
             if opcode == core_term.OP_PING:
-                self.send_raw(core_term.encode_ws_frame(core_term.OP_PONG, payload))
+                pong_timeout = None
+                if deadline is not None:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        raise TimeoutError("ws read timeout")
+                    pong_timeout = min(self._write_timeout, rem)
+                self.send_raw(core_term.encode_ws_frame(core_term.OP_PONG, payload), timeout=pong_timeout)
                 continue
             if opcode == core_term.OP_PONG:
                 continue
@@ -406,9 +506,13 @@ class PtySession:
         self._ring_max = max(1024, int(ring_bytes))
         self._kill_grace = float(kill_grace)
         self._lock = threading.Lock()
+        self._fd_cond = threading.Condition(self._lock)
+        self._wake_lock = threading.Lock()
         self._ring = bytearray()
         self._conn: WsConn | None = None
         self._closed = False
+        self._fd_closing = False
+        self._fd_refs = 0
         self.last_activity = time.monotonic()
         self.detached_at: float | None = None
         self.idle_warned = False
@@ -419,12 +523,26 @@ class PtySession:
         if not argv:
             raise ValueError("empty shell argv")
         master_fd, slave_fd = pty.openpty()
+        try:
+            wake_r, wake_w = os.pipe()
+            os.set_blocking(wake_r, False)
+            os.set_blocking(wake_w, False)
+        except Exception:
+            try:
+                os.close(master_fd)
+            except OSError:
+                pass
+            try:
+                os.close(slave_fd)
+            except OSError:
+                pass
+            raise
         self._master_fd: int | None = master_fd
+        self._wake_r: int | None = wake_r
+        self._wake_w: int | None = wake_w
         self._set_winsize_fd(master_fd, cols, rows)
 
-        env = dict(os.environ)
-        env["TERM"] = "xterm-256color"
-        env["COLORTERM"] = "truecolor"
+        env = _child_shell_env()
         launch_argv = [sys.executable, "-IS", "-c", _PTY_CTTY_LAUNCHER, "--", *argv]
         try:
             try:
@@ -449,6 +567,7 @@ class PtySession:
             except OSError:
                 pass
             self._master_fd = None
+            self._close_wake_pipe()
             raise
         self.pid = self._proc.pid
         self.pgid = self._proc.pid
@@ -458,6 +577,74 @@ class PtySession:
         except Exception:
             self.terminate("reader_start_failed")
             raise
+
+    def _wake_reader(self) -> None:
+        with self._wake_lock:
+            w = self._wake_w
+            if w is None:
+                return
+            try:
+                os.write(w, b"\x01")
+            except OSError:
+                pass
+
+    def _close_wake_pipe(self) -> None:
+        with self._wake_lock:
+            r, w = self._wake_r, self._wake_w
+            self._wake_r = None
+            self._wake_w = None
+        for fd in (r, w):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    def _acquire_fd(self) -> int | None:
+        """Acquire a reference to ``master_fd`` so it cannot be closed or reused while in use."""
+        with self._fd_cond:
+            if self._fd_closing or self._closed or self._master_fd is None:
+                return None
+            self._fd_refs += 1
+            return self._master_fd
+
+    def _release_fd(self) -> None:
+        """Release a ``master_fd`` reference; the final releaser closes the FD once closing is armed."""
+        fd_to_close: int | None = None
+        with self._fd_cond:
+            if self._fd_refs > 0:
+                self._fd_refs -= 1
+            if self._fd_refs == 0:
+                if self._fd_closing and self._master_fd is not None:
+                    fd_to_close = self._master_fd
+                    self._master_fd = None
+                self._fd_cond.notify_all()
+        if fd_to_close is not None:
+            try:
+                os.close(fd_to_close)
+            except OSError:
+                pass
+
+    def _close_fd_when_unused(self, *, wait: bool) -> None:
+        """Arm FD closure and wait for in-flight references to drain before sole-owner ``os.close``."""
+        fd_to_close: int | None = None
+        with self._fd_cond:
+            self._fd_closing = True
+            if wait:
+                end = time.monotonic() + 2.0
+                while self._fd_refs > 0:
+                    rem = end - time.monotonic()
+                    if rem <= 0:
+                        break
+                    self._fd_cond.wait(timeout=rem)
+            if self._fd_refs == 0 and self._master_fd is not None:
+                fd_to_close = self._master_fd
+                self._master_fd = None
+        if fd_to_close is not None:
+            try:
+                os.close(fd_to_close)
+            except OSError:
+                pass
 
     @staticmethod
     def _set_winsize_fd(fd: int, cols: int, rows: int) -> None:
@@ -475,7 +662,8 @@ class PtySession:
     def attach(self, conn: WsConn, cols: int, rows: int) -> str:
         """Attach a WebSocket client, resize PTY, and return buffered ring text."""
         prev: WsConn | None = None
-        with self._lock:
+        fd: int | None = None
+        with self._fd_cond:
             prev = self._conn
             self._conn = conn
             self.detached_at = None
@@ -483,11 +671,17 @@ class PtySession:
             self.idle_warned = False
             self.last_ping_at = time.monotonic()
             snapshot = self._ring.decode("utf-8", errors="replace")
-            fd = self._master_fd
-        if prev is not None and prev is not conn:
-            prev.close(4002, "reattached elsewhere")
-        if fd is not None:
-            self._set_winsize_fd(fd, cols, rows)
+            if not self._fd_closing and not self._closed and self._master_fd is not None:
+                self._fd_refs += 1
+                fd = self._master_fd
+        try:
+            if prev is not None and prev is not conn:
+                prev.close(4002, "reattached elsewhere")
+            if fd is not None:
+                self._set_winsize_fd(fd, cols, rows)
+        finally:
+            if fd is not None:
+                self._release_fd()
         return snapshot
 
     def detach(self, conn: WsConn) -> None:
@@ -499,16 +693,20 @@ class PtySession:
 
     def write_input(self, data: str) -> bool:
         raw = data.encode("utf-8", errors="replace")
-        with self._lock:
-            fd = self._master_fd
-            if fd is None or self._closed:
+        fd: int | None = None
+        with self._fd_cond:
+            if self._fd_closing or self._closed or self._master_fd is None:
                 return False
+            self._fd_refs += 1
+            fd = self._master_fd
             self.last_activity = time.monotonic()
             self.idle_warned = False
         try:
             view = memoryview(raw)
             written = 0
             while written < len(view):
+                if self._fd_closing or self._closed:
+                    return False
                 n = os.write(fd, view[written:])
                 if n <= 0:
                     return False
@@ -516,13 +714,21 @@ class PtySession:
             return True
         except OSError:
             return False
+        finally:
+            self._release_fd()
 
     def resize(self, cols: int, rows: int) -> None:
-        with self._lock:
-            fd = self._master_fd
+        fd: int | None = None
+        with self._fd_cond:
             self.last_activity = time.monotonic()
+            if not self._fd_closing and not self._closed and self._master_fd is not None:
+                self._fd_refs += 1
+                fd = self._master_fd
         if fd is not None:
-            self._set_winsize_fd(fd, cols, rows)
+            try:
+                self._set_winsize_fd(fd, cols, rows)
+            finally:
+                self._release_fd()
 
     def current_conn(self) -> WsConn | None:
         with self._lock:
@@ -530,17 +736,36 @@ class PtySession:
 
     def _read_loop(self) -> None:
         decoder = codecs.getincrementaldecoder("utf-8")("replace")
-        sel = selectors.DefaultSelector()
-        fd = self._master_fd
+        fd = self._acquire_fd()
         if fd is None:
+            self._close_wake_pipe()
             return
+        sel = selectors.DefaultSelector()
+        wake_r = self._wake_r
         try:
-            sel.register(fd, selectors.EVENT_READ)
-            while True:
+            sel.register(fd, selectors.EVENT_READ, data="pty")
+            if wake_r is not None:
+                sel.register(wake_r, selectors.EVENT_READ, data="wake")
+            while not self._closed and not self._fd_closing:
                 events = sel.select(timeout=0.5)
+                if self._closed or self._fd_closing:
+                    break
                 if not events:
-                    if self._closed or self._proc.poll() is not None:
+                    if self._proc.poll() is not None:
                         break
+                    continue
+                pty_ready = False
+                for key, _ in events:
+                    if key.data == "wake":
+                        try:
+                            os.read(key.fileobj, 64)
+                        except OSError:
+                            pass
+                    elif key.data == "pty":
+                        pty_ready = True
+                if self._closed or self._fd_closing:
+                    break
+                if not pty_ready:
                     continue
                 try:
                     chunk = os.read(fd, 4096)
@@ -568,32 +793,32 @@ class PtySession:
                 pass
             tail = decoder.decode(b"", final=True)
             code = self._proc.poll()
-            with self._lock:
+            with self._fd_cond:
                 self.exit_code = code
                 conn = self._conn
+                self._conn = None
                 self._closed = True
+                self._fd_closing = True
+            self._release_fd()
+            self._close_wake_pipe()
             if tail and conn is not None:
-                conn.send_json({"type": "data", "data": tail})
+                conn.send_json({"type": "data", "data": tail}, timeout=0.15)
             if conn is not None:
-                conn.send_json({"type": "exit", "code": code if code is not None else 0})
-                conn.close(1000, "pty exited")
+                conn.send_json({"type": "exit", "code": code if code is not None else 0}, timeout=0.15)
+                conn.close(1000, "pty exited", timeout=0.15)
 
     def terminate(self, reason: str = "terminated") -> None:
-        """Terminate the entire PTY process group (SIGHUP -> grace -> SIGKILL) and close master fd."""
-        with self._lock:
+        """Terminate the entire PTY process group (SIGHUP -> grace -> SIGKILL) and close master fd safely."""
+        with self._fd_cond:
             self._closed = True
+            self._fd_closing = True
             conn = self._conn
             self._conn = None
-            fd = self._master_fd
-            self._master_fd = None
+            self._fd_cond.notify_all()
+        self._wake_reader()
         if conn is not None:
             conn.send_json({"type": "closed", "reason": reason}, timeout=0.15)
             conn.close(1000, reason, timeout=0.15)
-        if fd is not None:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
         _signal_session(self.pgid, signal.SIGHUP)
         deadline = time.monotonic() + self._kill_grace
         while time.monotonic() < deadline:
@@ -611,6 +836,12 @@ class PtySession:
         except subprocess.TimeoutExpired:
             pass
         self.exit_code = self._proc.poll()
+        reader = getattr(self, "_reader", None)
+        if reader is not None and reader.is_alive() and threading.current_thread() is not reader:
+            reader.join(timeout=2.0)
+        self._close_fd_when_unused(wait=True)
+        if reader is None or not reader.is_alive():
+            self._close_wake_pipe()
 
 
 def _http_reply(sock: socket.socket, status: int, reason: str, body: str = "", *, timeout: float = 1.0) -> None:

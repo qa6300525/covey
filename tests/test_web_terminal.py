@@ -616,6 +616,189 @@ class WebTerminalHardeningTest(unittest.TestCase):
             with self.assertRaises(OSError):
                 os.fstat(fd)
 
+    def test_ws_read_message_deadline_enforced_under_continuous_control_and_fragment_frames(self) -> None:
+        # Continuous PONG control frames (every 15ms) must not bypass read_message(timeout=0.2) deadline.
+        s_srv, s_cli = socket.socketpair()
+        stop_ev = threading.Event()
+        pong_frame = _encode_client_frame(core_term.OP_PONG, b"keep")
+
+        def flood_pongs() -> None:
+            end = time.monotonic() + 1.5
+            while not stop_ev.is_set() and time.monotonic() < end:
+                try:
+                    s_cli.sendall(pong_frame)
+                except OSError:
+                    break
+                time.sleep(0.015)
+
+        t = threading.Thread(target=flood_pongs, daemon=True)
+        t.start()
+        conn = app_term.WsConn(s_srv, write_timeout=0.2)
+        t0 = time.monotonic()
+        try:
+            with self.assertRaises(TimeoutError):
+                conn.read_message(timeout=0.2)
+            self.assertLess(time.monotonic() - t0, 0.6)
+        finally:
+            stop_ev.set()
+            conn.force_close()
+            try:
+                s_cli.close()
+            except OSError:
+                pass
+            t.join(timeout=1.0)
+
+        # Continuous small non-final fragment frames must also obey the absolute deadline.
+        s_srv2, s_cli2 = socket.socketpair()
+        stop_ev2 = threading.Event()
+        mask = b"\x01\x02\x03\x04"
+        first_frag = bytes([core_term.OP_TEXT, 0x80 | 1]) + mask + bytes([ord("a") ^ mask[0]])
+        cont_frag = bytes([core_term.OP_CONT, 0x80 | 1]) + mask + bytes([ord("b") ^ mask[0]])
+
+        def flood_frags() -> None:
+            end = time.monotonic() + 1.5
+            try:
+                s_cli2.sendall(first_frag)
+                while not stop_ev2.is_set() and time.monotonic() < end:
+                    time.sleep(0.015)
+                    s_cli2.sendall(cont_frag)
+            except OSError:
+                pass
+
+        t2 = threading.Thread(target=flood_frags, daemon=True)
+        t2.start()
+        conn2 = app_term.WsConn(s_srv2, write_timeout=0.2)
+        t0 = time.monotonic()
+        try:
+            with self.assertRaises(TimeoutError):
+                conn2.read_message(timeout=0.2)
+            self.assertLess(time.monotonic() - t0, 0.6)
+        finally:
+            stop_ev2.set()
+            conn2.force_close()
+            try:
+                s_cli2.close()
+            except OSError:
+                pass
+            t2.join(timeout=1.0)
+
+    def test_master_fd_not_closed_while_in_flight_write_holds_reference(self) -> None:
+        in_write = threading.Event()
+        release_write = threading.Event()
+        real_write = os.write
+
+        with tempfile.TemporaryDirectory() as td:
+            sess = app_term.PtySession(
+                "sess-fd-ref",
+                Path(td),
+                80,
+                24,
+                owner_open_id="ou_owner",
+                shell_argv=["/bin/sh"],
+                kill_grace=0.2,
+            )
+            master_fd = sess._master_fd
+            self.assertIsNotNone(master_fd)
+
+            def slow_write(fd: int, data):
+                if fd == master_fd:
+                    in_write.set()
+                    release_write.wait(timeout=2.0)
+                return real_write(fd, data)
+
+            term_t = threading.Thread(target=sess.terminate, args=("fd_ref_test",), daemon=True)
+            with mock.patch("covey.app.web_terminal.os.write", side_effect=slow_write):
+                writer_t = threading.Thread(target=sess.write_input, args=("echo hi\n",), daemon=True)
+                writer_t.start()
+                self.assertTrue(in_write.wait(timeout=2.0))
+                term_t.start()
+                # Wait briefly while terminate runs: master_fd must remain open (not closed & reusable) while writer holds ref.
+                time.sleep(0.3)
+                os.fstat(master_fd)
+                release_write.set()
+                writer_t.join(timeout=2.0)
+                term_t.join(timeout=3.0)
+
+            # Once all references are released, sole owner closes master_fd cleanly.
+            with self.assertRaises(OSError):
+                os.fstat(master_fd)
+
+    def test_rate_limiter_prunes_expired_keys_and_enforces_max_keys_cap(self) -> None:
+        limiter = app_term._RateLimiter(limit=3, window_seconds=10.0, max_keys=4)
+        for i in range(1, 7):
+            limiter.record_failure(f"198.51.100.{i}", now=100.0 + i * 0.1)
+        self.assertLessEqual(limiter.key_count(), 4)
+        self.assertEqual(limiter.key_count(), 4)
+        # Oldest IPs (.1, .2) evicted; newest (.6) still tracked
+        limiter.record_failure("198.51.100.6", now=101.0)
+        limiter.record_failure("198.51.100.6", now=102.0)
+        self.assertTrue(limiter.is_limited("198.51.100.6", now=103.0))
+        # After window expires, global pruning clears all empty/stale IP entries
+        self.assertFalse(limiter.is_limited("198.51.100.6", now=120.0))
+        self.assertEqual(limiter.key_count(), 0)
+
+    def test_child_shell_env_strips_bridge_secrets_and_preserves_daily_ops_vars(self) -> None:
+        sample_env = {
+            "PATH": "/usr/bin:/bin",
+            "HOME": "/workspace/demo",
+            "USER": "demo",
+            "LANG": "C.UTF-8",
+            "LC_ALL": "C.UTF-8",
+            "KRB5CCNAME": "FILE:/tmp/krb5_demo_cache",
+            "COVEY_DATA_HOME": "/workspace/demo/covey-data",
+            "COVEY_FEISHU_APP_SECRET": "fake-secret-1",
+            "COVEY_WEB_API_KEY": "fake-key-2",
+            "COVEY_NODE_TOKEN": "fake-token-3",
+            "COVEY_WEB_NODE_KEYS": "fake-keys-4",
+            "LARK_BRIDGE_APP_SECRET": "fake-secret-5",
+            "FEISHU_APP_SECRET": "fake-secret-6",
+            "ARK_API_KEY": "fake-ark-7",
+        }
+        cleaned = app_term._child_shell_env(sample_env)
+        for kept in ("PATH", "HOME", "USER", "LANG", "LC_ALL", "KRB5CCNAME", "COVEY_DATA_HOME"):
+            self.assertEqual(cleaned.get(kept), sample_env[kept])
+        self.assertEqual(cleaned.get("TERM"), "xterm-256color")
+        for stripped in (
+            "COVEY_FEISHU_APP_SECRET",
+            "COVEY_WEB_API_KEY",
+            "COVEY_NODE_TOKEN",
+            "COVEY_WEB_NODE_KEYS",
+            "LARK_BRIDGE_APP_SECRET",
+            "FEISHU_APP_SECRET",
+            "ARK_API_KEY",
+        ):
+            self.assertNotIn(stripped, cleaned)
+
+        # End-to-end check inside a real PTY shell process
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(
+            os.environ,
+            {
+                "COVEY_TEST_SECRET": "must-not-leak",
+                "ARK_API_KEY": "must-not-leak",
+                "KRB5CCNAME": "FILE:/tmp/krb5_demo_live",
+            },
+        ):
+            sess = app_term.PtySession(
+                "sess-env-check",
+                Path(td),
+                80,
+                24,
+                owner_open_id="ou_owner",
+                shell_argv=["/bin/sh"],
+                kill_grace=0.3,
+            )
+            try:
+                sess.write_input('printf "ENV_CHK:%s|%s|%s\\n" "$COVEY_TEST_SECRET" "$ARK_API_KEY" "$KRB5CCNAME"\n')
+                deadline = time.monotonic() + 3.0
+                out = ""
+                while "ENV_CHK:" not in out and time.monotonic() < deadline:
+                    with sess._lock:
+                        out = sess._ring.decode("utf-8", errors="replace")
+                    time.sleep(0.05)
+                self.assertIn("ENV_CHK:||FILE:/tmp/krb5_demo_live", out)
+            finally:
+                sess.terminate("test_done")
+
 
 if __name__ == "__main__":
     unittest.main()
