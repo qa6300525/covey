@@ -35,7 +35,7 @@ from covey.core.process import (cleanup_group, instance_lock, is_owned, log_to, 
 from covey.core import procfs
 from covey.core.state import read_json, write_durable_json as save
 from covey.core.logs import LOG_BYTES, LOG_KEEP, rotate_live
-from covey.core.task_processes import OLD_TASK_DIR_ENV, TASK_DIR_ENV
+from covey.core.task_processes import OLD_TASK_DIR_ENV, OWNER_ENVS, TASK_DIR_ENV
 
 
 RUNTIME_ENV_KEYS = frozenset({"PATH", "LANG", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "DSH_HOME"})
@@ -44,8 +44,12 @@ RUNTIME_ENV_KEYS = frozenset({"PATH", "LANG", "CODEX_HOME", "CLAUDE_CONFIG_DIR",
 BRIDGE_SETTING = re.compile(r"LARK_(?:[A-Z0-9]+_)*BRIDGE_[A-Z0-9_]+|COVEY_[A-Z0-9_]+")
 MANAGER_ENV_KEYS = frozenset({"LARK_BRIDGE_MANAGED", "LARK_BRIDGE_SERVICE_ROOT", "LARK_BRIDGE_REQUIRED_MOUNT",
                               "COVEY_MANAGED", "COVEY_SERVICE_ROOT", "COVEY_REQUIRED_MOUNT"})
-# A task's marker (core/task_processes.py): a launch from a task's shell (deploying from a task) never saves it.
-TASK_ENV_KEYS = frozenset({TASK_DIR_ENV, *cenv.spellings(TASK_DIR_ENV)})
+# A task's markers (core/task_processes.py): a launch from a task's shell (deploying from a task) never saves them.
+TASK_ENV_KEYS = frozenset({
+    TASK_DIR_ENV,
+    *cenv.spellings(TASK_DIR_ENV),
+    *(spelling for name in OWNER_ENVS for spelling in cenv.spellings(name)),
+})
 SECRET_NAME = re.compile(r"SECRET|TOKEN|PASSWORD|CREDENTIAL|(^|_)KEY($|_)")
 PROXY_ENV_KEYS = frozenset({"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
                           "http_proxy", "https_proxy", "all_proxy", "no_proxy"})
@@ -672,7 +676,7 @@ def parse_settings(words, unset=False):
 
 # What a turn's environment has for that turn alone (app/runner.py, core/home.py, backends/claude/bridge.py and
 # turn_relay.py): its markers and the per-turn knobs of its Claude Code; agy's gateway relay (AGY_LLM_GATEWAY_*) too.
-TURN_ONLY_ENV = frozenset({TASK_DIR_ENV, OLD_TASK_DIR_ENV, "CLAUDECODE", "COVEY_TOPIC",
+TURN_ONLY_ENV = frozenset({TASK_DIR_ENV, OLD_TASK_DIR_ENV, *OWNER_ENVS, "CLAUDECODE", "COVEY_TOPIC",
                            "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY", "COVEY_CLAUDE_RELAY_ENDPOINT",
                            "COVEY_CLAUDE_RELAY_UPSTREAM"})
 # A Claude turn through a gateway: its relay's address on this machine and the placeholder keys set beside it.
