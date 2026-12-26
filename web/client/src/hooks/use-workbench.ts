@@ -28,7 +28,7 @@ import { askCounts, asks } from '@client/src/cv/projectData';
 import { mergeOlderRoom, mergeRoomResponse, mergeTopicTurns, olderRoomBefore, type RoomWithFloor } from '@client/src/data/roomFloor';
 import { isTopicSseConnected } from './use-turn-stream';
 import { loadCachedSnapshot, saveCachedSnapshot } from '@client/src/data/snapCache';
-import { dropOptimistic, putOptimistic, shortOpWaitMs, trackOp, waitOutbox } from '@client/src/cv/sendOp';
+import { dropOptimistic, postOutboxReconciled, putOptimistic, recheckAwaitingOps, shortOpWaitMs, trackOp, waitOutbox, watchAwaitingOps } from '@client/src/cv/sendOp';
 import type { Optimistic } from '@client/src/cv/opTrack';
 import { noteSyncFailure, reconcileSnapshotWithSyncMeta } from '@client/src/lib/syncMeta';
 
@@ -132,6 +132,9 @@ function usePollInteractionWatcher(qc: QueryClient): void {
           ctrl.planInteractionWake(FAST_SNAPSHOT_MS);
         }
         refetchActiveQueries(true);
+        if (typeof recheckAwaitingOps === 'function' && watchedQueryClient) {
+          void recheckAwaitingOps(watchedQueryClient);
+        }
       };
       const onPassiveActivity = (): void => {
         const ctrl = getChannelPollCtrl('snapshot');
@@ -139,6 +142,8 @@ function usePollInteractionWatcher(qc: QueryClient): void {
         if (!ctrl || ctrl.getIdleMs() < 15_000) return;
         onInteract();
       };
+      const stopAwaiting: (() => void) | null =
+        typeof watchAwaitingOps === 'function' ? watchAwaitingOps(qc) : null;
       const passive: AddEventListenerOptions = { passive: true };
       document.addEventListener('pointerdown', onInteract, passive);
       document.addEventListener('keydown', onPassiveActivity, passive);
@@ -148,6 +153,7 @@ function usePollInteractionWatcher(qc: QueryClient): void {
       window.addEventListener('online', onResume);
       stopInteractionWatch = () => {
         clearPendingWakeTimer();
+        stopAwaiting?.();
         document.removeEventListener('pointerdown', onInteract);
         document.removeEventListener('keydown', onPassiveActivity);
         document.removeEventListener('wheel', onPassiveActivity);
@@ -669,7 +675,8 @@ export const useSendOutbox = () => {
     onMutate: (vars: OutboxRequest) => ({ mark: putOptimistic(qc, vars) }),
     mutationFn: (body: OutboxRequest) => {
       const waitMs: number = shortOpWaitMs(body.kind);
-      return postOutbox(body, waitMs > 0 ? { waitMs } : undefined);
+      const opts = waitMs > 0 ? { waitMs } : undefined;
+      return typeof postOutboxReconciled === 'function' ? postOutboxReconciled(body, opts) : postOutbox(body, opts);
     },
     retry: false,
     onError: (_err, _vars, ctx) => {

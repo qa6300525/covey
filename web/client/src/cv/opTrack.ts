@@ -1,6 +1,6 @@
 /* 网页发给 Covey 的操作发出去以后怎么等、等到什么再拉什么（T765 F1）：全是纯函数，网络、定时器、缓存都从 deps 传进来，
  * 所以节奏和状态能在单测里用假时钟走一遍（scripts/op-track.test.mjs）。接真请求和 react-query 的在 sendOp.ts。 */
-import type { OutboxRequest, OutboxView, QuestionView, RoomResponse, SnapshotResponse, SnapshotTopic, StopPayload, TurnsResponse, TurnView } from '@shared/api.interface';
+import type { OutboxRequest, OutboxStatus, OutboxView, QuestionView, RoomResponse, SnapshotResponse, SnapshotTopic, StopPayload, TurnsResponse, TurnView } from '@shared/api.interface';
 import { normalizeJobId } from '@shared/liveStage';
 import { OP_WAIT_MS } from './opWords';
 
@@ -488,12 +488,39 @@ export function applyOptimistic(
   };
 }
 
+function sameLiveStage(
+  a: SnapshotTopic['progress'] extends { live_stage?: infer S } ? S : unknown,
+  b: SnapshotTopic['progress'] extends { live_stage?: infer S } ? S : unknown,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+  const oa = a as { code?: unknown; since?: unknown };
+  const ob = b as { code?: unknown; since?: unknown };
+  return oa.code === ob.code && oa.since === ob.since;
+}
+
+function sameOptimisticTopic(cur: SnapshotTopic, placed: SnapshotTopic): boolean {
+  if (cur === placed) return true;
+  if (cur.key !== placed.key) return false;
+  return cur.state === placed.state
+    && cur.tone === placed.tone
+    && cur.board === placed.board
+    && cur.unseen === placed.unseen
+    && cur.pinned_at === placed.pinned_at
+    && cur.archived === placed.archived
+    && cur.updated_at === placed.updated_at
+    && cur.progress?.stopping === placed.progress?.stopping
+    && cur.progress?.job_id === placed.progress?.job_id
+    && sameLiveStage(cur.progress?.live_stage, placed.progress?.live_stage);
+}
+
 export function undoOptimistic(snap: SnapshotResponse | undefined, mark: Optimistic): SnapshotResponse | null {
   if (!snap) return null;
   let changed = false;
   let topics: SnapshotTopic[] = snap.topics;
   if (mark.placed && mark.was) {
-    const i: number = snap.topics.findIndex((t: SnapshotTopic) => t === mark.placed);
+    const placed: SnapshotTopic = mark.placed;
+    const i: number = snap.topics.findIndex((t: SnapshotTopic) => sameOptimisticTopic(t, placed));
     if (i >= 0) {
       topics = snap.topics.slice();
       topics[i] = mark.was;
@@ -574,6 +601,70 @@ export function projectsTouched(body: Pick<OutboxRequest, 'kind' | 'project_key'
   return [...out];
 }
 
+/** POST /api/outbox 抛网络/超时/5xx 错时，按 op_id 做受限对账探测的退避间隔（毫秒） */
+export const POST_RECONCILE_DELAYS_MS: readonly number[] = [0, 350, 800];
+
+/** 从 axios / fetch 风格错误中提取 HTTP 状态码（网络层错误或无状态码返回 null） */
+export function httpStatusOf(err: unknown): number | null {
+  const e = err as { response?: { status?: unknown }; status?: unknown } | null | undefined;
+  const raw: unknown = e?.response?.status ?? e?.status;
+  return typeof raw === 'number' && Number.isFinite(raw) ? raw : null;
+}
+
+/** 明确属于客户端业务拒收（4xx 且非 408 超时）：服务端不会落库，无需按 op_id 对账 */
+export function isDefiniteClientReject(err: unknown): boolean {
+  const status: number | null = httpStatusOf(err);
+  return status !== null && status >= 400 && status < 500 && status !== 408;
+}
+
+/** 解析单条发件箱状态响应：已落终态（done/failed）时返回 TrackResult（含 K5 patched），否则返回 null */
+export function parseOutboxStatus(r: { state: string; message?: string; patched?: unknown } | null | undefined): TrackResult | null {
+  if (!r || (r.state !== 'done' && r.state !== 'failed')) return null;
+  const p = r.patched as { items?: unknown } | null | undefined;
+  if (!p || typeof p !== 'object') return { phase: r.state, message: r.message ?? '' };
+  const items = (Array.isArray(p.items) ? p.items : []).filter(
+    (x: unknown): x is { type: string; key: string } =>
+      !!x && typeof (x as { type?: unknown }).type === 'string' && typeof (x as { key?: unknown }).key === 'string',
+  );
+  return { phase: r.state, message: r.message ?? '', patched: true, patchedItems: items };
+}
+
+export interface ReconcilePostDeps {
+  sleep: (ms: number) => Promise<void>;
+  status: (opId: string) => Promise<OutboxStatus>;
+}
+
+/**
+ * T503-2：POST /api/outbox 抛错后按同一 op_id 对账。
+ * - 明确 4xx（非 408）业务拒收：直接返回 null（0 次探测）；
+ * - 网络/超时/5xx/断连：按 delays 受限探测 GET /api/outbox/:opId；
+ *   查到服务端已落库（new/done/failed）立刻返回；收到 404/4xx 确认未落库立刻停探返回 null。
+ */
+export async function reconcilePostError(
+  d: ReconcilePostDeps,
+  opId: string,
+  postErr: unknown,
+  o: { gone?: () => boolean; delays?: readonly number[] } = {},
+): Promise<OutboxStatus | null> {
+  if (isDefiniteClientReject(postErr)) return null;
+  const delays: readonly number[] = o.delays ?? POST_RECONCILE_DELAYS_MS;
+  for (const delay of delays) {
+    if (o.gone?.()) return null;
+    if (delay > 0) await d.sleep(delay);
+    if (o.gone?.()) return null;
+    try {
+      const st: OutboxStatus = await d.status(opId);
+      if (st && (st.state === 'new' || st.state === 'done' || st.state === 'failed')) {
+        return st;
+      }
+      return null;
+    } catch (probeErr) {
+      if (isDefiniteClientReject(probeErr)) return null;
+    }
+  }
+  return null;
+}
+
 export async function trackReceipt(
   d: Pick<TrackDeps, 'now' | 'sleep' | 'status'>,
   opId: string,
@@ -589,14 +680,8 @@ export async function trackReceipt(
     started = d.now();
     try {
       const r = await d.status(opId, o.waitSec ?? SERVER_WAIT_S);
-      if (r.state === 'done' || r.state === 'failed') {
-        const p = r.patched as { items?: unknown } | null | undefined;
-        if (!p || typeof p !== 'object') return { phase: r.state, message: r.message ?? '' };
-        const items = (Array.isArray(p.items) ? p.items : []).filter(
-          (x: unknown): x is { type: string; key: string } => !!x && typeof (x as { type?: unknown }).type === 'string' && typeof (x as { key?: unknown }).key === 'string',
-        );
-        return { phase: r.state, message: r.message ?? '', patched: true, patchedItems: items };
-      }
+      const parsed: TrackResult | null = parseOutboxStatus(r);
+      if (parsed) return parsed;
     } catch {
       /* 取不到就接着问 */
     }
