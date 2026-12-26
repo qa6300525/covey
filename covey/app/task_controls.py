@@ -8,6 +8,7 @@ import dataclasses
 import functools
 import signal
 import threading
+import time
 from pathlib import Path
 
 from covey.core import placement, projects, recovery, timing, turn_source
@@ -51,26 +52,43 @@ TOP_CARD = "card_top_level"
 # it within a second or two (it checks the stop between rows); this is for when that thread is held, as on a stalled
 # disk (held on a job record's lock for minutes, Claude ran on).
 HARD_STOP_AFTER = 2.5
+HARD_KILL_AFTER = 3.0  # Seconds after SIGTERM before escalating to SIGKILL on a stubborn backend process group.
 
 
 RECALLED_QUEUED = "原消息已撤回，未执行"  # The record of a queued task whose message the owner recalled.
 NOT_QUEUED = "没排上队，没有执行"  # The record of a task whose enqueue raised once it was recorded queued (not_queued).
 
-def hard_stop_later(job, log, after=None):
+
+def hard_stop_later(job, log, after=None, kill_after=None, wait_for_process: bool = False):
     """Arm the stop that does not wait for the turn's thread: ``after`` seconds on, the backend process this process
-    started for ``job`` (``backend_process``) gets SIGTERM on its process group if it is still running. The thread, once
-    free, finds the stop asked (cancel_event) and ends the turn as stopped. None when this process runs no backend for
-    it (a task runner's job seen from the Bridge: the click went on to the runner)."""
-    process = getattr(job, "backend_process", None)
-    if process is None:
+    started for ``job`` (``backend_process``) gets SIGTERM on its process group if it is still running, followed by
+    SIGKILL ``kill_after`` seconds later if it ignores SIGTERM. The thread, once free, finds the stop asked
+    (cancel_event) and ends the turn as stopped. None when this process runs no backend for it (a task runner's job
+    seen from the Bridge: the click went on to the runner), unless ``wait_for_process`` is True (an emergency stop
+    while the runner may still be spawning its backend on a slow disk; ``backend_process`` is fetched dynamically when
+    the timer expires)."""
+    if getattr(job, "backend_process", None) is None and not wait_for_process:
         return None
     after = HARD_STOP_AFTER if after is None else after
+    kill_wait = HARD_KILL_AFTER if kill_after is None else kill_after
 
     def stop():
         try:
+            if getattr(job, "answer_finalized", False):
+                return
+            process = getattr(job, "backend_process", None)
+            if process is None:
+                return
             if process.poll() is None:
                 log(f"job stop: backend still running {after:g}s after 停止, SIGTERM job=#{job.job_id}")
                 signal_group(process, signal.SIGTERM)
+                if kill_wait > 0:
+                    deadline = time.monotonic() + kill_wait
+                    while process.poll() is None and time.monotonic() < deadline:
+                        time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+                    if process.poll() is None:
+                        log(f"job stop: backend ignored SIGTERM {kill_wait:g}s after 停止, SIGKILL job=#{job.job_id}")
+                        signal_group(process, signal.SIGKILL)
         except Exception as exc:  # noqa: BLE001 - the turn's own thread still stops it
             log(f"job stop: SIGTERM failed job=#{job.job_id}: {type(exc).__name__}")
 
@@ -474,9 +492,40 @@ class TaskControls(Redelivery):
             self.runtime.log(f"ignored job stop action for mismatched chat job=#{job.job_id} chat={chat_id}")
             return True
         ctx = context_for_job(ctx, job)
-        if job.cancel_event.is_set() and quiet:
-            return True
-        if job.cancel_event.is_set():
+        by = action.get("by") if action.get("by") in STOP_SOURCES else "card"
+        with job.execution_lock:
+            stopping = job.cancel_event.is_set()
+            taken_signal = False
+            if (stopping and getattr(getattr(job, "runtime", None), "signal_stopped", False)
+                    and not getattr(job, "answer_finalized", False)):
+                # Refine an earlier SIGUSR2 emergency stop with the exact source from the inbox click.
+                job.runtime.signal_stopped = False
+                job.cancel_requested_by = by
+                if not job.cancel_requested_at:
+                    job.cancel_requested_at = utc_now_iso()
+                taken_signal = True
+                stopping = False
+            queued_cancel = False
+            if not stopping:
+                queued_cancel = not job.execution_started
+                if queued_cancel:
+                    job.cancelled_before_start = True
+                if not taken_signal:
+                    # Set stop metadata before cancel_event.set() under execution_lock so a worker waking never
+                    # observes cancel_event set with an empty cancel_requested_by.
+                    if recalled or not queued_cancel:
+                        job.cancel_requested_by = RECALLED if recalled else by
+                    if not queued_cancel:
+                        job.cancel_requested_at = utc_now_iso()
+                if others > 0:
+                    # A task with a card gets no text reply: its stopped text says it (app/worker.py ``_others_note``).
+                    job.stop_others = others
+                job.cancel_event.set()
+        if not stopping and not queued_cancel:
+            hard_stop_later(job, self.runtime.log)  # Before any record or card write: those may wait on the disk.
+        if stopping:
+            if quiet:
+                return True
             self.messenger.reply(
                 ctx,
                 chat_id,
@@ -485,17 +534,7 @@ class TaskControls(Redelivery):
                 voice=self.voice,
             )
             return True
-        if others > 0:
-            # A task with a card gets no text reply: its stopped text says it (app/worker.py ``_others_note``).
-            job.stop_others = others
-        with job.execution_lock:
-            queued_cancel = not job.execution_started
-            if queued_cancel:
-                job.cancelled_before_start = True
-            job.cancel_event.set()
         if queued_cancel:
-            if recalled:
-                job.cancel_requested_by = RECALLED
             self.record_job_state(ctx, job, "cancelled", RECALLED_QUEUED if recalled else "已取消排队，未执行")
             self.close_unstarted_job(ctx, job, "原消息已撤回" if recalled else "已取消排队",
                                      "你撤回了这条消息，它不会执行；其他任务继续。" if recalled else "本条消息不会执行；其他任务继续。",
@@ -507,9 +546,6 @@ class TaskControls(Redelivery):
             self.messenger.reply(ctx, chat_id, f"已取消排队任务 #{job.job_id}，其他任务继续。{also}",
                                  self.voice.key("cancel-queued-ack", message_id), voice=self.voice)
             return True
-        hard_stop_later(job, self.runtime.log)  # Before any record or card write: those may wait on the disk.
-        job.cancel_requested_at = utc_now_iso()
-        job.cancel_requested_by = action.get("by") if action.get("by") in STOP_SOURCES else "card"
         # What the user looks at changes first: the status line and the buttons at the top of the card.
         shown = bool(job.progress) and self.cards.show_stopping(ctx, job)
         self.record_job_state(ctx, job, "cancel_requested", "原消息已撤回，停止任务" if recalled else "用户点击卡片停止按钮")

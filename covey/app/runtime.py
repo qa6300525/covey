@@ -228,6 +228,8 @@ class Runtime:
         self.card_queues: list = []
         self.sources = SourceBook()
         self.stops_sent: set[str] = set()
+        self.stop_watches: dict = {}
+        self.stop_watches_lock = threading.Lock()
 
     @property
     def in_runner(self) -> bool:

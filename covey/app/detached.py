@@ -51,7 +51,8 @@ from covey.core.run_dir import (DONE, EXIT, HANDOFF, INBOX, QUEUED, READ_PAUSES,
                                          runner_here as here, runner_info, take)
 from covey.core.saved_results import run_began
 from covey.app.policy_guard import requested
-from covey.app.runner_ipc import remote_control, serve_requests, write_inbox
+from covey.app.runner_ipc import (check_stop_timeouts, forget_stop_watch, has_pending_stop, remote_control,
+                                  serve_requests, write_inbox)
 from covey.app.runner_spawn import RunnerAlive, compaction_launch, dump_job, load_job, start_runner
 
 RELAUNCH_DELAY = 2.0
@@ -173,7 +174,10 @@ def watch_until_exit(gateway, app, job, ctx, directory: Path, *, release=False) 
         if release and job_done(ctx, job, directory):
             release_done(gateway, app, job, ctx, directory)
             return False  # The topic's next task starts while this runner uploads.
-        if gateway.runtime.shutdown.wait(0.5):
+        if job is not None:
+            check_stop_timeouts(gateway.runtime, job_id=job.job_id)
+        interval = 0.25 if (job is not None and has_pending_stop(gateway.runtime, job.job_id)) else 0.5
+        if gateway.runtime.shutdown.wait(interval):
             return False
     if gateway.runtime.shutdown.is_set() and not (Path(directory) / EXIT).exists():
         return False
@@ -195,6 +199,7 @@ def release_done(gateway, app, job, ctx, directory: Path) -> None:
     ahead. Clicks on its cards still go to the runner while it lives (runner_for finds its directory);
     the outbox, automatic retries and maintenance wait for its exit (JobRegistry.finishing); a thread
     serves its requests and, once it exits, ends it as finish_detached does."""
+    forget_stop_watch(gateway.runtime, job.job_id)
     runtime = gateway.runtime
     with runtime.jobs.lock:
         runtime.jobs.finishing.add(job.message_id)
@@ -242,6 +247,7 @@ def not_started(gateway, app, job, ctx, exc) -> None:
                                            app.key("runner-start-failed", job.message_id),
                                            keep_question_forms=False, restart=False)
     finally:
+        forget_stop_watch(gateway.runtime, job.job_id)
         app.runtime.unregister_reply_job(job)
 
 
@@ -335,6 +341,7 @@ def tell_page(gateway, job, ctx) -> None:
 
 def finish_detached(gateway, app, job, ctx, directory: Path) -> None:
     if requested(ctx.state_dir, job.message_id):
+        forget_stop_watch(gateway.runtime, job.job_id)
         app.runtime.unregister_reply_job(job)
         tell_page(gateway, job, ctx)
         queue_lost(app, job, ctx)
@@ -369,6 +376,7 @@ def finish_detached(gateway, app, job, ctx, directory: Path) -> None:
         if record:
             device_turns.register_left(app.runtime.log, ctx.state_dir, record, directory)
     finally:
+        forget_stop_watch(gateway.runtime, job.job_id)
         app.runtime.unregister_reply_job(job)
     tell_page(gateway, job, ctx)
     close_forms_sent_after_handoff(app, job, ctx, directory)
