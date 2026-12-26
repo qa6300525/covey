@@ -617,70 +617,40 @@ class WebTerminalHardeningTest(unittest.TestCase):
                 os.fstat(fd)
 
     def test_ws_read_message_deadline_enforced_under_continuous_control_and_fragment_frames(self) -> None:
-        # Continuous PONG control frames (every 15ms) must not bypass read_message(timeout=0.2) deadline.
+        # 1. Pre-buffered/continuous PONG control frames followed by a TEXT frame must NOT bypass an elapsed deadline
+        #    even when recv() never hits BlockingIOError.
         s_srv, s_cli = socket.socketpair()
-        stop_ev = threading.Event()
         pong_frame = _encode_client_frame(core_term.OP_PONG, b"keep")
-
-        def flood_pongs() -> None:
-            end = time.monotonic() + 1.5
-            while not stop_ev.is_set() and time.monotonic() < end:
-                try:
-                    s_cli.sendall(pong_frame)
-                except OSError:
-                    break
-                time.sleep(0.015)
-
-        t = threading.Thread(target=flood_pongs, daemon=True)
-        t.start()
+        text_frame = _encode_client_frame(core_term.OP_TEXT, b'{"type":"auth"}')
+        s_cli.sendall(pong_frame * 8 + text_frame)
         conn = app_term.WsConn(s_srv, write_timeout=0.2)
-        t0 = time.monotonic()
         try:
             with self.assertRaises(TimeoutError):
-                conn.read_message(timeout=0.2)
-            self.assertLess(time.monotonic() - t0, 0.6)
+                conn.read_message(timeout=0.0)
         finally:
-            stop_ev.set()
             conn.force_close()
             try:
                 s_cli.close()
             except OSError:
                 pass
-            t.join(timeout=1.0)
 
-        # Continuous small non-final fragment frames must also obey the absolute deadline.
+        # 2. Continuous non-final small fragment frames arriving without BlockingIOError must also hit TimeoutError.
         s_srv2, s_cli2 = socket.socketpair()
-        stop_ev2 = threading.Event()
         mask = b"\x01\x02\x03\x04"
         first_frag = bytes([core_term.OP_TEXT, 0x80 | 1]) + mask + bytes([ord("a") ^ mask[0]])
         cont_frag = bytes([core_term.OP_CONT, 0x80 | 1]) + mask + bytes([ord("b") ^ mask[0]])
-
-        def flood_frags() -> None:
-            end = time.monotonic() + 1.5
-            try:
-                s_cli2.sendall(first_frag)
-                while not stop_ev2.is_set() and time.monotonic() < end:
-                    time.sleep(0.015)
-                    s_cli2.sendall(cont_frag)
-            except OSError:
-                pass
-
-        t2 = threading.Thread(target=flood_frags, daemon=True)
-        t2.start()
+        final_frag = bytes([0x80 | core_term.OP_CONT, 0x80 | 1]) + mask + bytes([ord("c") ^ mask[0]])
+        s_cli2.sendall(first_frag + cont_frag * 16 + final_frag)
         conn2 = app_term.WsConn(s_srv2, write_timeout=0.2)
-        t0 = time.monotonic()
         try:
             with self.assertRaises(TimeoutError):
-                conn2.read_message(timeout=0.2)
-            self.assertLess(time.monotonic() - t0, 0.6)
+                conn2.read_message(timeout=0.0)
         finally:
-            stop_ev2.set()
             conn2.force_close()
             try:
                 s_cli2.close()
             except OSError:
                 pass
-            t2.join(timeout=1.0)
 
     def test_master_fd_not_closed_while_in_flight_write_holds_reference(self) -> None:
         in_write = threading.Event()
