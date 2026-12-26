@@ -14,6 +14,7 @@ const StewardPage = lazyRoute(() => import('./cv/StewardPage'));
 const ProjectsPage = lazyRoute(() => import('./cv/ProjectsPage'));
 const ProjectPage = lazyRoute(() => import('./cv/ProjectPage'));
 const TopicPage = lazyRoute(() => import('./cv/TopicPage'));
+const TopicByNumberPage = lazyRoute(() => import('./cv/TopicByNumberPage'));
 const SubagentPage = lazyRoute(() => import('./cv/SubagentPage'));
 const SettingsPage = lazyRoute(() => import('./cv/Settings'));
 const SearchPage = lazyRoute(() => import('./cv/Search'));
@@ -25,6 +26,7 @@ const HOT_PRELOAD_PAGES: RoutePage[] = [TopicPage, ButlerPage];
 /** 直接打开某一页时，它的块在这里就开始取，和快照请求一起走；不等外壳画完、页面挂上才取（那样是串行的） */
 const LANDING: [RegExp, RoutePage][] = [
   [/^\/steward\b/u, StewardPage],
+  [/^\/t\/T?\d+/iu, TopicByNumberPage], [/^\/topics\/num\/T?\d+/iu, TopicByNumberPage],
   [/^\/topics\/[^/]+/u, TopicPage], [/^\/butler\b/u, ButlerPage], [/^\/projects\/[^/]+/u, ProjectPage], [/^\/projects\/?$/u, ProjectsPage],
   [/^\/new\b/u, NewTopicPage], [/^\/subagents\//u, SubagentPage], [/^\/settings\b/u, SettingsPage], [/^\/search\b/u, SearchPage], [/^\/usage\b/u, UsagePage],
 ];
@@ -81,7 +83,9 @@ const RoutesComponent = () => {
         <Route path="steward" element={<StewardPage />} />
         <Route path="projects" element={<ProjectsPage />} />
         <Route path="projects/:key/*" element={<ProjectPage />} />
+        <Route path="t/:number" element={<TopicByNumberPage />} />
         <Route path="topics" element={<Navigate to="/board" replace />} />
+        <Route path="topics/num/:number" element={<TopicByNumberPage />} />
         <Route path="topics/:key" element={<TopicPage />} />
         <Route path="subagents/:tid" element={<SubagentPage />} />
         <Route path="settings" element={<SettingsPage />} />

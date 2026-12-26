@@ -361,6 +361,82 @@ test('登录后：读看板、话题、发一句', async () => {
   assert.equal(forged.status, 400);
 });
 
+test('W52 FEAT-054：/api/topics/by-number/:number 反查与问题卡 summary/source_topics 透传', async () => {
+  const cookie = approved.session;
+  const now = Date.now() / 1000;
+  // 推送带 summary/source_topics/source_topics_omitted/background/evidence/cost 的问题卡与高编号话题
+  const push = await open('upsert', {
+    method: 'POST',
+    key: SECOND_KEY,
+    body: {
+      items: [
+        { type: 'topic', key: 't540', rev: 'r1', data: { title: '老话题五四零', state: '做完', number: 540, project_key: 'p1', updated_at: now } },
+        {
+          type: 'question',
+          key: 'qfeat05400000001',
+          rev: 'r1',
+          data: {
+            topic_key: 't540',
+            state: 'open',
+            summary: '整卡总背景：参考 T1 与 T540 压测结论',
+            source_topic_key: 't1',
+            source_topics: [
+              { topic_key: 't1', number: 1, title: '话题一', auto_linked: true },
+              { topic_key: 't540', number: 540, title: '老话题五四零', inferred: true },
+            ],
+            source_topics_omitted: 2,
+            questions: [
+              {
+                id: 'q1',
+                question: '是否合并 T540？',
+                background: '压测已过',
+                evidence: '0 报错',
+                cost: '暂缓影响本周交付',
+                options: [{ label: '合并（推荐）' }, { label: '暂缓' }],
+              },
+            ],
+          },
+        },
+      ],
+    },
+  });
+  assert.equal(push.status < 300, true, await push.clone().text());
+
+  // 1. 命中活跃 topics 表
+  const hitRes = await api('/api/topics/by-number/540', { cookie });
+  assert.equal(hitRes.status, 200);
+  const hit = await hitRes.json();
+  assert.equal(hit.found, true);
+  assert.equal(hit.key, 't540');
+  assert.equal(hit.number, 540);
+  assert.equal(hit.title, '老话题五四零');
+  assert.equal(hit.kind, 'topic');
+
+  // 2. 未命中返回 found: false
+  const missRes = await api('/api/topics/by-number/888888', { cookie });
+  assert.equal(missRes.status, 200);
+  assert.deepEqual(await missRes.json(), { found: false, number: 888888 });
+
+  // 3. 非法编号返回 400；未登录返回 401
+  assert.equal((await api('/api/topics/by-number/0', { cookie })).status, 400);
+  assert.equal((await api('/api/topics/by-number/abc', { cookie })).status, 400);
+  assert.equal((await api('/api/topics/by-number/540')).status, 401);
+
+  // 4. snapshot 透传 QuestionView 的 summary / source_topics / source_topics_omitted / 题级字段
+  const snap = await (await api('/api/snapshot', { cookie })).json();
+  const q54 = snap.questions.find((x) => x.token === 'qfeat05400000001');
+  assert.ok(q54, 'snapshot 应包含 qfeat05400000001');
+  assert.equal(q54.summary, '整卡总背景：参考 T1 与 T540 压测结论');
+  assert.equal(q54.source_topic_key, 't1');
+  assert.equal(q54.source_topics.length, 2);
+  assert.equal(q54.source_topics[0].auto_linked, true);
+  assert.equal(q54.source_topics[1].inferred, true);
+  assert.equal(q54.source_topics_omitted, 2);
+  assert.equal(q54.questions[0].background, '压测已过');
+  assert.equal(q54.questions[0].evidence, '0 报错');
+  assert.equal(q54.questions[0].cost, '暂缓影响本周交付');
+});
+
 test('没刷新的旧页面：快照和发件带这一版的构建时刻；旧页面发的话拦下（409，写明刷新），新页面、没带的照收', async () => {
   const cookie = approved.session;
   const snap = await api('/api/snapshot', { cookie });

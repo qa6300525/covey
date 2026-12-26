@@ -44,6 +44,7 @@ import {
   type SubagentDetailResponse,
   type SubagentToolCall,
   type SubagentTurnView,
+  type TopicByNumberResponse,
   type TopicKind,
   type TurnsResponse,
   type RoomResponse,
@@ -65,7 +66,7 @@ import { WAKE_FALLBACK_MS } from './workbench.wake.logic';
 import { collabOf, turnCollabOf } from '@shared/collab';
 import { arr, asRows, missingTable, nodeName, nodeStateName, num, obj, oneLine, str, unescapeHtml } from './workbench.util';
 import {
-  answeredReviewsOf, answersOf, asksOf, configOf, criteriaOf, deliveryOf, failureOf, gistOf, memoryUndoShape, ownerSendOf, progressOf, projectJoinShape, projectLaneShape, projectMoveShape, projectOpShape, projectPinShape, recoverShape, revisitCancelShape, revisitNowShape, revisitOf, sessionOf, stewardAppendShape, stewardOf, stuckLookShape, terminalTicketShape, topicArchiveShape, topicPinShape,
+  answeredReviewsOf, answersOf, asksOf, configOf, criteriaOf, deliveryOf, failureOf, gistOf, memoryUndoShape, ownerSendOf, progressOf, projectJoinShape, projectLaneShape, projectMoveShape, projectOpShape, projectPinShape, questionSourcesOf, questionSummaryOf, recoverShape, revisitCancelShape, revisitNowShape, revisitOf, sessionOf, stewardAppendShape, stewardOf, stuckLookShape, terminalTicketShape, topicArchiveShape, topicPinShape,
 } from './workbench.v4';
 
 interface ProjectRow {
@@ -515,6 +516,15 @@ export class WorkbenchQueryService {
   private questionView(q: QuestionRow): QuestionView {
     const d: Record<string, unknown> = obj(q.data);
     const steward = stewardOf(d.steward);
+    const summary = questionSummaryOf(d.summary);
+    const sourceTopics = questionSourcesOf(d.source_topics);
+    const sourceTopicKey =
+      typeof d.source_topic_key === 'string' && d.source_topic_key.trim()
+        ? d.source_topic_key.trim().slice(0, 128)
+        : sourceTopics?.[0]?.topic_key;
+    const omittedRaw = typeof d.source_topics_omitted === 'number' && Number.isInteger(d.source_topics_omitted)
+      ? d.source_topics_omitted
+      : 0;
     const questions = arr<Record<string, unknown>>(d.questions).map((item) => {
       if (!item || typeof item !== 'object') return item;
       const mustOwner: boolean | undefined = steward
@@ -532,11 +542,94 @@ export class WorkbenchQueryService {
       state: q.state,
       answer: d.answer ?? null,
       ...(steward ? { steward } : {}),
+      ...(summary ? { summary } : {}),
+      ...(sourceTopicKey ? { source_topic_key: sourceTopicKey } : {}),
+      ...(sourceTopics ? { source_topics: sourceTopics } : {}),
+      ...(sourceTopics && omittedRaw > 0 ? { source_topics_omitted: omittedRaw } : {}),
       extras: d.extras === true,
       restorable: d.restorable === true,
       closed_at: typeof d.closed_at === 'number' ? d.closed_at : null,
       asked_at: typeof d.asked_at === 'number' ? d.asked_at : null,
     };
+  }
+
+  /** v63 兼容（W52 FEAT-054）：按话题号反查话题路由（先查活跃 topics 表，未命中再兜底 sync_state.topic_archive，零 SQL 迁移） */
+  async topicByNumber(number: number, node = ''): Promise<TopicByNumberResponse> {
+    if (!Number.isInteger(number) || number < 1 || number > 999999) {
+      return { found: false, number };
+    }
+    const res = await this.db.execute(sql`
+      select key, number, title, project_key,
+             coalesce(data->>'kind', 'topic') as kind,
+             state,
+             coalesce(data->>'node', '') as node,
+             (data->>'archived' = 'true' or coalesce(data->'archived'->>'at', '') <> '') as archived
+      from topics
+      where number = ${number}
+      order by
+        case
+          when coalesce(data->>'node', '') = ${node} then 0
+          when coalesce(data->>'node', '') = '' then 1
+          else 2
+        end asc,
+        updated_at desc,
+        key desc
+      limit 1
+    `);
+    const row = asRows<{
+      key: string;
+      number: number;
+      title: string;
+      project_key: string | null;
+      kind: string;
+      state: string;
+      node: string;
+      archived: boolean;
+    }>(res)[0];
+    if (row && row.key) {
+      const kind: TopicKind = row.kind === 'butler' ? 'butler' : row.kind === 'lead' ? 'lead' : 'topic';
+      return {
+        found: true,
+        key: row.key,
+        number: Number(row.number) || number,
+        title: str(row.title),
+        kind,
+        project_key: row.project_key ? String(row.project_key) : null,
+        state: str(row.state) || '空闲',
+        ...(row.archived ? { archived: true } : {}),
+        ...(row.node ? { node: row.node } : {}),
+      };
+    }
+    try {
+      const archRes = await this.db.execute(sql`select value from sync_state where name = 'topic_archive' limit 1`);
+      const archVal = asRows<{ value: unknown }>(archRes)[0]?.value;
+      const entries: Record<string, unknown>[] = Array.isArray(archVal)
+        ? archVal.filter((x): x is Record<string, unknown> => !!x && typeof x === 'object' && !Array.isArray(x))
+        : archVal && typeof archVal === 'object'
+          ? Object.values(archVal as Record<string, unknown>).filter(
+              (x): x is Record<string, unknown> => !!x && typeof x === 'object' && !Array.isArray(x),
+            )
+          : [];
+      const hit = entries.find((e) => Number(e.number) === number && typeof e.key === 'string' && e.key.trim());
+      if (hit) {
+        const rawKind = str(hit.kind);
+        const kind: TopicKind = rawKind === 'butler' ? 'butler' : rawKind === 'lead' ? 'lead' : 'topic';
+        return {
+          found: true,
+          key: str(hit.key).trim(),
+          number,
+          title: str(hit.title),
+          kind,
+          project_key: typeof hit.project_key === 'string' && hit.project_key.trim() ? hit.project_key.trim() : null,
+          state: str(hit.state) || '空闲',
+          archived: true,
+          ...(typeof hit.node === 'string' && hit.node.trim() ? { node: hit.node.trim() } : {}),
+        };
+      }
+    } catch {
+      // Optional archive fallback; ignore malformed or absent sync_state rows.
+    }
+    return { found: false, number };
   }
 
   async syncedAt(node = ''): Promise<string | null> {

@@ -19,6 +19,7 @@ import {
   type UsageResponse,
   type SnapshotResponse,
   type SubagentDetailResponse,
+  type TopicByNumberResponse,
   type TurnsResponse,
   type RoomResponse,
   type UploadDoneResponse,
@@ -145,6 +146,19 @@ export class WorkbenchController {
       res.setHeader('ETag', etag);
       return snap;
     });
+  }
+
+  @Get('topics/by-number/:number')
+  topicByNumber(
+    @Req() req: Request,
+    @Res({ passthrough: true }) res: Response,
+    @Param('number') raw: string,
+  ): Promise<TopicByNumberResponse> {
+    mustBeOwner(req);
+    const clean: string = String(raw ?? '').trim();
+    if (!/^[1-9]\d{0,5}$/u.test(clean)) throw new BadRequestException('话题号应为 1..999999 的正整数');
+    const node: string = nodeOf(req);
+    return timed(res, () => this.svc.topicByNumber(Number(clean), node));
   }
 
   @Get('topics/:key/turns')

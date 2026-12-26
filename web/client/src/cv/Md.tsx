@@ -1,12 +1,22 @@
 import React, { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Copy, FileText } from 'lucide-react';
 import { defaultUrlTransform, type Components } from 'react-markdown';
-import { Link } from 'react-router-dom';
 import { Markdown } from '@/components/ui/markdown';
 import { useTopicKeyByNumber } from '@client/src/hooks/use-workbench';
 import { openFilePreview, parseLocalHref, parseLocalTextPath, type FileTarget } from './filePreview';
 import { useHighlight } from './highlight';
 import { MdTable } from './MdTable';
+import { TopicChip } from './TopicChip';
+import {
+  COVEY_TOPIC_CODE_SCHEME,
+  COVEY_TOPIC_NUM_SCHEME,
+  COVEY_TOPIC_SCHEME,
+  decodeCoveyTopicNumHref,
+  isCoveyTopicScheme,
+  matchInlineCodeTopic,
+  parseTopicLabelNumber,
+  TOPIC_NUM_RE,
+} from './topicRef';
 
 /** 流式尾块节流间隔（ms）：仅对尚未闭合的最后一块节流，已闭合的历史块零重绘 */
 export const STREAM_THROTTLE_MS = 120;
@@ -182,15 +192,26 @@ interface MdNode {
   children?: MdNode[];
 }
 const SKIP: readonly string[] = ['code', 'inlineCode', 'link', 'linkReference', 'definition', 'html'];
-const T_NUMBER = /\bT(\d{1,6})\b/gu;
 const LOCAL_PATH = /(?:\/Users\/|\/home\/|\/tmp\/|\/private\/tmp\/)[^\s"'`<>()[\]{}，。；：、！？]+/gu;
-const SCHEME = 'covey-topic:';
 
-/** 把正文里的 T12 和裸本地路径（/Users/...）变成可点击链接（代码块不转） */
+/** 把正文里的 T12（含未进当前快照的历史老 T 号与纯 `T12` 行内代码）和裸本地路径（/Users/...）变成可点击胶囊/链接（代码块不转） */
 function linkify(node: MdNode, byNumber: ReadonlyMap<number, string>): void {
   if (!node.children || SKIP.includes(node.type)) return;
   const out: MdNode[] = [];
   for (const child of node.children) {
+    if (child.type === 'inlineCode' && child.value) {
+      const codeNum: number | null = matchInlineCodeTopic(child.value);
+      if (codeNum !== null) {
+        out.push({
+          type: 'link',
+          url: `${COVEY_TOPIC_CODE_SCHEME}${codeNum}`,
+          children: [{ type: 'text', value: `T${codeNum}` }],
+        });
+        continue;
+      }
+      out.push(child);
+      continue;
+    }
     if (child.type !== 'text' || !child.value) {
       linkify(child, byNumber);
       out.push(child);
@@ -198,10 +219,14 @@ function linkify(node: MdNode, byNumber: ReadonlyMap<number, string>): void {
     }
     const text: string = child.value;
     const hits: { index: number; len: number; url: string; label: string }[] = [];
-    for (const m of text.matchAll(T_NUMBER)) {
-      const key: string | undefined = byNumber.get(Number(m[1]));
-      if (!key || m.index === undefined) continue;
-      hits.push({ index: m.index, len: m[0].length, url: `${SCHEME}${encodeURIComponent(key)}`, label: m[0] });
+    for (const m of text.matchAll(TOPIC_NUM_RE)) {
+      if (m.index === undefined) continue;
+      const num: number = Number(m[1]);
+      const key: string | undefined = byNumber.get(num);
+      const url: string = key
+        ? `${COVEY_TOPIC_SCHEME}${encodeURIComponent(key)}`
+        : `${COVEY_TOPIC_NUM_SCHEME}${num}`;
+      hits.push({ index: m.index, len: m[0].length, url, label: m[0] });
     }
     for (const m of text.matchAll(LOCAL_PATH)) {
       if (m.index === undefined) continue;
@@ -247,7 +272,7 @@ function softBreaks(node: MdNode): void {
 /** 放行自己的话题链接和本地路径，别的照默认规则 */
 const urlTransform = (url: string): string => {
   if (
-    url.startsWith(SCHEME) ||
+    isCoveyTopicScheme(url) ||
     /^file:\/\//iu.test(url) ||
     url.startsWith('/Users/') ||
     url.startsWith('/home/') ||
@@ -282,12 +307,24 @@ const MdCode: React.FC<React.HTMLAttributes<HTMLElement> & { node?: unknown }> =
   return <code className={className} {...rest}>{children}</code>;
 };
 
-/** 链接：话题（T12）走站内路由，本地路径点开预览，其余新标签打开 */
+/** 链接：话题（T12 / 老 T 号 / 纯 `T12`）渲染可点击 TopicChip，本地路径点开预览，其余新标签打开 */
 const MdLink: React.FC<{ href?: string; children?: React.ReactNode }> = ({ href, children }) => {
-  if (href?.startsWith(SCHEME)) {
-    const key: string = decodeURIComponent(href.slice(SCHEME.length));
-    // 真实的路由地址：能新标签打开、能复制链接；普通点击由路由接管
-    return <Link to={`/topics/${encodeURIComponent(key)}`}>{children}</Link>;
+  const childText: string =
+    typeof children === 'string'
+      ? children
+      : Array.isArray(children) && children.every((c) => typeof c === 'string')
+        ? children.join('')
+        : '';
+  if (href?.startsWith(COVEY_TOPIC_SCHEME)) {
+    const key: string = decodeURIComponent(href.slice(COVEY_TOPIC_SCHEME.length));
+    const num: number = parseTopicLabelNumber(childText) ?? 0;
+    return <TopicChip number={num} topicKey={key} label={childText || undefined} />;
+  }
+  if (href) {
+    const byNum = decodeCoveyTopicNumHref(href);
+    if (byNum) {
+      return <TopicChip number={byNum.number} label={childText || `T${byNum.number}`} code={byNum.code} />;
+    }
   }
   const local: FileTarget | null = parseLocalHref(href);
   if (local) {

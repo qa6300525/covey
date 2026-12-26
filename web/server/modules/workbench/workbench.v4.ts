@@ -3,12 +3,15 @@
 import {
   FAILURE_ACTIONS,
   FAILURE_HOWS,
+  QUESTION_SOURCE_TOPICS_MAX,
+  QUESTION_SUMMARY_MAX_CHARS,
   RECOVER_ACTIONS,
   SAY_TO_MAX,
   type AnsweredReview,
   type AnsweredReviewSource,
   type FailureAction,
   type OwnerSendDraft,
+  type QuestionSourceRef,
   type QuestionSteward,
   type SessionHealth,
   type SessionNext,
@@ -647,6 +650,46 @@ export function answeredReviewsOf(v: unknown): AnsweredReview[] | undefined {
       text: clipText(d.text, 400),
       grounds,
     });
+  }
+  return out.length ? out : undefined;
+}
+
+/** v63 兼容（W52 FEAT-054）：问题卡整卡总背景，保留段落空行并截断至 QUESTION_SUMMARY_MAX_CHARS */
+export function questionSummaryOf(v: unknown): string | undefined {
+  if (typeof v !== 'string') return undefined;
+  const norm = v
+    .replace(/\r\n?/gu, '\n')
+    .split('\n')
+    .map((line) => line.replace(/[ \t]+/gu, ' ').trim())
+    .join('\n')
+    .replace(/\n{3,}/gu, '\n\n')
+    .trim();
+  if (!norm) return undefined;
+  const chars = Array.from(norm);
+  if (chars.length <= QUESTION_SUMMARY_MAX_CHARS) return norm;
+  return `${chars.slice(0, QUESTION_SUMMARY_MAX_CHARS - 1).join('').trimEnd()}…`;
+}
+
+/** v63 兼容（W52 FEAT-054）：问题卡来源话题白名单清洗与去重，最多 QUESTION_SOURCE_TOPICS_MAX 项 */
+export function questionSourcesOf(v: unknown): QuestionSourceRef[] | undefined {
+  if (!Array.isArray(v)) return undefined;
+  const out: QuestionSourceRef[] = [];
+  const seen = new Set<string>();
+  for (const raw of v) {
+    if (out.length >= QUESTION_SOURCE_TOPICS_MAX) break;
+    if (!isObj(raw)) continue;
+    const d: Record<string, unknown> = obj(raw);
+    const topicKey: string = safeKey(d.topic_key);
+    if (!topicKey || seen.has(topicKey)) continue;
+    const numRaw: number | undefined = finite(d.number);
+    const numVal: number = numRaw !== undefined && Number.isInteger(numRaw) && numRaw > 0 ? numRaw : 0;
+    const title: string = clipText(d.title, 80);
+    if (!numVal && !title) continue;
+    seen.add(topicKey);
+    const ref: QuestionSourceRef = { topic_key: topicKey, number: numVal, title };
+    if (d.inferred === true) ref.inferred = true;
+    if (d.auto_linked === true) ref.auto_linked = true;
+    out.push(ref);
   }
   return out.length ? out : undefined;
 }

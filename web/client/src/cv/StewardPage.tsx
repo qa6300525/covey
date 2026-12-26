@@ -21,6 +21,7 @@ import {
   stewardSourceLabel,
 } from './stewardQuestions';
 import { useOutboxOp } from './sendOp';
+import { TopicText } from './TopicChip';
 import { firstSentence, lastDoneAgent, shownText } from './topicText';
 import './steward.css';
 
@@ -264,10 +265,10 @@ function AnsweredReviews({ snap, reviews }: { snap: SnapshotResponse; reviews: A
                 </Link>
               </span>
             </div>
-            <p className="sw-rev-text">{r.text}</p>
+            <p className="sw-rev-text"><TopicText text={r.text} /></p>
             {r.grounds.length ? (
               <ul className="sw-rev-grounds">
-                {r.grounds.map((g, idx) => <li key={`${r.token}-g-${idx}`}>{g}</li>)}
+                {r.grounds.map((g, idx) => <li key={`${r.token}-g-${idx}`}><TopicText text={g} /></li>)}
               </ul>
             ) : null}
           </article>
@@ -281,7 +282,7 @@ function Progress({ snap, item }: { snap: SnapshotResponse; item: SnapshotProjec
   return (
     <section className="sw-card">
       <div className="sw-line"><h2>{item.title}</h2><strong>{activeSteward(item) ? item.status : '已暂停'}</strong></div>
-      <p>{item.goal}</p>
+      <p><TopicText text={item.goal} /></p>
       <h3>跟进名单 · {followedCount(item)}</h3>
       {!item.coordinating ? <p>旧快照仅有数量，交办时管家会重新核对名单。</p> : null}
       {item.coordinating?.map((key) => {
@@ -307,8 +308,8 @@ function Review({ topic, role }: { topic: string; role: string }) {
   const turns = data.turns.filter((t) => !t.merged && t.role !== 'event' && shownText(t));
   return (
     <div className="sw-review">
-      {conclusion ? <p><b>最近结论</b>{firstSentence(shownText(conclusion))}</p> : null}
-      {turns.map((t) => <p key={t.key}><b>{t.role === 'owner' ? '你' : role} · {shortWhen(t.started_at)}</b>{shownText(t)}</p>)}
+      {conclusion ? <p><b>最近结论</b><TopicText text={firstSentence(shownText(conclusion))} /></p> : null}
+      {turns.map((t) => <p key={t.key}><b>{t.role === 'owner' ? '你' : role} · {shortWhen(t.started_at)}</b><TopicText text={shownText(t)} /></p>)}
       {!turns.length ? <p>暂无对话记录</p> : null}
     </div>
   );

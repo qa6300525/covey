@@ -31,6 +31,7 @@ import { Sheet } from './Sheet';
 import { canDo } from './v34';
 import { RoleAvatar, TopicBadge } from './RoleAvatar';
 import { LONG_WAIT_MS, sendOp, useOutboxOp } from './sendOp';
+import { isInteractiveClickTarget, TopicText } from './TopicChip';
 import { LaterPanel, ProjectOps } from './V34Bits';
 import { BoardStuckLook } from './StuckBanner';
 import { OP_WAIT_MS, opWords } from './opWords';
@@ -89,20 +90,21 @@ const ActCard: React.FC<{ t: SnapshotTopic; tone: ToneKey; snap: SnapshotRespons
   let line: React.ReactNode;
   let meta: string;
   if (tone === 'waiting') {
-    line = <>要你定：{item ? item.question : oneLineText(t.latest, 120) || '在等你的回复'}</>;
+    const qText = item ? item.question : oneLineText(t.latest, 120) || '在等你的回复';
+    line = <>要你定：<TopicText text={qText} /></>;
     meta = `等了 ${since}`;
   } else if (tone === 'stopped') {
     line = fSummary
       ? fSummary.isAgyRelogin && fSummary.rest
-        ? <>{fSummary.head}；{fSummary.rest}</>
-        : <>原因：{fSummary.head}</>
+        ? <><TopicText text={fSummary.head} />；<TopicText text={fSummary.rest} /></>
+        : <>原因：<TopicText text={fSummary.head} /></>
       : <>原因：上一轮没做完</>;
     meta = `${hhmm(t.updated_at)} 停住`;
   } else {
     // 可能卡住：多久没动静从最后动静算（阈值是 Covey 的设置，不写死）
     const note = progressNote(t.progress, now);
     const quiet: string = note.text || `${waitText(Math.max(60, now - (t.progress?.last_activity_at ?? t.updated_at)))}没有新动静`;
-    line = <>{t.progress?.last_activity ? `${t.progress.last_activity}，` : ''}{quiet}</>;
+    line = <>{t.progress?.last_activity ? <><TopicText text={t.progress.last_activity} />，</> : ''}{quiet}</>;
     meta = t.progress?.plan_total ? `${t.progress.plan_done ?? 0}/${t.progress.plan_total} 步` : '';
   }
   const sw = tone === 'waiting' ? q?.steward : undefined;
@@ -244,7 +246,7 @@ const HaltCard: React.FC<{ p: SnapshotProject; snap: SnapshotResponse; desktop: 
         <span className="nb-meta">{hhmm(p.updated_at)} 停住</span>
       </div>
       <Link to={base} className="nb-actt"><RoleAvatar name={p.avatar} size={20} /><span className="nb-who">{cardTitle}</span></Link>
-      <p className="nb-clamp2">原因：{p.status_reason || '护栏停住了'}；点「继续」接着做</p>
+      <p className="nb-clamp2">原因：<TopicText text={p.status_reason || '护栏停住了'} />；点「继续」接着做</p>
       {!desktop ? (
         <div className="rc-acts rc-fold nb-btns">
           <span className="rc-btns">
@@ -306,8 +308,12 @@ const RunRow: React.FC<{ t: SnapshotTopic }> = React.memo(({ t }) => {
       className="nb-trow tone-running"
       role="link"
       tabIndex={0}
-      onClick={() => nav(topicPath(t))}
-      onKeyDown={(e: React.KeyboardEvent) => { if (e.key === 'Enter') nav(topicPath(t)); }}
+      onClick={(e: React.MouseEvent<HTMLDivElement>) => {
+        if (!isInteractiveClickTarget(e.target, e.currentTarget)) nav(topicPath(t));
+      }}
+      onKeyDown={(e: React.KeyboardEvent<HTMLDivElement>) => {
+        if (e.key === 'Enter' && !isInteractiveClickTarget(e.target, e.currentTarget)) nav(topicPath(t));
+      }}
       onMouseEnter={() => prefetchTurns(qc, t.key)}
       onTouchStart={() => prefetchTurns(qc, t.key)}
     >
@@ -316,7 +322,7 @@ const RunRow: React.FC<{ t: SnapshotTopic }> = React.memo(({ t }) => {
       <span className="nb-tt">
         <b>{t.title}</b>
         {/* 正在停（v58）时没有阶段就只写“正在停…”，不拼成“在做 · 正在停…” */}
-        <small>{wherePrefix}{note ? (p?.stopping && !(p?.phase || r?.plan_doing) ? note : `${phase} · ${note}`) : phase}</small>
+        <small>{wherePrefix}<TopicText text={note ? (p?.stopping && !(p?.phase || r?.plan_doing) ? note : `${phase} · ${note}`) : phase} /></small>
       </span>
       <span className="nb-eta">{eta}</span>
       {total ? <StepCells done={done} total={total} /> : <span />}
@@ -337,8 +343,12 @@ const ResultRow: React.FC<{ t: SnapshotTopic }> = React.memo(({ t }) => {
       className="nb-row nb-res"
       role="link"
       tabIndex={0}
-      onClick={() => nav(topicPath(t))}
-      onKeyDown={(e: React.KeyboardEvent) => { if (e.key === 'Enter') nav(topicPath(t)); }}
+      onClick={(e: React.MouseEvent<HTMLDivElement>) => {
+        if (!isInteractiveClickTarget(e.target, e.currentTarget)) nav(topicPath(t));
+      }}
+      onKeyDown={(e: React.KeyboardEvent<HTMLDivElement>) => {
+        if (e.key === 'Enter' && !isInteractiveClickTarget(e.target, e.currentTarget)) nav(topicPath(t));
+      }}
       onMouseEnter={() => prefetchTurns(qc, t.key)}
       onTouchStart={() => prefetchTurns(qc, t.key)}
     >
@@ -346,7 +356,7 @@ const ResultRow: React.FC<{ t: SnapshotTopic }> = React.memo(({ t }) => {
         <Pill tone="result" />
         <TopicBadge number={t.number} />
         <b className="nb-rowt">{t.title}</b>
-        <span className="nb-rowl nb-inl">{wherePrefix}{line}</span>
+        <span className="nb-rowl nb-inl">{wherePrefix}<TopicText text={line} /></span>
         {seen ? (
           <span className="nb-meta nb-right">已记为看过</span>
         ) : (

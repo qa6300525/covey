@@ -129,6 +129,36 @@ export function artifactsOf(v: unknown): ArtifactItem[] {
   }
   return out;
 }
+export const QUESTION_SUMMARY_MAX_CHARS = 300;
+export const QUESTION_SOURCE_TOPICS_MAX = 6;
+
+export interface QuestionSourceRef {
+  topic_key: string;
+  number: number;
+  title: string;
+  inferred?: boolean;
+  auto_linked?: boolean;
+}
+
+export interface TopicByNumberFound {
+  found: true;
+  key: string;
+  number: number;
+  title: string;
+  kind: 'topic' | 'lead' | 'butler';
+  project_key: string | null;
+  state: string;
+  archived?: boolean;
+  node?: string;
+}
+
+export interface TopicByNumberMissing {
+  found: false;
+  number: number;
+}
+
+export type TopicByNumberResponse = TopicByNumberFound | TopicByNumberMissing;
+
 export interface QuestionOption {
   label: string;
   description?: string;
@@ -141,6 +171,10 @@ export interface QuestionItem {
   multiple?: boolean;
   /** 题目下面那行“背景”（Covey v20） */
   context?: string;
+  /** v63 兼容可选字段（W52 FEAT-054）：题级背景/依据/代价 */
+  background?: string;
+  evidence?: string;
+  cost?: string;
   /** v63 兼容可选字段（W51 FEAT-028）：是否必须由本人确认（一档高危、审批、owner_asked、敏感题或幕僚长题）；仅显式 false 时允许按推荐代填 */
   must_owner?: boolean;
 }
@@ -186,6 +220,11 @@ export interface QuestionView {
   answer: unknown;
   /** 幕僚长接管审阅/出面发卡元信息（旧记录或普通问题不带） */
   steward?: QuestionSteward;
+  /** v63 兼容可选字段（W52 FEAT-054）：整张问题卡的总背景与来源话题列表 */
+  summary?: string;
+  source_topic_key?: string;
+  source_topics?: QuestionSourceRef[];
+  source_topics_omitted?: number;
   /** “不处理”能不能点（Covey v20，同飞书问题卡；v29 去掉了先问一句） */
   extras?: boolean;
   /** 点了“不处理”、话题下一轮还没带走：还能撤销（这时 state 不是 open） */

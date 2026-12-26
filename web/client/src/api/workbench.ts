@@ -15,6 +15,7 @@ import type {
   StatsResponse,
   SubagentDetailResponse,
   TidyResponse,
+  TopicByNumberResponse,
   TurnsResponse,
   UploadDoneResponse,
   UploadPartRequest,
@@ -511,4 +512,30 @@ export async function fetchImageBlob(id: string, v: 'thumb' | 'full'): Promise<B
     responseType: 'blob',
   });
   return res.data as Blob;
+}
+
+/** v63 兼容（W52 FEAT-054）：按话题号反查话题路由（老话题/未进当前快照列表时兜底） */
+export async function fetchTopicByNumber(number: number, signal?: AbortSignal): Promise<TopicByNumberResponse> {
+  const clean = Math.trunc(number);
+  if (!Number.isInteger(clean) || clean < 1 || clean > 999999) {
+    return { found: false, number: clean };
+  }
+  try {
+    const res = await axiosForBackend({
+      url: `/api/topics/by-number/${clean}`,
+      method: 'GET',
+      signal,
+    });
+    const data = res.data as TopicByNumberResponse | null | undefined;
+    if (data && typeof data === 'object' && typeof data.found === 'boolean') {
+      return data;
+    }
+    return { found: false, number: clean };
+  } catch (err: unknown) {
+    const status = (err as { response?: { status?: number } } | null)?.response?.status;
+    if (status === 404 || status === 501) {
+      return { found: false, number: clean };
+    }
+    throw err;
+  }
 }

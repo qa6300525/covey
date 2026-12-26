@@ -44,6 +44,7 @@ import {
   type QuestionChoice,
 } from './questionWait';
 import { useTick } from './ui';
+import { TopicChip, TopicText } from './TopicChip';
 import './question-input.css';
 
 export type { AnswerValue };
@@ -998,6 +999,8 @@ export const QuestionPanel: React.FC<{
 
       <StewardQuestionMeta question={question} />
 
+      <QuestionProvenance question={question} />
+
       {multiQ ? (
         <div className="q-steps" role="tablist" aria-label="题目步骤" data-testid="question-stepper">
           <div className="q-steps-rail">
@@ -1077,13 +1080,36 @@ export const QuestionPanel: React.FC<{
 
         return (
           <div key={q.id} data-missing={flag ? '1' : undefined} style={{ marginBottom: 8 }}>
-            {q.header ? <div className="mini-note">{q.header}</div> : null}
+            {q.header ? <div className="mini-note"><TopicText text={q.header} /></div> : null}
             <div className="qt" style={{ whiteSpace: 'pre-wrap' }}>
               {multiQ ? `${qi + 1}. ` : ''}
-              {q.question}
+              <TopicText text={q.question} />
               {q.multiple ? <span className="t3" style={{ fontWeight: 400, fontSize: 12 }}>（可多选）</span> : null}
               {flag ? <span style={{ color: 'var(--wait)', fontWeight: 400, fontSize: 12 }}> · 还没处理</span> : null}
             </div>
+
+            {q.background || q.evidence || q.cost ? (
+              <div className="q-pack-rows" data-testid="question-pack-rows">
+                {q.background ? (
+                  <div className="q-pack-row">
+                    <span className="q-pack-k">背景</span>
+                    <span><TopicText text={q.background} /></span>
+                  </div>
+                ) : null}
+                {q.evidence ? (
+                  <div className="q-pack-row">
+                    <span className="q-pack-k">依据</span>
+                    <span><TopicText text={q.evidence} /></span>
+                  </div>
+                ) : null}
+                {q.cost ? (
+                  <div className="q-pack-row">
+                    <span className="q-pack-k">代价</span>
+                    <span><TopicText text={q.cost} /></span>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
 
             {q.context ? (
               <div className="q-ctx-wrap">
@@ -1100,7 +1126,7 @@ export const QuestionPanel: React.FC<{
                 </button>
                 {ctxExpanded ? (
                   <div className="q-ctx-body" data-testid="question-context-body">
-                    {q.context}
+                    <TopicText text={q.context} />
                   </div>
                 ) : null}
               </div>
@@ -1332,6 +1358,44 @@ export const QuestionPanel: React.FC<{
       ) : null}
       <PhaseLine form={form} />
     </div>
+  );
+};
+
+/** W52 FEAT-054：整张问题卡的总背景与多来源话题胶囊条（纯 Web 端，旧卡无字段时零渲染） */
+const QuestionProvenance: React.FC<{ question: QuestionView }> = ({ question }) => {
+  const summary: string = question.summary?.trim() ?? '';
+  const sources = question.source_topics ?? [];
+  const omitted: number = question.source_topics_omitted ?? 0;
+  if (!summary && !sources.length) return null;
+  return (
+    <>
+      {summary ? (
+        <div className="q-summary" data-testid="question-summary">
+          <div className="q-summary-hd">背景说明</div>
+          <div><TopicText text={summary} /></div>
+        </div>
+      ) : null}
+      {sources.length ? (
+        <div className="q-src" data-testid="question-source-bar">
+          <span className="q-src-label">来源话题</span>
+          <div className="q-src-list">
+            {sources.map((src) => (
+              <TopicChip
+                key={src.topic_key}
+                number={src.number}
+                topicKey={src.topic_key}
+                title={src.title}
+                inferred={src.inferred}
+                autoLinked={src.auto_linked}
+              />
+            ))}
+            {omitted > 0 ? (
+              <span className="q-src-more" data-testid="question-source-omitted">+{omitted} 个来源</span>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+    </>
   );
 };
 
