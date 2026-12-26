@@ -172,15 +172,31 @@ def parse_attachment_block(text: str) -> list[ListedAttachment]:
     return found
 
 
+MEDIA_DIR = "incoming_media"
+# The line that tells the model where the whole of a merged forward is kept (feishu/forward.py keep_original), its brackets
+# saying whether what the text leaves out is there: a file of this machine, for the model alone.
+ORIGINAL_HEAD = "合并转发原始记录（含上面省略的部分）："
+_ORIGINAL_NAME = ORIGINAL_HEAD.partition("（")[0]
+_ORIGINAL_LINE = re.compile(r"(?:\A|\n+)[ \t>]*" + _ORIGINAL_NAME + r"（[^）\n]*）：`[^`\n]*`?[ \t]*(?=\n|\Z)")
+
+
+def without_original(text) -> str:
+    """``text`` as people are shown it: without the lines that name the file a merged forward is kept in (ORIGINAL_HEAD).
+    Every place that shows a message's model text goes through here; what a model reads keeps them."""
+    text = str(text or "")
+    return _ORIGINAL_LINE.sub("", text) if _ORIGINAL_NAME in text else text
+
+
 # The blocks enrich_incoming_event adds after what the user wrote, each on a line of its own.
 _ADDED_BLOCKS = re.compile(r"\n[ \t]*(?:" + "|".join(re.escape(h) for h in (ATTACHMENTS_HEADER, FAILED_HEADER))
+                           + "|" + _ORIGINAL_NAME + r"（[^）\n]*）：`"
                            + r"|提及信息[：:]|回复上下文[：:]|话题起始消息（背景参考）[：:]|消息中有 \d+ 个飞书文档链接)")
 
 
 def message_words(text: str) -> str:
     """What the user wrote of a message's model text: the text before the blocks the Bridge added to it
-    (attachments, failed downloads, the mentions with their open_ids, render_mentions, the quoted message, the
-    document-link note)."""
+    (attachments, failed downloads, where a merged forward is kept, the mentions with their open_ids, render_mentions,
+    the quoted message, the document-link note)."""
     return _ADDED_BLOCKS.split("\n" + str(text or ""), 1)[0].strip()
 
 

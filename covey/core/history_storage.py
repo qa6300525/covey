@@ -16,6 +16,8 @@ from covey.core.locks import resource_lock, shared_file_lock
 from covey.core.logs import append_private_text
 from covey.core.state import atomic_write_bytes, write_private_text
 
+FULL_TEXT_DIR = "messages"
+
 
 class MaintenanceGate:
     def __init__(self):
