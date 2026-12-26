@@ -1080,8 +1080,10 @@ test('专项页的负责人对话（T1144）：/api/room?project= 只取该专�
   await open('upsert', { method: 'POST', key: SECOND_KEY, body: { items: [turn('b-main:15', 'b-main', 15, 'owner', t1 + 200)] } });
   const head = await (await api('/api/room?project=p9&limit=40', { cookie })).json();
   assert.ok(!head.turns.some((t) => t.key === 'b-main:15'));
-  const mark = (await (await api('/api/room?limit=40', { cookie })).json()).cursor;
-  assert.ok(mark >= head.cursor);
+  const hallMarkCursor = (await (await api('/api/room?limit=40', { cookie })).json()).cursor;
+  assert.ok(hallMarkCursor >= head.cursor);
+  const mark = new Date().toISOString();
+  assert.ok(Date.parse(mark) - Date.parse(hallMarkCursor) >= 55_000, '房间游标往前留 60 秒重叠防并发漏行');
   await sleep(50);
   await open('upsert', {
     method: 'POST',
@@ -1098,7 +1100,7 @@ test('专项页的负责人对话（T1144）：/api/room?project= 只取该专�
   const inc = await (await api(`/api/room?project=p9&after=${encodeURIComponent(mark)}`, { cookie })).json();
   assert.deepEqual(inc.turns.map((t) => t.key).sort(), ['b-main:15', 'b-main:16', 'lead9:4']);
   assert.equal('has_more' in inc, false);
-  assert.ok(inc.cursor > mark);
+  assert.ok(inc.cursor > hallMarkCursor);
 
   const none = await (await api('/api/room?project=nope&limit=5', { cookie })).json();
   assert.deepEqual([none.turns, none.outbox, none.has_more], [[], [], false]);
