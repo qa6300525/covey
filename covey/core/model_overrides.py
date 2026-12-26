@@ -7,7 +7,7 @@ import re
 import shlex
 from typing import Any
 
-from covey.core import claude_retention, model_names, procfs
+from covey.core import claude_retention, procfs
 from covey.core.state import read_object, write_json
 
 EXACT_OVERRIDE_ENVS = frozenset({
@@ -333,6 +333,8 @@ def report(
 
     if not raw_items:
         return None
+
+    from covey.core import model_names
 
     items: list[dict[str, Any]] = []
     for entry in raw_items:

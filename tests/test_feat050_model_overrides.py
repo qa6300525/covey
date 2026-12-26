@@ -7,6 +7,7 @@ import json
 import os
 import shlex
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -773,6 +774,22 @@ class ModelOverridesContractTest(unittest.TestCase):
         self.assertNotIn("<状态目录>", source, "解除步骤须在 report() 内直接填真实 state_dir，不留占位符")
         self.assertNotIn("local_paths", source, "本仓库无 local_paths 模块，须直接基于 Path(state_dir) 拼路径")
         self.assertNotIn("acp", source.lower(), "FEAT-050 已彻底去 ACP")
+
+    def test_importing_service_manager_does_not_load_extensions(self):
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys, covey.service.manager; "
+                "assert 'covey.core.extensions' not in sys.modules, 'covey.core.extensions loaded eagerly'",
+            ],
+            cwd=str(REPO),
+            env={**os.environ, "PYTHONPATH": str(REPO)},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
 
 
 if __name__ == "__main__":
