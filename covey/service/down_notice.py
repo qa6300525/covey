@@ -51,6 +51,56 @@ LOST = frozenset({"stalled", "disconnected", "unresponsive"})  # feishu/connecti
 RECEIVE = "im.message.receive_v1"
 OWNER = re.compile(r"ou_[A-Za-z0-9_-]+")
 ERROR_CHARS = 160
+_QUOTA_RE = re.compile(r"\[Errno\s+122\]|Disk quota exceeded|\bEDQUOT\b", re.IGNORECASE)
+_ENOSPC_RE = re.compile(r"\[Errno\s+28\]|No space left on device|\bENOSPC\b", re.IGNORECASE)
+_LOG_TAIL_BYTES = 8192
+_LOG_STALE_MARGIN = 300.0
+
+
+def _classify_storage_error(text: str) -> str:
+    if not text:
+        return ""
+    if _QUOTA_RE.search(text):
+        return "磁盘配额已满（EDQUOT）"
+    if _ENOSPC_RE.search(text):
+        return "磁盘空间不足（ENOSPC）"
+    return ""
+
+
+def storage_failure_hint(failed=None, *, log_path=None, state_dir=None, since=None) -> str:
+    """Identify EDQUOT/ENOSPC from a pass error or the latest crash tail of the service's logs."""
+    hint = _classify_storage_error(str(failed or ""))
+    if hint:
+        return hint
+    candidates: list[Path] = []
+    if log_path:
+        candidates.append(Path(log_path))
+    if state_dir:
+        base = Path(state_dir)
+        for name in ("bridge-console.log", "bridge.log"):
+            cand = base / name
+            if cand not in candidates:
+                candidates.append(cand)
+    for cand in candidates:
+        try:
+            st = cand.stat()
+            if since is not None and st.st_mtime < float(since) - _LOG_STALE_MARGIN:
+                continue
+            with cand.open("rb") as handle:
+                if st.st_size > _LOG_TAIL_BYTES:
+                    handle.seek(st.st_size - _LOG_TAIL_BYTES)
+                tail = handle.read(_LOG_TAIL_BYTES).decode("utf-8", errors="replace")
+        except OSError:
+            continue
+        if "Traceback (most recent call last):" in tail:
+            section = tail.rsplit("Traceback (most recent call last):", 1)[-1]
+        else:
+            lines = [line for line in tail.splitlines() if line.strip()]
+            section = "\n".join(lines[-12:])
+        hint = _classify_storage_error(section)
+        if hint:
+            return hint
+    return ""
 
 
 def enabled(manifest) -> bool:
@@ -118,21 +168,23 @@ def kept_words(running, back=False) -> str:
     return f"在跑的 {running} 个任务在自己的进程里，没受影响。"
 
 
-def down_text(kind, status, failed, lasted, running=0) -> str:
+def down_text(kind, status, failed, lasted, running=0, storage_hint="") -> str:
     """The down message: what is wrong, what the owner sees, what happens next, where to look; with ``running`` (a Bridge
     that does not run: CRASH, ERROR), the tasks that go on all the same (``kept_words``)."""
+    storage_note = f"，检测到{storage_hint}导致启动失败" if storage_hint else ""
+    storage_action = "请先清理磁盘空间或检查配额；" if storage_hint else ""
     if kind == CRASH:
         code = status.get("returncode")
         return (f"⚠️ 机器人没起来：服务管理器已经连续 {int(status.get('failures') or 0)} 次启动它都失败了"
-                + (f"（最近一次退出码 {code}）" if code is not None else "") + "，你现在发的消息没人接。"
-                + kept_words(running) +
+                + (f"（最近一次退出码 {code}）" if code is not None else "") + f"{storage_note}，你现在发的消息没人接。"
+                + kept_words(running) + storage_action +
                 "它会继续自动重试，好了再告诉你。排查：在服务器上运行 covey_doctor.py，或看状态目录里的 "
                 "bridge-console.log 和 bridge.log。")
     if kind == ERROR:
         said = " ".join(str(failed).split())
         said = said if len(said) <= ERROR_CHARS else said[:ERROR_CHARS - 1] + "…"
-        return (f"⚠️ 服务管理器已经 {minutes(lasted)} 分钟启动不了机器人（{said}）。要是没有别的进程在运行它，"
-                "你现在发的消息没人接。" + kept_words(running) + "它会继续重试，好了再告诉你。排查：在服务器上运行 covey_doctor.py，"
+        return (f"⚠️ 服务管理器已经 {minutes(lasted)} 分钟启动不了机器人（{said}）{storage_note}。要是没有别的进程在运行它，"
+                "你现在发的消息没人接。" + kept_words(running) + storage_action + "它会继续重试，好了再告诉你。排查：在服务器上运行 covey_doctor.py，"
                 "或看服务根里的 manager.log。")
     return (f"⚠️ 机器人已经 {minutes(lasted)} 分钟收不到飞书消息了（和飞书的连接断开或卡住），你现在发的消息可能没人接。"
             "它会自己重连，好了再告诉你。一直不好就在服务器上运行 covey_doctor.py。")
@@ -271,9 +323,13 @@ class DownNotice:
         if kind and now - watch["since"] >= wait[kind] and now - float(state.get("last_down") or 0) >= COOLDOWN:
             # A Bridge that does not run (CRASH, ERROR) leaves its tasks running; one cut off from Feishu (OFFLINE) may cut
             # them off too: nothing said of them then.
+            hint = (storage_failure_hint(failed=failed, log_path=manifest.get("log"),
+                                         state_dir=manifest.get("state_dir"), since=watch["since"])
+                    if kind in (CRASH, ERROR) else "")
             self.begin(key, manifest, state, "down", kind, watch["since"],
                        down_text(kind, status, failed, now - watch["since"],
-                                 running_tasks(manifest["state_dir"]) if kind != OFFLINE else 0), now)
+                                 running_tasks(manifest["state_dir"]) if kind != OFFLINE else 0,
+                                 storage_hint=hint), now)
 
     def owner(self, manifest) -> str:
         """The owner's open_id from the Bridge's record of its bot (app/unified.py init_target); '' before there is one."""

@@ -675,6 +675,13 @@ class WebSync:
         fresh = Collector(self.env, None, self.runtime.log, self.images, shared=self.shared)
         fresh.hot, fresh.left, fresh.projects_due = set(old.hot), set(old.left), old.projects_due
         fresh.projects_left = set(old.projects_left)  # The projects still to be built again since a pass started.
+        # Carry the last index marks (when present) and board_due so a replacement collector does not immediately
+        # re-run the same slow whole-board scan while the left-behind thread is still stuck on it.
+        if hasattr(old, "marks"):
+            fresh.marks = old.marks
+        fresh.board_due = old.board_due
+        if fresh.board_due and old.board is not None:
+            fresh.board_due = False
         self.collector = fresh
 
     def start_over_pass(self) -> None:

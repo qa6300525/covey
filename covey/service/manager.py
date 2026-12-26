@@ -30,11 +30,11 @@ from covey.service import memguard, web_selfhost
 from covey.service.boot import serve
 from covey.service.down_notice import (DownNotice, enabled as notice_enabled, keychain_failed_text,
                                        keychain_recovered_text, running_tasks)
-from covey.core.process import (cleanup_group, instance_lock, is_owned, log_to, owned_state, process_identity, query,
-                                         service_key, terminate_owned)
+from covey.core.process import (cleanup_group, instance_lock, is_owned, log_to, open_log_fd, owned_state,
+                                process_identity, query, service_key, terminate_owned)
 from covey.core import procfs
 from covey.core.state import read_json, write_durable_json as save
-from covey.core.logs import LOG_BYTES, LOG_KEEP, rotate_live
+from covey.core.logs import LOG_BYTES, LOG_KEEP, rotate_live, rotate_stream_log, storage_error_reason
 from covey.core.task_processes import OLD_TASK_DIR_ENV, OWNER_ENVS, TASK_DIR_ENV
 
 
@@ -311,9 +311,26 @@ class Manager:
         failures = int(status.get("failures", 0)) + 1
         return failures, min(self.max_delay, self.base_delay * 2 ** min(failures - 1, 12))
 
+    def _rotate_log(self, path, max_bytes=LOG_BYTES, keep=LOG_KEEP, *, stream=False):
+        """Rotate ``path`` by size without letting a disk/quota OSError interrupt health checks or starts."""
+        target = Path(path)
+        key = f"rotate:{target}"
+        try:
+            if stream:
+                rotate_stream_log(target, max_bytes, keep)
+            else:
+                rotate_live(target, max_bytes, keep)
+        except OSError as exc:
+            msg = str(exc)
+            if self.reported.get(key) != msg:
+                say(f"log rotate failed for {target.name}: {storage_error_reason(exc)}")
+            self.reported[key] = msg
+        else:
+            self.reported.pop(key, None)
+
     def _check_running(self, manifest, key, path, status, identity, now):
         """Record a live child: its health, and replace it once it has been wholly unresponsive too long."""
-        rotate_live(Path(manifest['log']), int(manifest.get('log_max_bytes', LOG_BYTES)), LOG_KEEP)
+        self._rotate_log(Path(manifest['log']), int(manifest.get('log_max_bytes', LOG_BYTES)), LOG_KEEP)
         status.update(status="running", checked_at=now)
         # A process being alive does not prove subscription readiness.
         # Consumer recovery happens inside the bridge, preserving active jobs.
@@ -458,17 +475,13 @@ class Manager:
                 return
             raise RuntimeError("state has a live unmanaged PID; stop/adopt its owner explicitly")
         log = Path(manifest["log"])
-        log.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        rotate_live(log, int(manifest.get('log_max_bytes', LOG_BYTES)), LOG_KEEP)  # By size, not at each start.
+        self._rotate_log(log, int(manifest.get('log_max_bytes', LOG_BYTES)), LOG_KEEP)  # By size, not at each start.
         env = service_environment(os.environ, manifest["environment"])
         env.update(PYTHONDONTWRITEBYTECODE="1", TMPDIR=str(state / "tmp"), TMP=str(state / "tmp"), TEMP=str(state / "tmp"))
         (state / "tmp").mkdir(exist_ok=True, mode=0o700)
-        fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-        try:
+        with open_log_fd(log) as fd:
             child = subprocess.Popen(manifest["command"], cwd=manifest["workdir"], env=env,
                                      stdin=subprocess.DEVNULL, stdout=fd, stderr=fd, start_new_session=True)
-        finally:
-            os.close(fd)
         self.children[key] = child
         identity = None
         for attempt in range(3):
@@ -541,7 +554,7 @@ class Manager:
             state.update(spec=None, failures=0, retry_at=0.0)
             return
         if child is not None:
-            rotate_live(Path(want["log"]), LOG_BYTES, LOG_KEEP)
+            self._rotate_log(Path(want["log"]), LOG_BYTES, LOG_KEEP)
             if now - state["started"] > 300:
                 state["failures"] = 0
             return
@@ -563,19 +576,15 @@ class Manager:
             return
         self.reported.pop("selfhost-start", None)
         log = Path(want["log"])
-        log.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         Path(want["env"]["COVEY_WEB_DB_DIR"]).mkdir(parents=True, exist_ok=True, mode=0o700)
-        rotate_live(log, LOG_BYTES, LOG_KEEP)
+        self._rotate_log(log, LOG_BYTES, LOG_KEEP)
         # Not the Manager's whole environment: the page needs no setting or token of the services. PATH is the service's.
         keep = RUNTIME_ENV_KEYS | PROXY_ENV_KEYS | {"HOME", "USER", "TZ", "NODE_EXTRA_CA_CERTS"}
         env = {**{name: value for name, value in os.environ.items() if name in keep}, **({"PATH": want["path"]} if want.get("path") else {}),
                **want["env"], "COVEY_WEB_PARENT_PID": str(os.getpid())}  # The page ends itself once this Manager is gone (a SIGKILL).
-        fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-        try:
+        with open_log_fd(log) as fd:
             child = subprocess.Popen([node, *want["argv"][1:]], cwd=want["dir"], env=env, stdin=subprocess.DEVNULL,
                                      stdout=fd, stderr=fd, start_new_session=True)
-        finally:
-            os.close(fd)
         state.update(child=child, identity=process_identity(child.pid), spec=want, started=now)
         say(f"web selfhost started pid={child.pid} port={want['port']}")
 
@@ -637,7 +646,7 @@ class Manager:
                     self.reconcile_all()
                     self.ensure_memguard()
                     self.ensure_selfhost()
-                    rotate_live(self.root / 'manager.log', LOG_BYTES, LOG_KEEP)
+                    self._rotate_log(self.root / 'manager.log', LOG_BYTES, LOG_KEEP, stream=True)
                 except OSError as exc:
                     # Storage that takes no writes or reads for a while (a full quota, a stalled mount) is no
                     # reason to stop supervising: the services go on and the next pass tries again.
@@ -847,14 +856,10 @@ def ensure_manager(root):
                 "refusing direct fallback outside launchd. Log in to the macOS desktop or run "
                 "`python3 -B bin/covey_service_install.py --mode launchd --activate` from a GUI terminal."
             )
-    root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd = os.open(root / "manager.log", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-    try:
+    with open_log_fd(root / "manager.log") as fd:
         subprocess.Popen([sys.executable, "-B", str(entry_script("covey_service.py")), "--root", str(root), "run"],
                          env=outside_turn(os.environ), stdin=subprocess.DEVNULL, stdout=fd, stderr=fd,
                          start_new_session=True)
-    finally:
-        os.close(fd)
 
 
 def main(argv=None):

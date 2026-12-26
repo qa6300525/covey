@@ -4,6 +4,7 @@ Standard library only; the Manager, the Bridge, task runners and the event-bus w
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
 import hashlib
 import json
@@ -21,31 +22,101 @@ from collections.abc import Callable, Iterable
 
 from covey.core import procfs
 
+_FULL_ERRNOS = frozenset({errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)})
+
+
+def _is_storage_full(exc) -> bool:
+    return isinstance(exc, OSError) and exc.errno in _FULL_ERRNOS
+
+
+@contextlib.contextmanager
+def open_log_fd(path: Path | str, cloexec: bool = True):
+    """Open ``path`` (0600, append) for a child process's stdout/stderr, falling back to DEVNULL on OSError
+    and swallowing OSError on close so a bad disk or poisoned inode never breaks process startup."""
+    target = Path(path)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | (os.O_CLOEXEC if cloexec else 0)
+    fd = -1
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd = os.open(target, flags, 0o600)
+    except OSError:
+        yield subprocess.DEVNULL
+        return
+    try:
+        yield fd
+    finally:
+        if fd >= 0:
+            closing, fd = fd, -1
+            with contextlib.suppress(OSError):
+                os.close(closing)
+
 
 def log_to(path):
     """Append this process's stdout and stderr to ``path`` (0600), unless they already go to that file
     (``ensure_manager`` and the boot watchdog pass it as the Manager's output), so a Manager started by an
     older watchdog, whose code PID 1 loaded at container start, logs as well; the Bridge takes its own log
-    the same way. A file that cannot be opened leaves the output where it was."""
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        opened = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-    except OSError:
-        return
-    fd = fcntl.fcntl(opened, fcntl.F_DUPFD_CLOEXEC, 3)  # Above 2: an fd 1 or 2 that was closed got it.
-    if opened != fd and opened > 2:
-        os.close(opened)
-    try:
-        log = os.fstat(fd)
-        for stream, number in ((sys.stdout, 1), (sys.stderr, 2)):
-            with contextlib.suppress(OSError):
-                if os.path.samestat(os.fstat(number), log):
-                    continue
-            if stream:
-                stream.flush()
-            os.dup2(fd, number)
-    finally:
-        os.close(fd)
+    the same way. A file that cannot be opened or closed cleanly tries once on a fresh inode after a space/quota
+    close error, else leaves the output where it was."""
+    target = Path(path)
+    for attempt in range(2):
+        opened = fd = -1
+        retry_fresh = False
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            opened = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            fd = fcntl.fcntl(opened, fcntl.F_DUPFD_CLOEXEC, 3)  # Above 2: an fd 1 or 2 that was closed got it.
+            if opened != fd and opened > 2:
+                closing, opened = opened, -1
+                try:
+                    os.close(closing)
+                except OSError as close_exc:
+                    if attempt == 0 and _is_storage_full(close_exc):
+                        retry_fresh = True
+                    else:
+                        return
+            else:
+                opened = -1  # Same descriptor or <= 2 (rebound by dup2 below).
+            if not retry_fresh:
+                log = os.fstat(fd)
+                for stream, number in ((sys.stdout, 1), (sys.stderr, 2)):
+                    with contextlib.suppress(OSError):
+                        if os.path.samestat(os.fstat(number), log):
+                            continue
+                    if stream:
+                        with contextlib.suppress(OSError, ValueError):
+                            stream.flush()
+                    os.dup2(fd, number)
+                closing, fd = fd, -1
+                try:
+                    os.close(closing)
+                except OSError as close_exc:
+                    if attempt == 0 and _is_storage_full(close_exc):
+                        retry_fresh = True
+                    else:
+                        return
+                else:
+                    return
+        except OSError:
+            return
+        finally:
+            if fd >= 0:
+                closing, fd = fd, -1
+                with contextlib.suppress(OSError):
+                    os.close(closing)
+            if opened > 2:
+                closing, opened = opened, -1
+                with contextlib.suppress(OSError):
+                    os.close(closing)
+        if not retry_fresh:
+            return
+        try:
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            archive = target.with_name(f"{target.name}.quota-{stamp}")
+            if archive.exists():
+                archive = target.with_name(f"{target.name}.quota-{stamp}-{os.getpid()}")
+            os.replace(target, archive)
+        except OSError:
+            return
 
 
 def service_key(state: Path) -> str:

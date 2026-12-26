@@ -9,7 +9,7 @@ import datetime as _dt
 import json
 import os
 import tempfile
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 from covey.core import fast_json
@@ -67,13 +67,19 @@ def atomic_write_bytes(path: Path, data: bytes, *, prefix: str | None = None, su
         remake()
         fd, tmp_name = tempfile.mkstemp(prefix=prefix, suffix=suffix, dir=folder)
     tmp = Path(tmp_name)
+    owned_fd = fd
     try:
         if _UMASK is None or _UMASK & PRIVATE_FILE_MODE:
-            os.fchmod(fd, PRIVATE_FILE_MODE)
-        with os.fdopen(fd, "wb") as handle:
+            os.fchmod(owned_fd, PRIVATE_FILE_MODE)
+        handle_fd, owned_fd = owned_fd, -1
+        with os.fdopen(handle_fd, "wb") as handle:
             handle.write(data)
         tmp.replace(path)
     except BaseException:
+        if owned_fd >= 0:
+            closing, owned_fd = owned_fd, -1
+            with suppress(OSError):
+                os.close(closing)
         try:
             tmp.unlink()
         except OSError:
@@ -249,13 +255,17 @@ def write_durable_json(path: Path, value):
         ensure_private_dir(folder)
         _PRIVATE_DIRS.add(folder)
     atomic_write_bytes(path, raw, remake=lambda: ensure_private_dir(folder))
-    with path.open("rb") as handle:
-        os.fsync(handle.fileno())
-    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    fd = -1
     try:
+        with path.open("rb") as handle:
+            os.fsync(handle.fileno())
+        fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
         os.fsync(fd)
     finally:
-        os.close(fd)
+        if fd >= 0:
+            closing, fd = fd, -1
+            with suppress(OSError):
+                os.close(closing)
 
 
 def utc_now_iso() -> str:
