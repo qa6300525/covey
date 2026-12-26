@@ -18,11 +18,13 @@ import os
 from pathlib import Path
 import pty
 import secrets
+import select
 import selectors
 import signal
 import socket
 import struct
 import subprocess
+import sys
 import termios
 import threading
 import time
@@ -34,6 +36,24 @@ from covey.core import workspaces as ws_core
 _MAX_HTTP_HEAD = 8192
 _MAX_WS_PAYLOAD = 256 * 1024
 _DEFAULT_KILL_GRACE = 3.0
+_DEFAULT_MAX_PENDING = 16
+_DEFAULT_HANDSHAKE_TIMEOUT = 5.0
+_DEFAULT_WRITE_TIMEOUT = 2.0
+_POLL_READ = getattr(select, "POLLIN", 1) | getattr(select, "POLLERR", 8) | getattr(select, "POLLHUP", 16)
+_POLL_WRITE = getattr(select, "POLLOUT", 4) | getattr(select, "POLLERR", 8) | getattr(select, "POLLHUP", 16)
+
+# Post-exec stdlib helper: sets controlling terminal (TIOCSCTTY) after exec without using preexec_fn in a multithreaded parent.
+_PTY_CTTY_LAUNCHER = (
+    "import fcntl, os, sys, termios\n"
+    "try:\n"
+    "    fcntl.ioctl(0, termios.TIOCSCTTY, 0)\n"
+    "except OSError:\n"
+    "    pass\n"
+    "argv = sys.argv[1:]\n"
+    "if argv and argv[0] == '--':\n"
+    "    argv = argv[1:]\n"
+    "os.execvp(argv[0], argv)\n"
+)
 
 
 @dataclasses.dataclass
@@ -119,33 +139,121 @@ class WsClosed(Exception):
     """Raised when a WebSocket peer closes or drops the connection."""
 
 
-class WsConn:
-    """Minimal RFC 6455 server-side WebSocket connection over a blocking TCP socket."""
+def _wait_fd(sock: socket.socket, mask: int, deadline: float | None, closed_fn) -> bool:
+    """Wait until ``sock`` is ready for ``mask`` without relying on shared socket timeouts or FD_SETSIZE."""
+    is_read = bool(mask & getattr(select, "POLLIN", 1))
+    while True:
+        if closed_fn():
+            return False
+        try:
+            fd = sock.fileno()
+        except OSError:
+            return False
+        if fd < 0:
+            return False
+        wait_s = 0.2
+        if deadline is not None:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError("ws io timeout")
+            wait_s = min(wait_s, rem)
+        try:
+            if hasattr(select, "poll"):
+                poller = select.poll()
+                poller.register(fd, mask)
+                ready = poller.poll(max(1, int(wait_s * 1000)))
+            else:
+                with selectors.DefaultSelector() as sel:
+                    sel.register(fd, selectors.EVENT_READ if is_read else selectors.EVENT_WRITE)
+                    ready = sel.select(timeout=wait_s)
+        except InterruptedError:
+            continue
+        except (OSError, ValueError):
+            return False
+        if ready:
+            return True
 
-    def __init__(self, sock: socket.socket) -> None:
+
+class WsConn:
+    """Minimal RFC 6455 server-side WebSocket connection over a non-blocking TCP socket."""
+
+    def __init__(self, sock: socket.socket, *, write_timeout: float = _DEFAULT_WRITE_TIMEOUT) -> None:
         self.sock = sock
+        self._write_timeout = max(0.05, float(write_timeout))
         self._send_lock = threading.Lock()
+        self._sock_lock = threading.Lock()
         self._closed = False
+        self._sock_closed = False
         self._buf = bytearray()
+        try:
+            self.sock.setblocking(False)
+        except OSError:
+            pass
 
     @property
     def closed(self) -> bool:
         return self._closed
 
+    def _shutdown_sock(self) -> None:
+        """Shutdown and close underlying socket without acquiring ``_send_lock``."""
+        with self._sock_lock:
+            if self._sock_closed:
+                return
+            self._sock_closed = True
+            try:
+                self.sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+
+    def force_close(self) -> None:
+        """Lock-free forced shutdown so stalled peers can never block watchdog or teardown."""
+        self._closed = True
+        self._shutdown_sock()
+
+    def _write_all(self, data: bytes, deadline: float, *, ignore_closed: bool = False) -> bool:
+        view = memoryview(data)
+        written = 0
+        closed_fn = (lambda: self._sock_closed) if ignore_closed else (lambda: self._closed or self._sock_closed)
+        while written < len(view):
+            if closed_fn():
+                return False
+            if time.monotonic() >= deadline:
+                return False
+            try:
+                n = self.sock.send(view[written:])
+            except BlockingIOError:
+                try:
+                    if not _wait_fd(self.sock, _POLL_WRITE, deadline, closed_fn):
+                        return False
+                except TimeoutError:
+                    return False
+                continue
+            except InterruptedError:
+                continue
+            except (OSError, ValueError):
+                return False
+            if n <= 0:
+                return False
+            written += n
+        return True
+
     def _read_exact(self, n: int, deadline: float | None) -> bytes:
         while len(self._buf) < n:
-            if deadline is not None:
-                rem = deadline - time.monotonic()
-                if rem <= 0:
-                    raise TimeoutError("ws read timeout")
-                self.sock.settimeout(rem)
-            else:
-                self.sock.settimeout(None)
+            if self._closed or self._sock_closed:
+                raise WsClosed("closed")
             try:
                 chunk = self.sock.recv(max(4096, n - len(self._buf)))
-            except socket.timeout as exc:
-                raise TimeoutError("ws read timeout") from exc
-            except OSError as exc:
+            except BlockingIOError:
+                if not _wait_fd(self.sock, _POLL_READ, deadline, lambda: self._closed or self._sock_closed):
+                    raise WsClosed("closed")
+                continue
+            except InterruptedError:
+                continue
+            except (OSError, ValueError) as exc:
                 raise WsClosed(str(exc)) from exc
             if not chunk:
                 raise WsClosed("eof")
@@ -206,41 +314,50 @@ class WsConn:
                 self.close(1002, "unsupported opcode")
                 raise WsClosed("unsupported opcode")
 
-    def send_raw(self, frame: bytes) -> bool:
-        with self._send_lock:
-            if self._closed:
-                return False
-            try:
-                self.sock.sendall(frame)
-                return True
-            except OSError:
-                self._closed = True
-                return False
+    def send_raw(self, frame: bytes, *, timeout: float | None = None) -> bool:
+        wt = self._write_timeout if timeout is None else max(0.05, float(timeout))
+        deadline = time.monotonic() + wt
+        if self._closed or self._sock_closed:
+            return False
+        if not self._send_lock.acquire(timeout=wt):
+            self.force_close()
+            return False
+        ok = False
+        try:
+            if not self._closed and not self._sock_closed:
+                ok = self._write_all(frame, deadline)
+        finally:
+            self._send_lock.release()
+        if not ok:
+            self.force_close()
+        return ok
 
-    def send_json(self, obj: dict[str, Any]) -> bool:
+    def send_json(self, obj: dict[str, Any], *, timeout: float | None = None) -> bool:
         data = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        return self.send_raw(core_term.encode_ws_frame(core_term.OP_TEXT, data))
+        return self.send_raw(core_term.encode_ws_frame(core_term.OP_TEXT, data), timeout=timeout)
 
-    def send_ping(self) -> bool:
-        return self.send_raw(core_term.encode_ws_frame(core_term.OP_PING, b"covey-hb"))
+    def send_ping(self, *, timeout: float | None = None) -> bool:
+        return self.send_raw(core_term.encode_ws_frame(core_term.OP_PING, b"covey-hb"), timeout=timeout)
 
-    def close(self, code: int = 1000, reason: str = "") -> None:
-        with self._send_lock:
-            if self._closed:
-                return
-            self._closed = True
-            try:
-                self.sock.sendall(core_term.encode_close_frame(code, reason))
-            except OSError:
-                pass
-            try:
-                self.sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            try:
-                self.sock.close()
-            except OSError:
-                pass
+    def close(self, code: int = 1000, reason: str = "", *, timeout: float = 0.2) -> None:
+        wt = max(0.05, min(float(timeout), self._write_timeout))
+        if not self._send_lock.acquire(timeout=wt):
+            self.force_close()
+            return
+        try:
+            if not self._closed:
+                self._closed = True
+                try:
+                    self._write_all(
+                        core_term.encode_close_frame(code, reason),
+                        time.monotonic() + wt,
+                        ignore_closed=True,
+                    )
+                except Exception:
+                    pass
+            self._shutdown_sock()
+        finally:
+            self._send_lock.release()
 
 
 def _signal_session(sid: int, sig: int) -> bool:
@@ -269,14 +386,6 @@ def _signal_session(sid: int, sig: int) -> bool:
     return hit
 
 
-def _attach_ctty() -> None:
-    """Make stdin (the PTY slave) the controlling terminal of the new session."""
-    try:
-        fcntl.ioctl(0, termios.TIOCSCTTY, 0)
-    except OSError:
-        pass
-
-
 class PtySession:
     """One POSIX PTY shell session with a 64 KiB output ring buffer and clean process-group teardown."""
 
@@ -286,12 +395,14 @@ class PtySession:
         cwd: Path,
         cols: int,
         rows: int,
+        owner_open_id: str = "",
         shell_argv: list[str] | None = None,
         ring_bytes: int = core_term.RING_BUFFER_BYTES,
         kill_grace: float = _DEFAULT_KILL_GRACE,
     ) -> None:
         self.session_id = session_id
         self.cwd = cwd
+        self.owner_open_id = str(owner_open_id or "")
         self._ring_max = max(1024, int(ring_bytes))
         self._kill_grace = float(kill_grace)
         self._lock = threading.Lock()
@@ -304,6 +415,9 @@ class PtySession:
         self.last_ping_at = time.monotonic()
         self.exit_code: int | None = None
 
+        argv = list(shell_argv) if shell_argv else [core_term.default_shell(), "-i"]
+        if not argv:
+            raise ValueError("empty shell argv")
         master_fd, slave_fd = pty.openpty()
         self._master_fd: int | None = master_fd
         self._set_winsize_fd(master_fd, cols, rows)
@@ -311,29 +425,39 @@ class PtySession:
         env = dict(os.environ)
         env["TERM"] = "xterm-256color"
         env["COLORTERM"] = "truecolor"
-        argv = shell_argv if shell_argv else [core_term.default_shell(), "-i"]
+        launch_argv = [sys.executable, "-IS", "-c", _PTY_CTTY_LAUNCHER, "--", *argv]
         try:
-            self._proc = subprocess.Popen(
-                argv,
-                stdin=slave_fd,
-                stdout=slave_fd,
-                stderr=slave_fd,
-                cwd=str(cwd),
-                env=env,
-                start_new_session=True,
-                close_fds=True,
-                preexec_fn=_attach_ctty,
-            )
+            try:
+                self._proc = subprocess.Popen(
+                    launch_argv,
+                    stdin=slave_fd,
+                    stdout=slave_fd,
+                    stderr=slave_fd,
+                    cwd=str(cwd),
+                    env=env,
+                    start_new_session=True,
+                    close_fds=True,
+                )
+            finally:
+                try:
+                    os.close(slave_fd)
+                except OSError:
+                    pass
         except Exception:
-            os.close(master_fd)
-            os.close(slave_fd)
+            try:
+                os.close(master_fd)
+            except OSError:
+                pass
             self._master_fd = None
             raise
-        os.close(slave_fd)
         self.pid = self._proc.pid
         self.pgid = self._proc.pid
         self._reader = threading.Thread(target=self._read_loop, name=f"term-pty-{session_id[:8]}", daemon=True)
-        self._reader.start()
+        try:
+            self._reader.start()
+        except Exception:
+            self.terminate("reader_start_failed")
+            raise
 
     @staticmethod
     def _set_winsize_fd(fd: int, cols: int, rows: int) -> None:
@@ -463,8 +587,8 @@ class PtySession:
             fd = self._master_fd
             self._master_fd = None
         if conn is not None:
-            conn.send_json({"type": "closed", "reason": reason})
-            conn.close(1000, reason)
+            conn.send_json({"type": "closed", "reason": reason}, timeout=0.15)
+            conn.close(1000, reason, timeout=0.15)
         if fd is not None:
             try:
                 os.close(fd)
@@ -489,7 +613,7 @@ class PtySession:
         self.exit_code = self._proc.poll()
 
 
-def _http_reply(sock: socket.socket, status: int, reason: str, body: str = "") -> None:
+def _http_reply(sock: socket.socket, status: int, reason: str, body: str = "", *, timeout: float = 1.0) -> None:
     payload = body.encode("utf-8")
     head = (
         f"HTTP/1.1 {status} {reason}\r\n"
@@ -499,16 +623,24 @@ def _http_reply(sock: socket.socket, status: int, reason: str, body: str = "") -
         f"Connection: close\r\n\r\n"
     ).encode("ascii")
     try:
+        sock.settimeout(max(0.05, float(timeout)))
         sock.sendall(head + payload)
     except OSError:
         pass
 
 
-def _read_http_head(sock: socket.socket, timeout: float = 5.0) -> bytes:
-    sock.settimeout(timeout)
+def _read_http_head(sock: socket.socket, timeout: float = _DEFAULT_HANDSHAKE_TIMEOUT) -> bytes:
+    deadline = time.monotonic() + max(0.05, float(timeout))
     buf = bytearray()
     while b"\r\n\r\n" not in buf:
-        chunk = sock.recv(4096)
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError("http handshake timeout")
+        sock.settimeout(rem)
+        try:
+            chunk = sock.recv(4096)
+        except socket.timeout as exc:
+            raise TimeoutError("http handshake timeout") from exc
         if not chunk:
             break
         buf.extend(chunk)
@@ -527,6 +659,9 @@ class TerminalGateway:
         log=None,
         *,
         max_sessions: int = core_term.MAX_SESSIONS,
+        max_pending: int = _DEFAULT_MAX_PENDING,
+        handshake_timeout: float = _DEFAULT_HANDSHAKE_TIMEOUT,
+        write_timeout: float = _DEFAULT_WRITE_TIMEOUT,
         auth_timeout: float = core_term.AUTH_TIMEOUT_SECONDS,
         heartbeat_seconds: float = core_term.HEARTBEAT_SECONDS,
         idle_seconds: float | None = None,
@@ -538,6 +673,9 @@ class TerminalGateway:
         self.tickets = tickets
         self._log = log or (lambda _msg: None)
         self.max_sessions = max(1, int(max_sessions))
+        self.max_pending = max(1, int(max_pending))
+        self.handshake_timeout = max(0.05, float(handshake_timeout))
+        self.write_timeout = max(0.05, float(write_timeout))
         self.auth_timeout = float(auth_timeout)
         self.heartbeat_seconds = float(heartbeat_seconds)
         self.idle_seconds = float(idle_seconds if idle_seconds is not None else config.idle_minutes * 60)
@@ -545,8 +683,10 @@ class TerminalGateway:
         self._kill_grace = float(kill_grace)
         self._shell_argv = shell_argv
         self._limiter = _RateLimiter()
+        self._pending_sem = threading.BoundedSemaphore(self.max_pending)
         self._lock = threading.Lock()
         self._sessions: dict[str, PtySession] = {}
+        self._conns: set[WsConn] = set()
         self._stop = threading.Event()
         self._sock: socket.socket | None = None
         self.bound_port: int = 0
@@ -586,12 +726,26 @@ class TerminalGateway:
                 except OSError:
                     break
                 peer_ip = str(addr[0]) if addr else "unknown"
-                threading.Thread(
-                    target=self._handle_client,
-                    args=(client, peer_ip),
-                    name="term-client",
-                    daemon=True,
-                ).start()
+                if not self._pending_sem.acquire(blocking=False):
+                    _http_reply(client, 503, "Service Unavailable", "Too many pending handshakes\n", timeout=0.3)
+                    try:
+                        client.close()
+                    except OSError:
+                        pass
+                    continue
+                try:
+                    threading.Thread(
+                        target=self._handle_client,
+                        args=(client, peer_ip),
+                        name="term-client",
+                        daemon=True,
+                    ).start()
+                except Exception:
+                    self._pending_sem.release()
+                    try:
+                        client.close()
+                    except OSError:
+                        pass
         finally:
             self.close()
 
@@ -609,8 +763,15 @@ class TerminalGateway:
             except OSError:
                 pass
         with self._lock:
+            conns = list(self._conns)
+            self._conns.clear()
             sessions = list(self._sessions.values())
             self._sessions.clear()
+        for conn in conns:
+            try:
+                conn.force_close()
+            except Exception:
+                pass
         for sess in sessions:
             try:
                 sess.terminate("gateway_shutdown")
@@ -642,10 +803,14 @@ class TerminalGateway:
                     rem = self.idle_seconds - idle_for
                     if not sess.idle_warned and self.idle_seconds > 60 and rem <= 60:
                         sess.idle_warned = True
-                        conn.send_json({"type": "idle_warning", "seconds": max(1, int(rem))})
+                        if not conn.send_json({"type": "idle_warning", "seconds": max(1, int(rem))}, timeout=0.5):
+                            conn.force_close()
+                            sess.detach(conn)
+                            continue
                     if (now - sess.last_ping_at) >= self.heartbeat_seconds:
                         sess.last_ping_at = now
-                        if not conn.send_ping():
+                        if not conn.send_ping(timeout=0.5):
+                            conn.force_close()
                             sess.detach(conn)
             for sid, sess, reason in to_reap:
                 with self._lock:
@@ -654,64 +819,82 @@ class TerminalGateway:
                 sess.terminate(reason)
 
     def _handle_client(self, sock: socket.socket, peer_ip: str) -> None:
-        if self._limiter.is_limited(peer_ip):
-            _http_reply(sock, 429, "Too Many Requests", "Too many failed attempts\n")
-            sock.close()
-            return
-        try:
-            raw_head = _read_http_head(sock, timeout=5.0)
-            method, target, headers = core_term.parse_http_request(raw_head)
-        except Exception:
-            self._limiter.record_failure(peer_ip)
-            _http_reply(sock, 400, "Bad Request", "Malformed HTTP request\n")
-            sock.close()
-            return
+        pending_held = True
 
-        if method != "GET":
-            _http_reply(sock, 405, "Method Not Allowed", "GET required\n")
-            sock.close()
-            return
-        if core_term.has_forbidden_query(target):
-            self._limiter.record_failure(peer_ip)
-            _http_reply(sock, 400, "Bad Request", "Query parameters are forbidden\n")
-            sock.close()
-            return
-        origin = core_term.normalize_origin(headers.get("origin", ""))
-        if not origin or origin not in self.config.allowed_origins:
-            self._limiter.record_failure(peer_ip)
-            _http_reply(sock, 403, "Forbidden", "Forbidden origin\n")
-            sock.close()
-            return
-        upgrade = headers.get("upgrade", "").lower()
-        sec_key = headers.get("sec-websocket-key", "")
-        if upgrade != "websocket" or not sec_key:
-            _http_reply(sock, 426, "Upgrade Required", "WebSocket upgrade required\n")
-            sock.close()
-            return
+        def release_pending() -> None:
+            nonlocal pending_held
+            if pending_held:
+                pending_held = False
+                self._pending_sem.release()
 
-        accept = core_term.ws_accept_key(sec_key)
-        resp = (
-            "HTTP/1.1 101 Switching Protocols\r\n"
-            "Upgrade: websocket\r\n"
-            "Connection: Upgrade\r\n"
-            f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
-        ).encode("ascii")
-        try:
-            sock.sendall(resp)
-        except OSError:
-            sock.close()
-            return
-
-        conn = WsConn(sock)
+        conn: WsConn | None = None
         session: PtySession | None = None
         explicit_terminate = False
         try:
+            if self._limiter.is_limited(peer_ip):
+                _http_reply(sock, 429, "Too Many Requests", "Too many failed attempts\n", timeout=0.5)
+                sock.close()
+                return
+            try:
+                raw_head = _read_http_head(sock, timeout=self.handshake_timeout)
+                method, target, headers = core_term.parse_http_request(raw_head)
+            except TimeoutError:
+                self._limiter.record_failure(peer_ip)
+                _http_reply(sock, 408, "Request Timeout", "Handshake timeout\n", timeout=0.5)
+                sock.close()
+                return
+            except Exception:
+                self._limiter.record_failure(peer_ip)
+                _http_reply(sock, 400, "Bad Request", "Malformed HTTP request\n", timeout=0.5)
+                sock.close()
+                return
+
+            if method != "GET":
+                _http_reply(sock, 405, "Method Not Allowed", "GET required\n", timeout=0.5)
+                sock.close()
+                return
+            if core_term.has_forbidden_query(target):
+                self._limiter.record_failure(peer_ip)
+                _http_reply(sock, 400, "Bad Request", "Query parameters are forbidden\n", timeout=0.5)
+                sock.close()
+                return
+            origin = core_term.normalize_origin(headers.get("origin", ""))
+            if not origin or origin not in self.config.allowed_origins:
+                self._limiter.record_failure(peer_ip)
+                _http_reply(sock, 403, "Forbidden", "Forbidden origin\n", timeout=0.5)
+                sock.close()
+                return
+            upgrade = headers.get("upgrade", "").lower()
+            sec_key = headers.get("sec-websocket-key", "")
+            if upgrade != "websocket" or not sec_key:
+                _http_reply(sock, 426, "Upgrade Required", "WebSocket upgrade required\n", timeout=0.5)
+                sock.close()
+                return
+
+            accept = core_term.ws_accept_key(sec_key)
+            resp = (
+                "HTTP/1.1 101 Switching Protocols\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+            ).encode("ascii")
+            try:
+                sock.settimeout(min(1.0, self.handshake_timeout))
+                sock.sendall(resp)
+            except OSError:
+                sock.close()
+                return
+
+            conn = WsConn(sock, write_timeout=self.write_timeout)
+            with self._lock:
+                self._conns.add(conn)
+
             # First-frame authentication within auth_timeout (3s)
             try:
                 opcode, payload = conn.read_message(timeout=self.auth_timeout)
             except TimeoutError:
                 self._limiter.record_failure(peer_ip)
-                conn.send_json({"type": "error", "code": "AUTH_TIMEOUT", "message": "首帧认证超时"})
+                conn.send_json({"type": "error", "code": "AUTH_TIMEOUT", "message": "首帧认证超时"}, timeout=0.5)
                 conn.close(4001, "auth timeout")
                 return
             if opcode != core_term.OP_TEXT:
@@ -731,12 +914,16 @@ class TerminalGateway:
             rec = self.tickets.consume(str(msg.get("ticket") or ""))
             if rec is None:
                 self._limiter.record_failure(peer_ip)
-                conn.send_json({"type": "error", "code": "AUTH_FAILED", "message": "终端票据无效、已过期或已使用"})
+                conn.send_json({"type": "error", "code": "AUTH_FAILED", "message": "终端票据无效、已过期或已使用"}, timeout=0.5)
                 conn.close(4001, "invalid ticket")
                 return
 
+            # Authentication succeeded: release the unauthenticated handshake slot immediately.
+            release_pending()
+
             cols, rows = core_term.clamp_size(msg.get("cols"), msg.get("rows"))
-            attach_id = rec.attach_id or str(msg.get("attach_id") or "").strip()
+            # Only trust server-signed rec.attach_id; never let an unbound create-ticket hijack an existing session.
+            attach_id = rec.attach_id
             reattached = False
             buffered = ""
 
@@ -744,6 +931,10 @@ class TerminalGateway:
                 with self._lock:
                     existing = self._sessions.get(attach_id)
                 if existing is not None and existing.alive:
+                    if existing.owner_open_id != rec.owner_open_id:
+                        conn.send_json({"type": "error", "code": "ATTACH_FORBIDDEN", "message": "无权接管该终端会话"}, timeout=0.5)
+                        conn.close(4001, "attach forbidden")
+                        return
                     session = existing
                     reattached = True
                     buffered = session.attach(conn, cols, rows)
@@ -756,7 +947,7 @@ class TerminalGateway:
                             "type": "error",
                             "code": "MAX_SESSIONS",
                             "message": f"终端会话已达上限（{self.max_sessions} 个），请先结束旧会话",
-                        })
+                        }, timeout=0.5)
                         conn.close(4003, "max sessions")
                         return
                     sid = secrets.token_hex(12)
@@ -765,6 +956,7 @@ class TerminalGateway:
                         rec.cwd,
                         cols,
                         rows,
+                        owner_open_id=rec.owner_open_id,
                         shell_argv=self._shell_argv,
                         kill_grace=self._kill_grace,
                     )
@@ -813,7 +1005,8 @@ class TerminalGateway:
         except Exception as exc:  # noqa: BLE001 - isolate client errors, never log payload
             self._log(f"web terminal client error: {type(exc).__name__}")
         finally:
-            if session is not None:
+            release_pending()
+            if session is not None and conn is not None:
                 if explicit_terminate:
                     with self._lock:
                         self._sessions.pop(session.session_id, None)
@@ -821,7 +1014,15 @@ class TerminalGateway:
                     session.terminate("user_terminated")
                 else:
                     session.detach(conn)
-            conn.close(1000, "")
+            if conn is not None:
+                with self._lock:
+                    self._conns.discard(conn)
+                conn.close(1000, "")
+            else:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
 
 
 class WebTerminal:

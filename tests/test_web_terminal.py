@@ -5,9 +5,11 @@ import base64
 import json
 import os
 from pathlib import Path
+import pty
 import secrets
 import socket
 import struct
+import subprocess
 import tempfile
 import threading
 import time
@@ -382,6 +384,237 @@ class WebTerminalGatewayE2ETest(unittest.TestCase):
                 except Exception:
                     pass
                 c.close()
+
+    def test_unbound_ticket_cannot_hijack_existing_session_and_owner_mismatch_rejected(self) -> None:
+        tok1, _ = self.tickets.issue(self.cwd, "ou_owner")
+        c1 = _TestWsClient(self.port)
+        c1.send_json({"type": "auth", "ticket": tok1, "cols": 80, "rows": 24})
+        ready1 = c1.recv_json()
+        self.assertEqual(ready1["type"], "ready")
+        sid1 = ready1["session_id"]
+        c1.close()
+        time.sleep(0.15)
+
+        # 1. Unbound ticket (rec.attach_id == "") must ignore client-supplied attach_id and open a fresh session
+        tok_create, _ = self.tickets.issue(self.cwd, "ou_owner", attach_id="")
+        c2 = _TestWsClient(self.port)
+        c2.send_json({"type": "auth", "ticket": tok_create, "attach_id": sid1, "cols": 80, "rows": 24})
+        ready2 = c2.recv_json()
+        self.assertEqual(ready2["type"], "ready")
+        self.assertFalse(ready2["reattached"])
+        self.assertNotEqual(ready2["session_id"], sid1)
+        c2.send_json({"type": "terminate"})
+        c2.close()
+
+        # 2. Ticket bound to sid1 with a mismatched owner_open_id must be rejected with ATTACH_FORBIDDEN
+        tok_other, _ = self.tickets.issue(self.cwd, "ou_other", attach_id=sid1)
+        c3 = _TestWsClient(self.port)
+        c3.send_json({"type": "auth", "ticket": tok_other, "cols": 80, "rows": 24})
+        err = c3.recv_json()
+        self.assertEqual(err.get("code"), "ATTACH_FORBIDDEN")
+        c3.close()
+
+
+class WebTerminalHardeningTest(unittest.TestCase):
+    """Regression tests for handshake bounds, non-blocking WS writes/force_close, and preexec_fn-free PTY spawn."""
+
+    def test_slow_drip_http_head_hits_total_deadline_and_pending_limit_rejects_503(self) -> None:
+        # 1. Slow-drip HTTP header (1 byte every 80ms) must hit total deadline (0.25s) instead of resetting timeout.
+        s_srv, s_cli = socket.socketpair()
+        stop_drip = threading.Event()
+
+        def drip() -> None:
+            try:
+                for b in b"GET /ws/terminal HTTP/1.1\r\nHost: localhost\r\n":
+                    if stop_drip.is_set():
+                        break
+                    s_cli.sendall(bytes([b]))
+                    time.sleep(0.08)
+            except OSError:
+                pass
+
+        t = threading.Thread(target=drip, daemon=True)
+        t.start()
+        t0 = time.monotonic()
+        try:
+            with self.assertRaises(TimeoutError):
+                app_term._read_http_head(s_srv, timeout=0.25)
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 0.8)
+        finally:
+            stop_drip.set()
+            s_srv.close()
+            s_cli.close()
+            t.join(timeout=1.0)
+
+        # 2. Gateway with max_pending=2 must reject 3rd concurrent unauthenticated connection with 503
+        #    and reclaim pending slots once stalled handshakes time out.
+        with tempfile.TemporaryDirectory() as td:
+            cwd = Path(td)
+            cfg = core_term.TerminalConfig(
+                listen="127.0.0.1:0",
+                bind_host="127.0.0.1",
+                bind_port=0,
+                ws_url="ws://127.0.0.1:9001/ws/terminal",
+                allowed_origins=frozenset({"https://app.example.com"}),
+            )
+            tickets = app_term.TicketStore(ttl_seconds=10.0)
+            gw = app_term.TerminalGateway(
+                cfg,
+                tickets,
+                max_sessions=2,
+                max_pending=2,
+                handshake_timeout=0.35,
+                auth_timeout=1.0,
+                kill_grace=0.3,
+                shell_argv=["/bin/sh"],
+            )
+            port = gw.bind()
+            stop_ev = threading.Event()
+            srv_t = threading.Thread(target=gw.serve, args=(stop_ev,), daemon=True)
+            srv_t.start()
+            stalled: list[socket.socket] = []
+            try:
+                for _ in range(2):
+                    s = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+                    stalled.append(s)
+                time.sleep(0.08)
+                s3 = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+                s3.settimeout(2.0)
+                resp = s3.recv(1024).decode("latin1")
+                s3.close()
+                self.assertIn("503 Service Unavailable", resp)
+
+                # Wait for handshake timeout to expire & verify pending slots are released cleanly
+                time.sleep(0.55)
+                tok, _ = tickets.issue(cwd, "ou_owner")
+                ok_client = _TestWsClient(port)
+                ok_client.send_json({"type": "auth", "ticket": tok, "cols": 80, "rows": 24})
+                self.assertEqual(ok_client.recv_json()["type"], "ready")
+                ok_client.send_json({"type": "terminate"})
+                ok_client.close()
+            finally:
+                for s in stalled:
+                    try:
+                        s.close()
+                    except OSError:
+                        pass
+                stop_ev.set()
+                gw.close()
+                srv_t.join(timeout=3.0)
+
+    def test_stalled_ws_write_does_not_block_force_close_or_pty_terminate(self) -> None:
+        # 1. Full TCP send buffer must fail within bounded write_timeout rather than hanging forever.
+        s_srv, s_cli = socket.socketpair()
+        try:
+            for s in (s_srv, s_cli):
+                try:
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+                except OSError:
+                    pass
+            conn = app_term.WsConn(s_srv, write_timeout=0.2)
+            big = b"A" * (4 * 1024 * 1024)
+            t0 = time.monotonic()
+            ok = conn.send_raw(big, timeout=0.2)
+            elapsed = time.monotonic() - t0
+            self.assertFalse(ok)
+            self.assertTrue(conn.closed)
+            self.assertLess(elapsed, 1.2)
+        finally:
+            try:
+                s_srv.close()
+            except OSError:
+                pass
+            try:
+                s_cli.close()
+            except OSError:
+                pass
+
+        # 2. Even if _send_lock is held by another thread, force_close() and PtySession.terminate() must not block.
+        s_srv2, s_cli2 = socket.socketpair()
+        conn2 = app_term.WsConn(s_srv2, write_timeout=0.2)
+        conn2._send_lock.acquire()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                sess = app_term.PtySession(
+                    "sess-stalled-test",
+                    Path(td),
+                    80,
+                    24,
+                    owner_open_id="ou_owner",
+                    shell_argv=["/bin/sh"],
+                    kill_grace=0.3,
+                )
+                sess.attach(conn2, 80, 24)
+                t0 = time.monotonic()
+                sess.terminate("watchdog_reap")
+                elapsed = time.monotonic() - t0
+                self.assertLess(elapsed, 1.5)
+                self.assertTrue(conn2.closed)
+                self.assertFalse(sess.alive)
+                self.assertIsNotNone(sess._proc.poll())
+        finally:
+            conn2._send_lock.release()
+            conn2.force_close()
+            try:
+                s_cli2.close()
+            except OSError:
+                pass
+
+    def test_pty_spawn_avoids_preexec_fn_and_cleans_fds_on_failure(self) -> None:
+        captured: list[dict] = []
+        real_popen = subprocess.Popen
+
+        def spy_popen(*args, **kwargs):
+            captured.append(dict(kwargs))
+            return real_popen(*args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch("covey.app.web_terminal.subprocess.Popen", side_effect=spy_popen):
+                sess = app_term.PtySession(
+                    "sess-no-preexec",
+                    Path(td),
+                    90,
+                    30,
+                    owner_open_id="ou_owner",
+                    shell_argv=["/bin/sh"],
+                    kill_grace=0.3,
+                )
+            try:
+                self.assertEqual(len(captured), 1)
+                self.assertIsNone(captured[0].get("preexec_fn"))
+                self.assertTrue(captured[0].get("start_new_session"))
+                # Verify controlling terminal is attached cleanly (stty size succeeds)
+                sess.write_input("stty size\n")
+                deadline = time.monotonic() + 3.0
+                out = ""
+                while "30 90" not in out and time.monotonic() < deadline:
+                    with sess._lock:
+                        out = sess._ring.decode("utf-8", errors="replace")
+                    time.sleep(0.05)
+                self.assertIn("30 90", out)
+            finally:
+                sess.terminate("test_done")
+
+        # Verify master_fd and slave_fd are both closed if Popen fails
+        opened_fds: list[tuple[int, int]] = []
+        real_openpty = pty.openpty
+
+        def spy_openpty():
+            pair = real_openpty()
+            opened_fds.append(pair)
+            return pair
+
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch("covey.app.web_terminal.pty.openpty", side_effect=spy_openpty), \
+                 mock.patch("covey.app.web_terminal.subprocess.Popen", side_effect=OSError("spawn failed")):
+                with self.assertRaises(OSError):
+                    app_term.PtySession("sess-fail", Path(td), 80, 24, shell_argv=["/bin/sh"])
+        self.assertEqual(len(opened_fds), 1)
+        for fd in opened_fds[0]:
+            with self.assertRaises(OSError):
+                os.fstat(fd)
 
 
 if __name__ == "__main__":
