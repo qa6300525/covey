@@ -32,7 +32,6 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 import test_host  # noqa: E402
-import test_map  # noqa: E402
 
 CROSS_RELEASE_PATHS = (
     "covey/core/run_dir.py",
@@ -43,6 +42,15 @@ CROSS_RELEASE_PATHS = (
     "covey/app/runner_ipc.py",
     "covey/app/runner_spawn.py",
     "tests/golden/run_dir.json",
+)
+CORE_INVARIANT_PATHS = (
+    "covey/core/statuses.py",
+    "covey/core/scheduler.py",
+    "covey/core/run_dir.py",
+    "covey/app/card_routing.py",
+)
+CORE_INVARIANT_MODULES = (
+    "test_core_invariants",
 )
 MAX_SHOWN_FILES = 50
 
@@ -342,6 +350,28 @@ def needs_cross_release(files: list[str]) -> bool:
     return any(f in CROSS_RELEASE_PATHS for f in files)
 
 
+def needs_core_invariants(files: list[str]) -> bool:
+    return any(f in CORE_INVARIANT_PATHS for f in files)
+
+
+def merge_required_modules(
+    selected_modules: list[str] | None,
+    files: list[str],
+    *,
+    tree: Path | None = None,
+) -> tuple[list[str] | None, list[str]]:
+    """Auto-include lightweight core invariant gate modules whenever core state/scheduler/routing paths change."""
+    if not needs_core_invariants(files):
+        return selected_modules, []
+    required = [
+        mod for mod in CORE_INVARIANT_MODULES
+        if tree is None or (tree / "tests" / f"{mod}.py").is_file()
+    ]
+    if not required or selected_modules is None:
+        return selected_modules, required
+    return sorted(set(selected_modules) | set(required)), required
+
+
 def _format_changed_files(files: list[str]) -> tuple[list[str], bool]:
     if len(files) <= MAX_SHOWN_FILES:
         return list(files), False
@@ -360,10 +390,14 @@ def preflight(repo: Path, options: PreflightOptions | None = None) -> dict:
     run_xrel = bool(opts.live_release) and needs_cross_release(files)
 
     selected_modules: list[str] | None = None
+    required_invariants: list[str] = []
     ctx_mgr = temp_worktree(repo, opts.candidate_ref) if opts.candidate_ref else contextlib.nullcontext(repo)
     with ctx_mgr as target_tree:
         if not opts.full:
             selected_modules = select_modules_for_diff(target_tree, base_sha)
+        selected_modules, required_invariants = merge_required_modules(
+            selected_modules, files, tree=target_tree,
+        )
         effective_full = opts.full or (selected_modules is None)
         scope_key = scope_digest(effective_full, selected_modules)
         cached_base = load_baseline_cache(cache_root, base_sha, scope_key)
@@ -386,21 +420,35 @@ def preflight(repo: Path, options: PreflightOptions | None = None) -> dict:
     elif not py_res["ok"] and py_res["failing_modules"]:
         # Targeted baseline verification ONLY on the candidate's failing modules.
         with temp_worktree(repo, base_sha, False) as base_tree:
-            targeted = run_python_tests(base_tree, modules=py_res["failing_modules"], jobs=opts.jobs, isolated=opts.isolated)
+            base_failing = [
+                m for m in py_res["failing_modules"]
+                if m not in required_invariants or (base_tree / "tests" / f"{m}.py").is_file()
+            ]
+            if base_failing:
+                targeted = run_python_tests(base_tree, modules=base_failing, jobs=opts.jobs, isolated=opts.isolated)
+            else:
+                targeted = {"ok": True, "skipped": True, "reason": "failing invariant module absent on base", "wall_seconds": 0.0}
         baseline_res = {"source": "targeted_diff", "modules": py_res["failing_modules"], **targeted}
     elif opts.verify_baseline_on_miss:
         if not effective_full and not selected_modules:
             baseline_res = {"source": "skipped_empty_scope", "ok": True, "wall_seconds": 0.0}
         else:
             with temp_worktree(repo, base_sha, False) as base_tree:
-                base_run = run_python_tests(
-                    base_tree,
-                    full=effective_full,
-                    modules=None if effective_full else selected_modules,
-                    jobs=opts.jobs,
-                    isolated=opts.isolated,
-                )
-            if base_run["ok"] and (effective_full or selected_modules):
+                base_modules = None if effective_full else [
+                    m for m in selected_modules
+                    if m not in required_invariants or (base_tree / "tests" / f"{m}.py").is_file()
+                ]
+                if not effective_full and not base_modules:
+                    base_run = {"ok": True, "skipped": True, "reason": "selected invariant module absent on base", "wall_seconds": 0.0}
+                else:
+                    base_run = run_python_tests(
+                        base_tree,
+                        full=effective_full,
+                        modules=base_modules,
+                        jobs=opts.jobs,
+                        isolated=opts.isolated,
+                    )
+            if base_run["ok"] and not base_run.get("skipped") and (effective_full or base_modules):
                 saved = save_baseline_cache(cache_root, base_sha, scope_key,
                                             {"ok": True, "wall_seconds": base_run["wall_seconds"]})
                 base_run["cache_file"] = str(saved)
@@ -419,6 +467,10 @@ def preflight(repo: Path, options: PreflightOptions | None = None) -> dict:
         "changed_files": shown_files,
         "wall_seconds": round(time.perf_counter() - t0, 2),
         "python": py_res,
+        "core_invariants": {
+            "triggered": needs_core_invariants(files),
+            "modules": required_invariants,
+        },
         "web": web_res,
         "cross_release": xrel_res,
         "baseline": baseline_res,

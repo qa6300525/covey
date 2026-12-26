@@ -464,6 +464,37 @@ class FlowTest(RevisitCase):
         self.assertEqual(Runs._revisit_note(self.ctx, make_job(topic_id="p" * 64, chat_id="chat")), "")
         self.assertFalse(revisits.ordinary(self.state, "p" * 64, "chat"))
 
+    def test_force_stop_and_switch_config_preserves_pending_revisit(self):
+        """FEAT-059②: stopping a topic turn (before or past due_at) and switching topic config keeps its PENDING revisit."""
+        from covey.app.binding import switch_topic
+        from covey.core.topics import read_topic
+
+        self.end(self.first, revisit={"minutes": 30, "look": "看训练收敛"})
+        before = self.record()
+        self.assertEqual(before["state"], records.PENDING)
+
+        # Stopping an owner turn before due_at must not drop the pending revisit.
+        self.end(self.owner_turn(), status="cancelled")
+        self.assertEqual((self.record()["set_at"], self.record()["state"]), (before["set_at"], records.PENDING))
+
+        # Rebinding the topic via switch_topic (changing model/effort) must keep the pending revisit intact.
+        _, ctx = self.route("src")
+        topic = read_topic(ctx)
+        form = {"harness_id": topic["harness_id"], "binding_revision": topic.get("binding_revision", 1), "job_id": self.first.job_id}
+        switch_topic(self.app.topics, ctx, "chat", form, topic["harness_id"], "alt-model", "high")
+        after_switch = self.record()
+        self.assertEqual((after_switch["set_at"], after_switch["state"], after_switch["look"]),
+                         (before["set_at"], records.PENDING, "看训练收敛"))
+
+        # Even if an owner turn is stopped after due_at, the pending revisit survives and fires on the next tick.
+        records.change(self.state, self.topic, lambda data: {**data, "set_at": data["set_at"] - 600, "due_at": time.time() - 60})
+        self.end(self.owner_turn(), status="cancelled")
+        self.assertEqual(self.record()["state"], records.PENDING)
+        self.tick(after=1)
+        woken = self.app.runtime.jobs.queue.get_nowait()
+        self.assertTrue(records.is_revisit(woken.message_id))
+        self.assertIn("看训练收敛", woken.user_text)
+
 
 class OffTest(RevisitCase):
     def test_off_nothing_is_read_written_or_said(self):

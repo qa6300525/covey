@@ -92,8 +92,11 @@ def merge_job_record(current, fields):
     recovery = fields.get('status') == 'continued' and bool(fields.get('resumed_by'))
     saved_reply = bool(current.get('final_text')) or (
         current.get('checkpoint_question_deferred') is True and current.get('final_text') == '')
+    # A delivery repair restores how the turn ended (its execution_status), never a queued or running status:
+    # rule 4 forbids reverting an ended job back into RUNNING regardless of what execution_status recorded.
     delivery_repaired = (current.get('status') in {'failed', 'interrupted'} and fields.get('delivery_ok') is True
-        and saved_reply and fields.get('status') == current.get('execution_status', 'done'))
+        and saved_reply and fields.get('status') == current.get('execution_status', 'done')
+        and fields.get('status') not in RUNNING)
     deferred_delivery_failed = (current.get('status') in {'running', 'waiting_user'}
         and fields.get('status') == 'failed' and fields.get('question_delivery_ok') is False
         and current.get('checkpoint_question_deferred') is True and current.get('execution_status') == 'waiting_user')
