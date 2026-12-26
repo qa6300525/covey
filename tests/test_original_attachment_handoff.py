@@ -19,16 +19,17 @@ import test_butler_topics
 from support.records import write_job, write_topic
 from test_project_lead import CHAT, LEAD, ToolsCase
 
-from covey.app import butler_handoff, steward, web_images
+from covey.app import butler_handoff, butler_projects, steward, web_images
 from covey.backends.agy import bridge as agy_bridge
 from covey.backends.agy import home as agy_home
 from covey.backends.codex import workspace_reader
 from covey.cards.review import question_display_text
 from covey.cards.steer_receipts import receipt_card
 from covey.core import attachments, butler, butler_tracks, projects, turn_source
+from covey.core.butler_requests import Request
 from covey.core.deliveries import shown_preview
 from covey.core.harness import BridgeContext, CONSULT, LEAD as LIMIT_LEAD, READ as LIMIT_READ, TOOL_LIMIT
-from covey.core.jobs import upsert_job_record
+from covey.core.jobs import find_job_record, upsert_job_record
 from covey.core.maintenance import maintain
 from covey.core.state import DAY
 
@@ -362,6 +363,63 @@ class ButlerTopicsAndStewardHandoffTest(test_butler_topics.ButlerTopicsCase):
         summary = steward.brief(self.ctx.state_dir, coord)
         self.assertNotIn(MIDDLE, summary)
         self.assertNotIn(str(path), summary)
+        self.assertNotIn("original-", summary)
+
+    def test_project_send_keeps_long_owner_words_readonly_and_steward_isolated(self) -> None:
+        # 1) Direct lead_prompt compatibility: no keep -> inline whole; with keep -> 0o400 attachment + excerpt.
+        owner = butler_handoff.Asked(said=((LONG, 0.0),), full=(LONG,))
+        inline_prompt = butler_projects.lead_prompt("账单迁移", "按原话排期", owner)
+        self.assertIn(MIDDLE, inline_prompt)
+        self.assertNotIn(attachments.KEPT_NAME, inline_prompt)
+
+        kept_prompt = butler_projects.lead_prompt("账单迁移", "按原话排期", owner, keep=(self.ctx.state_dir, TOPIC, "lead-direct"))
+        direct_path = named_original(kept_prompt)
+        self.assertEqual(stat.S_IMODE(direct_path.stat().st_mode), 0o400)
+        self.assertIn(MIDDLE, direct_path.read_text(encoding="utf-8"))
+        self.assertNotIn(MIDDLE, kept_prompt)
+        self.assertIn(FIRST, kept_prompt)
+        self.assertIn(LAST, kept_prompt)
+
+        # 2) End-to-end project_send hands long owner words to lead topic via keep=(state, lead, mid),
+        #    without leaking local paths into user_text or steward.brief().
+        with mock.patch.dict(os.environ, {"COVEY_PROJECTS": "1"}):
+            now = time.time()
+            target, _ = projects.create(
+                self.ctx.state_dir,
+                projects.new_record(chat_id=CHAT, name="账单迁移专项", now=now),
+            )
+            lead_id = target["lead_topic_id"]
+            write_topic(
+                self.ctx.state_dir,
+                {"topic_id": lead_id},
+                topic_id=lead_id,
+                chat_id=CHAT,
+                harness_id="codex",
+                workspace_name="project",
+                workdir=str(self.ctx.workdir),
+            )
+            req = Request("ps1", "project_send", {"pid": target["id"], "text": "按主人新要求调整方案"}, "main-job", 0.0)
+            res = butler_projects.project_send(self.env, req)
+        self.assertTrue(res["ok"], res)
+        from covey.core import butler_opened
+        mid = "main-" + butler_opened.request_token(req)
+        lead_job = self.app.runtime.jobs.find(0, mid)
+        if lead_job is None:
+            rec = find_job_record(self.ctx.state_dir, mid)
+            self.assertIsNotNone(rec)
+            from types import SimpleNamespace
+            lead_job = SimpleNamespace(prompt_text=rec["prompt_text"], user_text=rec["user_text"], message_id=mid)
+        lead_path = self._assert_kept_handoff(lead_job, lead_id)
+        self.assertEqual(lead_path.name, f"original-{mid}.md")
+
+        coord, _ = projects.create(
+            self.ctx.state_dir,
+            projects.new_record(chat_id=CHAT, name="幕僚长二号", now=now),
+        )
+        coord["coordinating"] = [target["id"]]
+        summary = steward.brief(self.ctx.state_dir, coord)
+        self.assertNotIn(MIDDLE, summary)
+        self.assertNotIn(str(lead_path), summary)
         self.assertNotIn("original-", summary)
 
 

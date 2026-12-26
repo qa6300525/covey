@@ -21,7 +21,7 @@ from covey.core import timing
 from covey.core.state import read_json, write_json
 from covey.core.jobs import JOB_STOP_ACTION_KIND, context_for_job, find_job_record
 from covey.core.process import process_identity
-from covey.core.run_dir import (ACKS, DONE, EXIT, INBOX, REPLIES, REQUESTS, STOP_SIGNAL, STOP_SIGNAL_CAP, WAKE, WAKE_SIGNAL,
+from covey.core.run_dir import (ACKS, DONE, EXIT, INBOX, REPLIES, REQUESTS, STOP_SIGNAL, STOP_SIGNAL_CAP, STOP_WAKE, WAKE, WAKE_SIGNAL,
                                 ack, await_reply, op_time, post, run_dir, runner_alive as alive, runner_gone,
                                 runner_here as here, signal_stop, take, wake_runner, withdraw)
 from covey.core.statuses import RUNNING
@@ -86,14 +86,16 @@ def accept_wake(directory: Path, stop_signal: bool = False):
     older release, which has no handler. When ``stop_signal`` is True, also installs an empty no-op
     handler for STOP_SIGNAL (SIGUSR2) so CPython's C handler writes its signal number byte to the same
     non-blocking wake-up pipe (100% async-signal-safe, no locks or Event calls in signal context) and
-    advertises ``stop_signal: true`` in wake.json so the Bridge can escalate stalled stops without
-    risking older runners. None when this process cannot take it (it polls its inbox)."""
+    advertises ``stop_signal: true`` in ``stop-signal.json`` (leaving ``wake.json`` strictly equal to
+    ``process_identity(pid)`` so older Bridges keep SIGUSR1 wake-up compatibility). None when this
+    process cannot take it (it polls its inbox)."""
     if threading.current_thread() is not threading.main_thread():
         return None
     read, write = os.pipe()
     installed = False
     previous_stop = None
     stop_installed = False
+    stop_written = False
     try:
         os.set_blocking(read, False)
         os.set_blocking(write, False)
@@ -106,9 +108,16 @@ def accept_wake(directory: Path, stop_signal: bool = False):
         identity = process_identity(os.getpid())
         if identity is None:
             raise OSError("process identity unavailable")
-        payload = {**identity, STOP_SIGNAL_CAP: True} if stop_signal else identity
-        write_json(Path(directory) / WAKE, payload)
+        if stop_signal:
+            write_json(Path(directory) / STOP_WAKE, {**identity, STOP_SIGNAL_CAP: True})
+            stop_written = True
+        write_json(Path(directory) / WAKE, identity)
     except (OSError, ValueError):
+        if stop_written:
+            try:
+                (Path(directory) / STOP_WAKE).unlink(missing_ok=True)
+            except OSError:
+                pass
         if installed:
             signal.set_wakeup_fd(-1)
         if stop_installed:

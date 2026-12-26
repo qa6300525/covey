@@ -39,6 +39,7 @@ QUEUED = "queued"
 HANDOFF = "handoff.json"
 RUNNER = "runner.json"
 WAKE = "wake.json"
+STOP_WAKE = "stop-signal.json"
 DONE = "done.json"
 EXIT = "exit.json"
 LOG = "runner.log"
@@ -68,7 +69,7 @@ _BUSY = {errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES}
 _held: dict = {}  # The run directories whose lock this process holds (absolute path -> descriptor).
 # The signal that a runner's inbox has something (wake_runner): read now, not at the next look.
 WAKE_SIGNAL = signal.SIGUSR1
-# Emergency in-memory stop signal when the inbox disk path is stalled; sent only when wake.json advertises STOP_SIGNAL_CAP.
+# Emergency in-memory stop signal when the inbox disk path is stalled; sent only when STOP_WAKE (or legacy wake.json) advertises STOP_SIGNAL_CAP.
 STOP_SIGNAL = signal.SIGUSR2
 STOP_SIGNAL_CAP = "stop_signal"
 
@@ -1027,17 +1028,28 @@ def wake_runner(directory: Path) -> bool:
 
 
 def signal_stop(directory: Path) -> bool:
-    """Send STOP_SIGNAL to a live runner that explicitly advertised ``stop_signal: true`` in wake.json.
+    """Send STOP_SIGNAL to a live runner that explicitly advertised ``stop_signal: true`` in stop-signal.json
+    (falling back to wake.json for forward/upstream compatibility).
 
     Older runners have no SIGUSR2 handler (default action terminates the process immediately without
     stopping child process groups cleanly), so never signal when the capability flag is absent.
+    Keeping ``wake.json`` strictly equal to ``process_identity(pid)`` preserves SIGUSR1 wake-up
+    compatibility with older Bridges (e.g. 4dec40b02) that compare ``process_identity(pid) != named``.
     """
+    named = None
+    for filename in (STOP_WAKE, WAKE):
+        try:
+            doc = read_json(Path(directory) / filename)
+        except (OSError, ValueError):
+            continue
+        if isinstance(doc, dict) and doc.get(STOP_SIGNAL_CAP) is True:
+            named = doc
+            break
+    if named is None:
+        return False
     try:
-        named = read_json(Path(directory) / WAKE)
-        if not isinstance(named, dict) or named.get(STOP_SIGNAL_CAP) is not True:
-            return False
         pid = int(named["pid"])
-    except (OSError, ValueError, KeyError, TypeError):
+    except (ValueError, KeyError, TypeError):
         return False
     return _send_verified_signal(pid, named, STOP_SIGNAL)
 

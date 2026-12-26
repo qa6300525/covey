@@ -22,7 +22,7 @@ from covey.app import idle_compaction
 from covey.app.task_card import StreamingReply
 from covey.core.jobs import BridgeReplyJob
 from covey.core.process import open_log_fd, process_identity, signal_group
-from covey.core.run_dir import (ACKS, DONE, EXIT, HANDOFF, INBOX, LOG, REPLIES, REQUESTS, RUNNER, WAKE,
+from covey.core.run_dir import (ACKS, DONE, EXIT, HANDOFF, INBOX, LOG, REPLIES, REQUESTS, RUNNER, STOP_WAKE, WAKE,
                                          queued_path, read_steady, run_dir, runner_here as here, runner_info)
 from covey.core.task_processes import OWNER_JOB_ENV, OWNER_TOPIC_ENV, format_owner_job
 
@@ -260,7 +260,7 @@ def start_runner(runtime, name: str, job, ctx) -> Path:
     if here(directory, patient=early is None) and _handed(directory):
         raise RunnerAlive(directory, runner_info(directory))
     ensure_private_dir(directory)
-    for stale in (RUNNER, EXIT, WAKE, DONE):
+    for stale in (RUNNER, EXIT, WAKE, STOP_WAKE, DONE):
         (directory / stale).unlink(missing_ok=True)
     for folder in (INBOX, ACKS, REQUESTS, REPLIES):
         ensure_private_dir(directory / folder)

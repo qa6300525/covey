@@ -145,7 +145,7 @@ def record(scratch: Path) -> dict:
     out = {}
 
     # Names: every release looks for exactly these.
-    out["names"] = {name: getattr(rd, name) for name in ("RUNS", "QUEUED", "HANDOFF", "RUNNER", "WAKE", "DONE", "EXIT",
+    out["names"] = {name: getattr(rd, name) for name in ("RUNS", "QUEUED", "HANDOFF", "RUNNER", "WAKE", "STOP_WAKE", "DONE", "EXIT",
                                                          "LOG", "INBOX", "ACKS", "REQUESTS", "REPLIES", "RUN_LOCK",
                                                          "STOP_SIGNAL_CAP")}
     out["names"]["OP"] = rd.OP.pattern
@@ -398,8 +398,8 @@ def record_wake(r: Recorder, scratch: Path) -> dict:
         runner_ipc.await_wake(fd2, 5)
         out["wake_stop_signal_sent"] = rd.signal_stop(stop_dir)
         runner_ipc.await_wake(fd2, 5)
-        named2 = json.loads((stop_dir / rd.WAKE).read_text())
-        write_json(stop_dir / rd.WAKE, {**named2, "start_ticks": "1"})
+        named2 = json.loads((stop_dir / rd.STOP_WAKE).read_text())
+        write_json(stop_dir / rd.STOP_WAKE, {**named2, "start_ticks": "1"})
         out["wake_stop_signal_wrong_identity"] = rd.signal_stop(stop_dir)
     finally:
         runner_ipc.release_wake(fd2)

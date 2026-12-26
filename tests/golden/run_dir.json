@@ -705,6 +705,7 @@
   "RUN_LOCK": "runner.lock",
   "STOP_SIGNAL": "SIGUSR2",
   "STOP_SIGNAL_CAP": "stop_signal",
+  "STOP_WAKE": "stop-signal.json",
   "WAKE": "wake.json",
   "WAKE_SIGNAL": "SIGUSR1"
  },
@@ -1747,13 +1748,22 @@
  "wake_stop_accepted": true,
  "wake_stop_file": [
   [
-   "wake.json",
+   "stop-signal.json",
    "0o600",
    {
     "boot_id": "<boot_id>",
     "pid": "<bridge.pid>",
     "start_ticks": "<bridge.start_ticks>",
     "stop_signal": true
+   }
+  ],
+  [
+   "wake.json",
+   "0o600",
+   {
+    "boot_id": "<boot_id>",
+    "pid": "<bridge.pid>",
+    "start_ticks": "<bridge.start_ticks>"
    }
   ]
  ],

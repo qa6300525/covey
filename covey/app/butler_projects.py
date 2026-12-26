@@ -113,21 +113,24 @@ def find_project(state, chat, ref):
     return f"没有在做或做完的专项「{text}」：用 projects_list 查 id。"
 
 
-def lead_prompt(name, text, owner, items=()) -> str:
+def lead_prompt(name, text, owner, items=(), *, keep=()) -> str:
     """What the lead's model gets when the butler hands it the owner's words (the Bridge's note, the butler's task text, the
-    owner's own words quoted, and any attachments carried): a turn the owner started, not a wake-up."""
-    from covey.app.butler_handoff import NOTE, ONLY_THIS, quote_lines, summary
+    owner's own words quoted, and any attachments carried): a turn the owner started, not a wake-up. ``keep``: where words too
+    long to stand in it are kept (butler_handoff.py ``quote_block``)."""
+    from covey.app.butler_handoff import NOTE, ONLY_THIS, quote_block, summary
     from covey.core.attachments import attachment_block
 
     parts = [f"{NOTE} 主人在私聊里对专项「{name}」说了话，由管家转给你；这是主人触发的一轮，不是自动唤醒，你的回复会由 Bridge "
              "发给主人：回复先用一两句写结论、你做了什么调整，不要展开推理。"
              f"按他的意思调整专项：开话题、给话题加话、记决定或改风格就用 project_* 工具。{ONLY_THIS}",
              "管家整理的说明：\n" + text]
-    if owner.words or items:
-        quoted = quote_lines(owner)
+    if owner.words or owner.model_words or items:
+        block = quote_block(owner, keep)
+        quoted = [block] if block else []
         if items:
             quoted.append(f"附件：{summary(items)}（见下方“收到的附件”；转给专项的话题时填 project_topic_start / project_topic_send 的 attachments）")
-        parts.append("\n".join(quoted))
+        if quoted:
+            parts.append("\n".join(quoted))
     if items:
         parts.append("\n".join(attachment_block(items)))
     return "\n\n".join(parts)
@@ -199,7 +202,7 @@ def project_send(env, request):
             "at": time.time(), **({"message": msg_num} if topic_first.enabled() and msg_num is not None else {})}
     butler_opened.save(path, note)
     items = butler_handoff.carry(picked, butler_topics.media_dir(ctx), turn_owner.roots) if picked else []
-    sent = lead_prompt(name, text, owner, items)
+    sent = lead_prompt(name, text, owner, items, keep=(state, lead, mid))
     taken = ((f"已追加跟进专项：{'、'.join(f'「{n}」' for n in appended_names)}。" if appended_names else "")
              + (f"收进专项的话题：{'、'.join(joined)}（不打断它们）。" if joined else "")
              + (f"没收进：{'；'.join(unjoined)}。把这些告诉主人。" if unjoined else ""))

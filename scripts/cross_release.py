@@ -197,15 +197,15 @@ def stub_feishu(log, card_result) -> None:
 
 def tree_modules() -> list:
     """The tree's modules that hold the Bridge side of the runs/ protocol, newest home first:
-    app/runner_ipc.py and app/runner_spawn.py since they were split out of app/detached.py, and
-    app/detached.py itself (the only home in older releases)."""
+    app/runner_ipc.py and app/runner_spawn.py since they were split out of app/detached.py,
+    app/detached.py itself (the only home in older releases), and core/run_dir.py."""
     import importlib
     found = []
-    for name in ("runner_ipc", "runner_spawn", "detached"):
+    for name in ("covey.app.runner_ipc", "covey.app.runner_spawn", "covey.app.detached", "covey.core.run_dir"):
         try:
-            found.append(importlib.import_module("covey.app." + name))
+            found.append(importlib.import_module(name))
         except ModuleNotFoundError as error:
-            if error.name != "covey.app." + name:
+            if error.name != name:
                 raise
     return found
 
@@ -850,7 +850,10 @@ PATTERNS = [(re.compile(r"\d{4}-\d\d-\d\dT[\d:.]+(?:Z|[+-]\d\d:\d\d)?"), "<T>"),
             (re.compile(r"\bphases=\S*"), "phases=<P>"),
             (re.compile(r"\b\d{19}-[0-9a-f]{8}\b"), "<OP>"), (re.compile(r"\b\d\d:\d\d(?::\d\d)?\b"), "<HM>"),
             (re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b(?<!" + SID + ")"), "<UUID>")]
-TIMING_LINE = re.compile(r"(?:\[[^\]]*\] )?timing ")
+TIMING_LINE = re.compile(r"(?:\[[^\]]*\] )?(?:timing|slow) ")  # "slow": the disk took over 2 s once (core/storage_watch.py).
+# Optional capability files written by newer runners that older releases never read (AGENTS.md rule 10):
+# stop-signal.json advertises SIGUSR2 support while leaving wake.json untouched for older Bridges.
+ADDED_RUN_FILES = {"stop-signal.json"}
 # Fields whose values are per run but whose presence matters: compared as present. last_activity is the task monitor's
 # words for the last thing the turn did: after a restart the new Bridge's bridge_restarted makes the runner write its
 # "机器人 … 重启过" note, and whether the monitor saw that or the turn's own progress note last is a race of the two (one
@@ -899,7 +902,9 @@ def tidy(data, scratch, trees):
                     facts[name][field] = "<PRESENT>"
         # Order of lines and events of different threads is not the protocol, nor are timing lines (their
         # counts, such as journal=jobs:N, vary from run to run within one release).
-        section["log"] = sorted(line for line in section["log"] or [] if not line.startswith("timing ") and not RACED_LOG.search(line))
+        section["log"] = sorted(line for line in section["log"] or [] if not line.startswith(("timing ", "slow ")) and not RACED_LOG.search(line))
+        if isinstance(facts.get("run_dir_files"), list):
+            facts["run_dir_files"] = [name for name in facts["run_dir_files"] if name not in ADDED_RUN_FILES]
         if isinstance(facts.get("runner_log"), list):
             facts["runner_log"] = sorted(line for line in facts["runner_log"] if not TIMING_LINE.match(line))
         if isinstance(facts.get("runner_events"), list):

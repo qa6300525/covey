@@ -156,9 +156,20 @@ class TestSigusr2EmergencyStopAndCompat(unittest.TestCase):
             try:
                 self.assertIsNotNone(fd2)
                 wake_doc = json.loads((new_dir / run_dir.WAKE).read_text())
-                self.assertIs(wake_doc.get(run_dir.STOP_SIGNAL_CAP), True)
+                # wake.json MUST stay strictly equal to process_identity(pid) so older Bridges (4dec40b02)
+                # that check `process_identity(pid) != named` keep SIGUSR1 wake-up compatibility.
+                from covey.core.process import process_identity
+                self.assertEqual(wake_doc, process_identity(os.getpid()))
+                self.assertNotIn(run_dir.STOP_SIGNAL_CAP, wake_doc)
+                stop_doc = json.loads((new_dir / run_dir.STOP_WAKE).read_text())
+                self.assertIs(stop_doc.get(run_dir.STOP_SIGNAL_CAP), True)
                 self.assertTrue(run_dir.wake_runner(new_dir))
                 runner_ipc.await_wake(fd2, 2)
+                self.assertTrue(run_dir.signal_stop(new_dir))
+                runner_ipc.await_wake(fd2, 2)
+                # Forward/upstream compat: signal_stop also accepts stop_signal in wake.json when stop-signal.json is absent.
+                (new_dir / run_dir.STOP_WAKE).unlink()
+                (new_dir / run_dir.WAKE).write_text(json.dumps({**wake_doc, run_dir.STOP_SIGNAL_CAP: True}))
                 self.assertTrue(run_dir.signal_stop(new_dir))
                 runner_ipc.await_wake(fd2, 2)
             finally:
@@ -415,6 +426,113 @@ class TestFastStopAstGates(unittest.TestCase):
         ts_src = (REPO / "covey/core/task_stop.py").read_text(encoding="utf-8")
         self.assertIn("remember_topic_message", ts_src)
         self.assertNotIn("move_topic_message", ts_src)
+
+
+class TestWebSyncObjectNewStubCompat(unittest.TestCase):
+    def test_websync_object_new_stub_handles_stop_and_close_without_attribute_error(self):
+        import threading
+        from covey.app import web_sync as web_sync_mod
+        from covey.core import web_sync as core_web_sync
+
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td)
+            acks = []
+
+            class _FakeRuntime:
+                shutdown = threading.Event()
+
+                class access:
+                    @staticmethod
+                    def owner_chat():
+                        return "oc_stub"
+
+                @staticmethod
+                def log(_msg):
+                    pass
+
+            class _FakeClient:
+                def __init__(self):
+                    self.sent = False
+
+                def request(self, method, path, body=None, **_kw):
+                    if path.startswith("/sync/inbox"):
+                        if self.sent:
+                            return {"items": []}
+                        self.sent = True
+                        return {
+                            "items": [
+                                {
+                                    "seq": 1,
+                                    "op_id": "op-stop-stub",
+                                    "kind": "stop",
+                                    "topic_key": "t-1",
+                                    "payload": {"target_job_id": 12},
+                                }
+                            ]
+                        }
+                    if path == "/sync/ack":
+                        acks.append(body)
+                        return {"ok": True}
+                    return {}
+
+            class _FakeOps:
+                @staticmethod
+                def run(_row):
+                    return ("done", "已请停下 #12")
+
+                @staticmethod
+                def opened_topic(_row):
+                    return ""
+
+                @staticmethod
+                def drain_queued_inputs(_state, _chat):
+                    return []
+
+            class _FakeCollector:
+                @staticmethod
+                def touch(_tk):
+                    pass
+
+            class _FakeShared:
+                lock = threading.Lock()
+                stuck = {}
+
+            class _FakeEnv:
+                state_dir = state
+
+            def make_stub():
+                s = object.__new__(web_sync_mod.WebSync)
+                s.env = _FakeEnv()
+                s.ops = _FakeOps()
+                s.runtime = _FakeRuntime()
+                s.client = _FakeClient()
+                s.collector = _FakeCollector()
+                s.shared = _FakeShared()
+                s.wake = threading.Event()
+                s.ledger = core_web_sync.Ledger(state)
+                s._inbox_after = 0
+                s._in_flight_lock = threading.Lock()
+                s._in_flight_ops = set()
+                s.inbox_waited = False
+                s.settings_due = False
+                s.tidy_stamps = None
+                s.touch_soon = lambda _t: None
+                return s
+
+            stub_a = make_stub()
+            stub_b = make_stub()
+            self.assertFalse(stub_a._has_stopping_in_flight())
+            stub_a._wait_stopping_on_close(timeout=0.05)
+            # Inline stop op via inbox_once must not raise AttributeError on object.__new__(WebSync).
+            fresh = stub_a.inbox_once(async_slow=False, concurrent=False)
+            self.assertEqual(fresh, 1)
+            self.assertEqual(len(acks), 1)
+            self.assertEqual(acks[0]["results"][0]["state"], "done")
+            self.assertFalse(stub_a._has_stopping_in_flight())
+            # Per-instance isolation: mutating stub_a's stopping set must not leak into stub_b.
+            stub_a._stopping_ops_set().add("op-only-a")
+            self.assertNotIn("op-only-a", stub_b._stopping_ops_set())
+            self.assertFalse(stub_b._has_stopping_in_flight())
 
 
 if __name__ == "__main__":

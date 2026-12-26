@@ -330,6 +330,16 @@ def stops_by_number(row) -> bool:
 class WebSync:
     """The feature object (``threads()``). ``runtime``: app/runtime.py Runtime; ``env``: app/butler_env.py ButlerEnv; ``hear``: app/unified.py
     web_message, how the owner's words to the butler get in (None: none can); ``login``: app/web_login.py WebLogin, which the ``login`` operation hands its card to (None: it is ``failed``)."""
+
+    _stop_drained: bool = False  # Class default for tests/stubs using object.__new__(WebSync).
+
+    def _stopping_ops_set(self) -> set[str]:
+        """Lazy per-instance set of in-flight stop op_ids (safe for object.__new__(WebSync) stubs)."""
+        ops = self.__dict__.get("_stopping_ops")
+        if ops is None:
+            ops = set()
+            self._stopping_ops = ops
+        return ops
     name = "web-sync"
 
     def __init__(self, runtime, env, hear=None, login=None, web_terminal=None) -> None:
@@ -1772,7 +1782,7 @@ class WebSync:
             finally:
                 with self._in_flight_lock:
                     self._in_flight_ops.discard(op_id)
-                    self._stopping_ops.discard(op_id)
+                    self._stopping_ops_set().discard(op_id)
                     if lane is not None and my_done is not None and self._lane_tail.get(lane) is my_done:
                         del self._lane_tail[lane]
                 if my_done is not None:
@@ -1899,7 +1909,7 @@ class WebSync:
                     with self._in_flight_lock:
                         self._in_flight_ops.add(op_id)
                         if kind_name == "stop":
-                            self._stopping_ops.add(op_id)
+                            self._stopping_ops_set().add(op_id)
                         prev_done = self._lane_tail.get(lane)
                         self._lane_tail[lane] = my_done
                         if self._has_media_files(row):
@@ -1924,7 +1934,7 @@ class WebSync:
                     except RuntimeError:
                         with self._in_flight_lock:
                             self._in_flight_ops.discard(op_id)
-                            self._stopping_ops.discard(op_id)
+                            self._stopping_ops_set().discard(op_id)
                             if self._lane_tail.get(lane) is my_done:
                                 del self._lane_tail[lane]
                         my_done.set()
@@ -1935,14 +1945,15 @@ class WebSync:
                     continue
                 if kind_name in AFTER_ANSWER:
                     with self._in_flight_lock:
-                        answering = self.answer_follow_ups.get(self.lane_of(row, self.runtime.access.owner_chat()))
+                        follow_ups = self.__dict__.get("answer_follow_ups")
+                        answering = follow_ups.get(self.lane_of(row, self.runtime.access.owner_chat())) if follow_ups else None
                     if answering is not None and not answering.wait(ANSWER_WAIT):
                         self.runtime.log(
                             f"web op {kind_name} seq={seq} goes on: the answer before it has not queued its turn in {ANSWER_WAIT} s"
                         )
                 if kind_name == "stop":
                     with self._in_flight_lock:
-                        self._stopping_ops.add(op_id)
+                        self._stopping_ops_set().add(op_id)
                 try:
                     ran = time.monotonic()
                     with card_lanes.collecting() as later:
@@ -1950,7 +1961,7 @@ class WebSync:
                 finally:
                     if kind_name == "stop":
                         with self._in_flight_lock:
-                            self._stopping_ops.discard(op_id)
+                            self._stopping_ops_set().discard(op_id)
                 if state == "failed" and self._shutting_down() and is_stop_num:
                     self.runtime.log(f"web op stop seq={seq} not done as the Bridge goes: left to the next one")
                     continue
@@ -2035,17 +2046,18 @@ class WebSync:
         return fresh
 
     def _shutting_down(self) -> bool:
-        ev = getattr(self.runtime, "shutdown", None)
+        ev = getattr(getattr(self, "runtime", None), "shutdown", None)
         return bool(ev is not None and ev.is_set())
 
     def _has_stopping_in_flight(self) -> bool:
         """Whether a web stop op is still executing or a forwarded stop has not yet reached a terminal state."""
-        if self._stopping_ops:
+        if self.__dict__.get("_stopping_ops"):
             return True
-        stops_sent = getattr(self.runtime, "stops_sent", None)
+        runtime = getattr(self, "runtime", None)
+        stops_sent = getattr(runtime, "stops_sent", None)
         if not stops_sent:
             return False
-        jobs_reg = getattr(self.runtime, "jobs", None)
+        jobs_reg = getattr(runtime, "jobs", None)
         if jobs_reg is None:
             return False
         for raw_id in list(stops_sent):
@@ -2061,7 +2073,7 @@ class WebSync:
         """Briefly wait during Bridge handoff for in-flight or forwarded stops so they are not dropped mid-restart."""
         if self._stop_drained or timeout <= 0:
             return
-        if not self._stopping_ops and not getattr(self.runtime, "stops_sent", None):
+        if not self.__dict__.get("_stopping_ops") and not getattr(getattr(self, "runtime", None), "stops_sent", None):
             return
         self._stop_drained = True
 

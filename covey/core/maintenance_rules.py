@@ -24,7 +24,7 @@ from covey.core.process import open_paths_under
 from covey.core import env as cenv, project_library, project_memory, workspaces
 from covey.core.projects import CANCELLED, DONE, valid_id
 from covey.core.proxy import BATCH_TRANSITIONS
-from covey.core.run_dir import ACKS, DONE as RUN_DONE, EXIT, HANDOFF, INBOX, LOG, REPLIES, REQUESTS, RUNNER, RUNS, WAKE, read_exit, runner_alive, runner_info
+from covey.core.run_dir import ACKS, DONE as RUN_DONE, EXIT, HANDOFF, INBOX, LOG, REPLIES, REQUESTS, RUNNER, RUNS, STOP_WAKE, WAKE, read_exit, runner_alive, runner_info
 from covey.core.stale import STALE_DAYS, stale_records
 from covey.core.state import DAY, read_object
 from covey.core.statuses import NOT_ENDED
@@ -202,7 +202,7 @@ def _run_changed(path):
         return None
     try:
         latest = max(finished, path.stat().st_mtime)
-        for name in (RUNNER, HANDOFF, WAKE, RUN_DONE, EXIT, LOG, 'live-text.txt', 'live-state.json', INBOX, ACKS, REQUESTS, REPLIES):
+        for name in (RUNNER, HANDOFF, WAKE, STOP_WAKE, RUN_DONE, EXIT, LOG, 'live-text.txt', 'live-state.json', INBOX, ACKS, REQUESTS, REPLIES):
             try:
                 latest = max(latest, (path / name).lstat().st_mtime)
             except FileNotFoundError:
