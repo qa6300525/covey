@@ -333,6 +333,7 @@
 | `core/failure.py` | Why a turn did not succeed and what can be done next, in plain words |
 | `core/fast_json.py` | Fast JSON serialization and parsing backed by Rust orjson, falling back to stdlib json when unavailable |
 | `core/file_lock.py` | Explicit host-local lock files |
+| `core/first_output.py` | Pre-first-output silence tracking, anti-false-positive guards and early-warning diagnosis for a running turn |
 | `core/gateways.py` | 模型网关的配置：一个网关是“OpenAI Responses / Anthropic Messages 兼容”的上游，由数据描述，可以有多个。 |
 | `core/groups.py` | The group records: one per group, `<state>/groups/<sha256(chat_id)>.json`, with `chat_id`, `active` … |
 | `core/harness.py` | Harness adapter contracts for the Feishu bridge |
