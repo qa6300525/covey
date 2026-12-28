@@ -29,11 +29,16 @@ def read_checkpoint(path: Path) -> dict:
 
 
 def artifact_paths(record):
-    """The files ``record``'s task registered as its artifacts: the checkpoint's ``artifacts``, its result file and its
-    diff file, each once. What may be published of them is app/artifact_policy.py."""
+    """The files ``record``'s task registered as its artifacts: its 1-minute delivery review page (when generated),
+    the checkpoint's ``artifacts``, its result file and its diff file, each once. What may be published of them is
+    app/artifact_policy.py."""
     cp = read_checkpoint(Path(record["checkpoint_path"])) if record.get("checkpoint_path") else {}
     raw = cp.get("artifacts", [])
-    paths = [p for p in raw if isinstance(p, str)] if isinstance(raw, list) else []
+    paths = []
+    if record.get("delivery_page_path"):
+        paths.append(record["delivery_page_path"])
+    if isinstance(raw, list):
+        paths.extend(p for p in raw if isinstance(p, str))
     if record.get("result_file_path"):
         paths.append(record["result_file_path"])
     if record.get("diff_artifact_path"):

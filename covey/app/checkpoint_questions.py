@@ -196,8 +196,13 @@ class CheckpointQuestions:
                     # The project's lead has it: no card, and not a failure (the task's question_delivery_ok stays true).
                     self.questions.triage.note(ctx, job, record)
                     continue
-                visible = {**record, "display_pending": False}
+                from covey.app import one_min_pages
                 from covey.core import run_dir
+
+                page = one_min_pages.ensure_decision_page(ctx, record)
+                if page:
+                    record = {**record, "decision_page": page}
+                visible = {**record, "display_pending": False}
                 try:
                     with run_dir.inflight_intent(
                         ctx.state_dir, kind="question_card", key=str(record.get("token") or path.stem),
@@ -227,6 +232,10 @@ class CheckpointQuestions:
                             self.questions.display.commit_display(ctx, path, True,
                                                                   **({"card_id": job.progress.card_id} if on_result_card else {}))
                             intent.commit()
+                            if on_result_card and page:
+                                one_min_pages.schedule_decision_page_upload(
+                                    ctx, getattr(self.questions.display, "artifacts", None), self.questions, record
+                                )
                         else:
                             failure = last_failure()
                             ok = False

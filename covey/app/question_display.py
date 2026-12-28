@@ -165,6 +165,8 @@ class QuestionDisplay:
     """A Harness's question cards. Questions methods it uses are called through ``questions`` (the
     facade), so an override on the Questions instance still intercepts them."""
 
+    artifacts = None
+
     def __init__(self, harness, *, runtime, messenger, cards, questions) -> None:
         self.harness = harness
         self.runtime = runtime
@@ -172,6 +174,7 @@ class QuestionDisplay:
         self.voice = harness.voice
         self.cards = cards
         self.questions = questions
+        self.artifacts = None
 
     def commit_display(self, ctx, path, shown, **fields):
         """Record whether the form went out. A question cancelled or answered while it was being
@@ -364,7 +367,12 @@ class QuestionDisplay:
                    if place.row.ask_block and job is not None else None)
         reply_to = "" if place.row.question_copy == placement.TOP else target["reply_to"]
         path = ctx.state_dir / "questions" / (token + ".json")
+        from covey.app import one_min_pages
+
         text = str(output or "").strip()
+        page = one_min_pages.ensure_decision_page(ctx, record, turn_excerpt=text)
+        if page:
+            record["decision_page"] = page
         apart = len(text.encode("utf-8")) > MIRROR_OUTPUT_BYTES
         with question_card_lock(path):
             files, drawn = self.copy_files(ctx, record)
@@ -421,6 +429,10 @@ class QuestionDisplay:
                 self.listed_copy(ctx, latest or current, drawn)
         self.runtime.log(f"main relay state={'sent' if sent else 'uncertain'} outcome=question job=#{record.get('job_id')}"
                          f" kind={target.get('kind')} token={token[:10]} message={(sent[0] if sent else '')[-8:]}")
+        if sent:
+            one_min_pages.schedule_decision_page_upload(
+                ctx, getattr(self, "artifacts", None), getattr(self, "questions", None), latest or current
+            )
         return sent[0] if sent else ""
 
     @staticmethod
@@ -597,6 +609,13 @@ class QuestionDisplay:
 
     # The standalone question card: its address survives task completion and restart.
     def publish(self, ctx, record, *, visible=None):
+        from covey.app import one_min_pages
+
+        page = one_min_pages.ensure_decision_page(ctx, record)
+        if page:
+            record["decision_page"] = page
+            if visible is not None:
+                visible = {**visible, "decision_page": page}
         owner = record.get("steward")
         top = {} if owner else None if record.get("at_top") else self.ask_block_for(ctx, record, self.runtime.log)
         will_be_top = bool(record.get("at_top") or top is not None or not str(getattr(ctx, "reply_to_message_id", "") or ""))
@@ -646,9 +665,14 @@ class QuestionDisplay:
                 else:
                     write_private_text(path, json.dumps(record, ensure_ascii=False))
 
-        return self.messenger.publish_card(ctx, record['chat_id'], 'question-' + record['token'],
+        sent = self.messenger.publish_card(ctx, record['chat_id'], 'question-' + record['token'],
                                            standalone_card(ctx, visible or record), on_sent=remember, voice=self.voice,
                                            about=CardAbout(QUESTION_CARD, where=answer_where(ctx, record)))
+        if sent:
+            one_min_pages.schedule_decision_page_upload(
+                ctx, getattr(self, "artifacts", None), getattr(self, "questions", None), record
+            )
+        return sent
 
     def paint_standalone(self, ctx, record):
         mid = record['question_message_id']

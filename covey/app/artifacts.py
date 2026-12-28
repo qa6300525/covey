@@ -18,7 +18,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from covey.app import answer_cards
+from covey.app import answer_cards, one_min_pages
 from covey.app.artifact_policy import (MAX_ARTIFACT_BYTES, MAX_DRIVE_ARTIFACT_BYTES, artifact_key, artifact_paths,
                                        config_path, drive_paths, resolve_artifact, zip_directory)
 from covey.app.card_actions import action_value
@@ -74,13 +74,27 @@ class Artifacts:
         """A finished turn's 产物 go up to Drive: on the answer card when it shows them (app/answer_cards.py; the
         task card then leaves them out), else on the task card right under its body (a slim card's too, not in
         its folded 详情). A quiet butler turn that sent no task card
-        (core/placement.py Row.quiet, job.progress None) still has its answer card's 产物 uploaded and redrawn."""
-        if not artifact_upload() or job.artifact_controls_attached:
+        (core/placement.py Row.quiet, job.progress None) still has its answer card's 产物 uploaded and redrawn.
+
+        For substantive code or UI turns without explicit artifacts, the same one-shot background.UPLOAD worker
+        also generates the 1-minute delivery review HTML page asynchronously without delaying the main reply."""
+        if job.artifact_controls_attached:
             return
         record = find_job_record(ctx.state_dir, job.message_id)
-        if not record or not drive_paths(record):
-            if record:
-                self.log_skipped(record)
+        if not record:
+            return
+        has_paths = bool(drive_paths(record))
+        can_upload = artifact_upload()
+        if not can_upload:
+            if one_min_pages.may_need_delivery_page(record):
+                job.artifact_controls_attached = True
+                self.in_background(self.publish_delivery_page_only, ctx, job, record)
+            return
+        if not has_paths:
+            self.log_skipped(record)
+            if one_min_pages.may_need_delivery_page(record):
+                job.artifact_controls_attached = True
+                self.in_background(self.publish_delivery_page_only, ctx, job, record)
             return
         if answer_cards.holds_files(ctx.state_dir, record["key"]):
             job.artifact_controls_attached = True
@@ -97,11 +111,31 @@ class Artifacts:
     def in_background(target, *args):
         background.start(background.UPLOAD, target, *args)
 
+    def publish_delivery_page_only(self, ctx, job, record):
+        """Generate (and when Drive upload is enabled, upload and link) the 1-minute delivery review page."""
+        try:
+            page = one_min_pages.prepare_delivery_page(ctx.state_dir, record)
+        except Exception as exc:  # noqa: BLE001 - best effort; never disrupt delivery
+            self.runtime.log(f"delivery review page build failed: {type(exc).__name__}")
+            return
+        if not page:
+            return
+        ledger = None
+        if artifact_upload() and drive_paths(record):
+            ledger = self.upload_artifacts(ctx, record)
+        one_min_pages.publish_review_page_to_answer_cards(ctx, record, self, ledger)
+
     def publish_artifacts(self, ctx, job, record, on_task_card=True):
+        try:
+            one_min_pages.prepare_delivery_page(ctx.state_dir, record)
+        except Exception as exc:  # noqa: BLE001 - existing artifacts still upload
+            self.runtime.log(f"delivery review page build failed: {type(exc).__name__}")
         ledger = self.upload_artifacts(ctx, record)
+        one_min_pages.sync_delivery_page_url(ctx.state_dir, record, ledger)
         if on_task_card:
             self.cards.set_task_element(ctx, job, drive_artifact_panel(drive_paths(record), record, ctx.topic_id, ledger), under=True)
         self.refresh_answer_cards(ctx, record)
+        one_min_pages.publish_review_page_to_answer_cards(ctx, record, self, ledger)
 
     def refresh_answer_cards(self, ctx, record, force=False):
         """The answer cards' 产物 brought up to the upload (app/answer_cards.py refresh), and the top-level copies of

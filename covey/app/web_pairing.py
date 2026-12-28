@@ -396,6 +396,33 @@ def question(row, topic, count, project="", number=0, records=(), rows=(), *, st
     return {**made, **source_fields(row, source_refs(row, topic, records, project=project, state=state), state)}
 
 
+def decision_page_of(row) -> dict | None:
+    """The 1-minute decision background HTML page attached to question ``row``, sanitized for web_sync."""
+    page = row.get("decision_page") if isinstance(row, dict) else None
+    if not isinstance(page, dict):
+        return None
+    raw_path = str(page.get("path") or "").strip()
+    name = str(page.get("name") or (Path(raw_path).name if raw_path else "") or "1分钟决策背景.html")[:200]
+    out = {"name": name, "kind": "decision"}
+    if raw_path:
+        try:
+            lp = Path(raw_path).expanduser().resolve()
+            roots = (Path.home().resolve(), Path("/tmp").resolve(), Path("/private/tmp").resolve())
+            if lp.is_file() and any(lp == root or root in lp.parents for root in roots):
+                out["path"] = str(lp)
+                out["size"] = lp.stat().st_size
+        except OSError:
+            pass
+    link = str(page.get("url") or "").strip()
+    if link.startswith("https://"):
+        out["link"] = link[:2000]
+    if "size" not in out and type(page.get("size")) is int and page["size"] >= 0:
+        out["size"] = page["size"]
+    if page.get("uploading") is True and "link" not in out:
+        out["uploading"] = True
+    return out if ("path" in out or "link" in out or out.get("uploading")) else None
+
+
 def question_body(row, topic, count, project="", number=0, records=(), rows=(), *, state=None):
     """``question`` without its source topics, for a caller that batches source resolution (``web_collect.question_sources``)."""
     status = row.get("status", "pending")
@@ -431,11 +458,13 @@ def question_body(row, topic, count, project="", number=0, records=(), rows=(), 
         review = {"steward": {**row["steward"], **{key: triage.of(row)[key] for key in ("why", "context", "recommend", "if_not")
                                                   if triage.of(row).get(key)}}}
     card_summary = _trim_paragraphs(str(row.get("summary") or ""), QUESTION_SUMMARY_CHARS) if isinstance(row.get("summary"), str) and row["summary"].strip() else ""
+    decision_page = decision_page_of(row)
     return {"topic_key": topic, "turn_key": f"{topic}:{count + 1}" if status == "pending" else "", "questions": shown, **review,
             "state": state_word, "answer": said, "asked_at": moment(row.get("created_at")),
             "answered_at": closed_at if state_word == "answered" else None, "closed_at": closed_at, "closed_by": closed_by,
             "project_key": project, "topic_number": number,
             **({"summary": card_summary} if card_summary else {}),
+            **({"decision_page": decision_page} if decision_page else {}),
             **lesser(row, state_word, closed_by)}
 
 

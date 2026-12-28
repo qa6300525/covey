@@ -403,6 +403,24 @@ def criteria_element(rows):
 REVIEW_ID = "answer_review"
 REVIEW_KIND = "bridge_review_open"  # app/review.py KIND.
 REVIEW_LABEL = "独立复核"
+REVIEW_PAGE_ID = "answer_review_page"
+
+
+def review_page_element(page):
+    """Compact link row for a turn's 1-minute delivery review HTML page (REVIEW_PAGE_ID); None without one."""
+    if not isinstance(page, dict) or not (page.get("path") or page.get("url") or page.get("web_url")):
+        return None
+    url = str(page.get("url") or "").strip()
+    web_url = str(page.get("web_url") or "").strip()
+    if url.startswith("https://"):
+        text = f"[打开 1 分钟交付核对页]({url})"
+        if web_url.startswith(("https://", "http://")):
+            text += f" · [网页工作台预览]({web_url})"
+    elif web_url.startswith(("https://", "http://")):
+        text = f"[在网页工作台打开 1 分钟交付核对页]({web_url})"
+    else:
+        text = grey("已生成 1 分钟交付核对页（可在网页工作台预览）")
+    return {**labelled("核对页", text), "element_id": REVIEW_PAGE_ID}
 
 
 def review_element(topic_id, job_id):

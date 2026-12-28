@@ -16,6 +16,7 @@ import {
   type SettingsResponse,
   type TidyResponse,
   artifactsOf,
+  oneMinPageOf,
   type LibraryItem,
   type MemoryItem,
   type OutboxRequest,
@@ -382,6 +383,8 @@ function v34Turn(d: Record<string, unknown>): Partial<TurnView> {
   if (criteria) out.criteria = criteria;
   const delivery = deliveryOf(d.delivery);
   if (delivery) out.delivery = delivery;
+  const reviewPage = oneMinPageOf(d.review_page);
+  if (reviewPage) out.review_page = reviewPage;
   return out;
 }
 
@@ -517,6 +520,7 @@ export class WorkbenchQueryService {
     const d: Record<string, unknown> = obj(q.data);
     const steward = stewardOf(d.steward);
     const summary = questionSummaryOf(d.summary);
+    const decisionPage = oneMinPageOf(d.decision_page);
     const sourceTopics = questionSourcesOf(d.source_topics);
     const sourceTopicKey =
       typeof d.source_topic_key === 'string' && d.source_topic_key.trim()
@@ -543,6 +547,7 @@ export class WorkbenchQueryService {
       answer: d.answer ?? null,
       ...(steward ? { steward } : {}),
       ...(summary ? { summary } : {}),
+      ...(decisionPage ? { decision_page: decisionPage } : {}),
       ...(sourceTopicKey ? { source_topic_key: sourceTopicKey } : {}),
       ...(sourceTopics ? { source_topics: sourceTopics } : {}),
       ...(sourceTopics && omittedRaw > 0 ? { source_topics_omitted: omittedRaw } : {}),

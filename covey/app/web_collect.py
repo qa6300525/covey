@@ -1507,6 +1507,9 @@ class Collector:
                 files = self.artifacts(state, job)
                 if files:
                     turn["artifacts"] = files
+                review_page = web_turns.review_page_of(state, job, self.now)
+                if review_page:
+                    turn["review_page"] = review_page
             if job is not None:
                 extra = self.ended_extras(state, job) if seq > total - EXTRA_TURNS else self.ended_figures(state, job)
                 if "steps" in extra and steps_expired(turn, self.now):
