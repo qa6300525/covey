@@ -202,13 +202,27 @@ def _answering_active(row, now) -> bool:
     return bool(answering and now - answering < triage.ANSWERING)
 
 
-def _escalate_detail(env, record, why, *, by="lead", context="", recommend="", if_not="", evidence="", project="", skip_answering=False) -> tuple[bool, bool]:
+def _escalate_detail(
+    env, record, why, *, by="lead", context="", background="", recommend="", if_not="", cost="", evidence="",
+    project="", skip_answering=False,
+) -> tuple[bool, bool]:
     """Internal helper for ``escalate`` returning ``(moved_now, card_sent)``.
     Checks triage state, optional ``project``, and optional active ``answering`` claim under the question lock so a
     concurrent lead claim is never overwritten."""
     state = Path(env.state_dir)
     path = question_path(state, record["token"])
-    extra = {k: cut(v, 120) for k, v in (("context", context), ("recommend", recommend), ("if_not", if_not), ("evidence", evidence)) if v}
+    extra = {
+        k: cut(v, limit)
+        for k, v, limit in (
+            ("context", context, 2000),
+            ("background", background, 2000),
+            ("evidence", evidence, 2000),
+            ("recommend", recommend, 400),
+            ("if_not", if_not, 1000),
+            ("cost", cost, 1000),
+        )
+        if v
+    }
 
     def change(row):
         if not triage.held(row):
@@ -218,7 +232,7 @@ def _escalate_detail(env, record, why, *, by="lead", context="", recommend="", i
         now = time.time()
         if skip_answering and _answering_active(row, now):
             return None
-        return {**triage.moved(row, triage.ESCALATED, why=cut(why, 120), by=by, at=now, **extra), "display_pending": True}
+        return {**triage.moved(row, triage.ESCALATED, why=cut(why, 400), by=by, at=now, **extra), "display_pending": True}
 
     moved = update_question(path, change)
     if moved is None:
@@ -247,14 +261,20 @@ def _escalate_detail(env, record, why, *, by="lead", context="", recommend="", i
     return True, ok
 
 
-def escalate(env, record, why, *, by="lead", context="", recommend="", if_not="", evidence="", project="", skip_answering=False) -> bool:
+def escalate(
+    env, record, why, *, by="lead", context="", background="", recommend="", if_not="", cost="", evidence="",
+    project="", skip_answering=False,
+) -> bool:
     """The held question sent on to the owner: its triage moves to ``escalated`` (with ``why``, which its card says), and the card
     goes out through the door the question would have used. True when the card was sent; a card that could not go is made good by
     the topic's 重新投递 (the task's record says its question was not delivered). A question no longer held changes nothing (False).
-    ``context`` (a line of background), ``recommend`` (the option the lead recommends) and ``if_not`` (what not taking it costs) go
-    into the triage record when given and on the card (cards/question_cards.py ``lead_notes``)."""
-    _, ok = _escalate_detail(env, record, why, by=by, context=context, recommend=recommend, if_not=if_not,
-                             evidence=evidence, project=project, skip_answering=skip_answering)
+    ``context`` (background), ``recommend`` (the option the lead recommends), ``if_not`` (what not taking it costs), and optional
+    ``evidence``/``background``/``cost`` go into the triage record in full for the 1-minute decision page and compactly on the card
+    (cards/question_cards.py ``lead_notes``)."""
+    _, ok = _escalate_detail(
+        env, record, why, by=by, context=context, background=background, recommend=recommend,
+        if_not=if_not, cost=cost, evidence=evidence, project=project, skip_answering=skip_answering,
+    )
     return ok
 
 

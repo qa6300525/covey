@@ -1676,6 +1676,141 @@ class BounceEndToEndTest(HeldFixture):
         self.assertIn("给出实测命令输出", followup.prompt_text)
         self.assertEqual(projects.read_record(self.state, PID)["triage"][-1]["kind"], "bounced")
 
+    def test_escalate_long_context_evidence_if_not_keeps_card_compact_and_feeds_full_decision_page(self):
+        from covey.app import one_min_pages, project_tools
+        from covey.cards import question_cards
+        from covey.core import one_min_page
+
+        self.app.runtime.jobs.unregister(self.job)
+        self.assertTrue(self.deliver())
+        self.assertEqual(triage.state(read_object(self.path)), triage.HELD)
+        long_context = "完整背景说明：" + ("对比两套缓存方案在并发写入、崩溃恢复与磁盘占用上的真实表现差异。" * 6)
+        long_evidence = "负责人已查实测证据：" + ("压测 10 万条记录写入耗时 1.4s，单进程内存峰值 68MB，回放 0 差异。" * 5)
+        long_if_not = "不采纳推荐项的真实代价：" + ("继续走旧路径每次重启都要全量重算索引，线上冷启动延迟增加 40 秒以上。" * 4)
+        self.assertGreater(len(long_context), 150)
+        self.assertGreater(len(long_evidence), 150)
+        self.assertGreater(len(long_if_not), 140)
+
+        env = SimpleNamespace(
+            state_dir=self.state,
+            runtime=self.app.runtime,
+            topics=SimpleNamespace(target=lambda *a: (self.app, self.ctx_topic, None)),
+        )
+        req = SimpleNamespace(
+            id="esc-long-1",
+            job_key="lead-1",
+            args={
+                "thread": self.job.topic_id,
+                "why": "涉及线上存储格式切换，需主人拍板",
+                "context": long_context,
+                "evidence": long_evidence,
+                "recommend": "甲",
+                "if_not": long_if_not,
+            },
+        )
+        with mock.patch.dict(os.environ, {"COVEY_PROJECT_TRIAGE": "1"}, clear=False):
+            with mock.patch.object(project_tools, "lead", return_value=(PID, projects.read_record(self.state, PID))):
+                with mock.patch.object(project_tools, "held_topic", return_value=(self.app, self.ctx_topic, "oc_chat")):
+                    with mock.patch.object(project_tools, "acted"):
+                        with mock.patch.object(flow, "show", return_value=True):
+                            res = project_tools.project_escalate(env, req)
+        self.assertTrue(res["ok"], res)
+
+        saved = read_object(self.path)
+        tri = triage.of(saved)
+        # 1. 落盘不被 120 字截断，保留完整背景、证据与代价
+        self.assertEqual(tri["context"], long_context)
+        self.assertEqual(tri["evidence"], long_evidence)
+        self.assertEqual(tri["if_not"], long_if_not)
+
+        # 2. 飞书卡片 lead_notes 展示层继续按 120 字压缩，保持清爽
+        notes = question_cards.lead_notes(saved)
+        rendered_card_lines = [str(elem["content"]) for elem in notes if isinstance(elem, dict) and "content" in elem]
+        ctx_lines = [ln for ln in rendered_card_lines if "背景：" in ln]
+        self.assertEqual(len(ctx_lines), 1)
+        ctx_plain = ctx_lines[0].replace("<font color='grey'>", "").replace("</font>", "")
+        self.assertLessEqual(len(ctx_plain), question_cards.CONTEXT_CHARS + len("背景：") + 1)
+        self.assertNotIn(long_context, ctx_plain)
+        rec_lines = [ln for ln in rendered_card_lines if "不选它的代价：" in ln]
+        self.assertEqual(len(rec_lines), 1)
+        cost_part = rec_lines[0].split("不选它的代价：", 1)[1]
+        self.assertLessEqual(len(cost_part), question_cards.CONTEXT_CHARS + 1)
+        self.assertNotIn(long_if_not, cost_part)
+
+        # 3. 1 分钟决策背景页保留完整背景、负责人已查证据与代价，且修改 evidence 会触发 digest 刷新
+        page = one_min_pages.ensure_decision_page(self.ctx_topic, saved)
+        self.assertIsNotNone(page)
+        html_text = Path(page["path"]).read_text(encoding="utf-8")
+        self.assertIn(long_context, html_text)
+        self.assertIn("负责人已查证据", html_text)
+        self.assertIn(long_evidence, html_text)
+        self.assertIn(long_if_not, html_text)
+
+        updated_rec = {**saved, "triage": {**tri, "evidence": long_evidence + " 补充复跑通过。"}}
+        self.assertNotEqual(
+            one_min_page.decision_page_digest(saved),
+            one_min_page.decision_page_digest(updated_rec),
+        )
+
+    def test_bounce_and_reversible_answer_never_trigger_decision_page_or_leak_to_owner_waiting(self):
+        from covey.core import board_read
+
+        # 1. project_bounce 打回：不生成决策背景页、不发主人卡片、不泄露进主人「等你」
+        self.app.runtime.jobs.unregister(self.job)
+        self.assertTrue(self.deliver())
+        env = SimpleNamespace(
+            state_dir=self.state,
+            runtime=self.app.runtime,
+            topics=SimpleNamespace(target=lambda *a: (self.app, self.ctx_topic, None)),
+        )
+        done_bounce = flow.bounce(
+            env, self.app, self.ctx_topic, "oc_chat", projects.read_record(self.state, PID),
+            "缺少复现日志，先自查", "lead-bounce-no-page", require="附上报错栈",
+        )
+        self.assertEqual(done_bounce["status"], "answered")
+        rec_bounced = read_object(self.path)
+        self.assertEqual(triage.state(rec_bounced), triage.BOUNCED)
+        self.assertNotIn("decision_page", rec_bounced)
+        self.assertFalse((self.state / "one-min-pages").exists())
+        self.app.questions.publish_question_card.assert_not_called()
+        self.assertEqual(board_read.pending_questions(self.state, "oc_chat"), [])
+
+        # 2. mode="reversible" 代答：不生成决策背景页、不发主人卡片、不泄露进主人「等你」
+        tok2 = "bbbb2222cccc3333"
+        qpath2 = self.state / "questions" / f"{tok2}.json"
+        rec2 = {
+            **self.record,
+            "token": tok2,
+            "status": "pending",
+            "display_pending": True,
+            "body_delivery_confirmed": True,
+            "questions": [{
+                "id": "naming",
+                "header": "命名细节",
+                "question": "临时辅助变量用 snake_case 还是 camelCase？",
+                "options": [{"label": "snake_case（推荐）"}, {"label": "camelCase"}],
+            }],
+        }
+        rec2.pop("triage", None)
+        rec2.pop("decision_page", None)
+        write_json(qpath2, rec2, ensure_ascii=False)
+        flow.Triage(runtime=self.app.runtime, cards=mock.Mock())._route(
+            SimpleNamespace(state_dir=self.state), read_object(qpath2),
+        )
+        self.assertEqual(triage.state(read_object(qpath2)), triage.HELD)
+        done_rev = flow.answer(
+            env, self.app, self.ctx_topic, "oc_chat", projects.read_record(self.state, PID),
+            {"naming": "snake_case（推荐）"}, "lead-rev-no-page",
+            mode=triage.MODE_REVERSIBLE, reason="纯内部命名细节，可随时一键重命名",
+        )
+        self.assertEqual(done_rev["status"], "answered")
+        saved2 = read_object(qpath2)
+        self.assertEqual(triage.state(saved2), triage.ANSWERED)
+        self.assertNotIn("decision_page", saved2)
+        self.assertFalse((self.state / "one-min-pages").exists())
+        self.app.questions.publish_question_card.assert_not_called()
+        self.assertEqual(board_read.pending_questions(self.state, "oc_chat"), [])
+
 
 if __name__ == "__main__":
     unittest.main()

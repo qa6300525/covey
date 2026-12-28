@@ -452,13 +452,15 @@ def lead_notes(record):
     wrote them, a line of background in grey and its recommendation with what not taking it costs. Only the why without them."""
     found = triage.of(record)
     name = record.get("steward", {}).get("name", "负责人")
-    elements = [{"tag": "markdown", "content": f"{name}转给你的理由：{literal(found['why'])}"}]
-    if found.get("context"):
-        elements.append(note("背景：" + literal(compact_text(found["context"], CONTEXT_CHARS))))
+    elements = [{"tag": "markdown", "content": f"{name}转给你的理由：{literal(compact_text(found['why'], CONTEXT_CHARS))}"}]
+    ctx_note = found.get("context") or found.get("background")
+    if ctx_note:
+        elements.append(note("背景：" + literal(compact_text(ctx_note, CONTEXT_CHARS))))
     if found.get("recommend"):
         line = f"**{name}推荐：{literal(compact_text(found['recommend'], 100))}**"
-        if found.get("if_not"):
-            line += f"\n不选它的代价：{literal(compact_text(found['if_not'], CONTEXT_CHARS))}"
+        if_not_note = found.get("if_not") or found.get("cost")
+        if if_not_note:
+            line += f"\n不选它的代价：{literal(compact_text(if_not_note, CONTEXT_CHARS))}"
         elements.append({"tag": "markdown", "content": line})
     return elements
 

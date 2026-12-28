@@ -1443,18 +1443,27 @@ def project_escalate(env, request):
     reviewing = "coordinating" in record
     if not reviewing and not triage.enabled():
         return reply(False, TRIAGE_OFF)
-    why = text_of(request.args, "why", limit=120)
-    # Optional, for the card the owner reads on a phone (cards/question_cards.py ``lead_notes``); absent: the card as before.
+    why = text_of(request.args, "why", limit=400)
+    # Persisted in full for the 1-minute decision page; cards/question_cards.py ``lead_notes`` compresses card display to 120 chars.
     extra = {key: " ".join(str(request.args.get(key) or "").split())[:limit]
-             for key, limit in (("context", 120), ("recommend", 100), ("if_not", 120))}
+             for key, limit in (("context", 2000), ("recommend", 400), ("if_not", 1000))}
     if not reviewing:
         # Backward-compatible aliases for structured decision-context fields (background/evidence/cost).
-        if not extra["context"] and request.args.get("background"):
-            extra["context"] = " ".join(str(request.args.get("background") or "").split())[:120]
-        if not extra["if_not"] and request.args.get("cost"):
-            extra["if_not"] = " ".join(str(request.args.get("cost") or "").split())[:120]
-        if request.args.get("evidence"):
-            extra["evidence"] = " ".join(str(request.args.get("evidence") or "").split())[:120]
+        bg = " ".join(str(request.args.get("background") or "").split())[:2000]
+        if bg:
+            if not extra["context"]:
+                extra["context"] = bg
+            elif bg != extra["context"]:
+                extra["background"] = bg
+        cost = " ".join(str(request.args.get("cost") or "").split())[:1000]
+        if cost:
+            if not extra["if_not"]:
+                extra["if_not"] = cost
+            elif cost != extra["if_not"]:
+                extra["cost"] = cost
+        ev = " ".join(str(request.args.get("evidence") or "").split())[:2000]
+        if ev:
+            extra["evidence"] = ev
     extra = {key: value for key, value in extra.items() if value}
     if reviewing:
         try:

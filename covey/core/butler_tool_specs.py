@@ -447,7 +447,7 @@ TRIAGE_TOOLS = (
      "description": f"转给主人：红线（{ASK_SHORT}、改凭据、亲定、核心目标/习惯或高代价取舍）必转；尽量附背景、推荐选项原文和不选代价。3 分钟未处理自动转。",
      "input_schema": {"type": "object", "required": ["thread", "why"], "properties": {
          "thread": THREAD, "why": {"type": "string", "description": "转主人理由"},
-         "context": {"type": "string", "description": "可选：背景（≤120字）"},
+         "context": {"type": "string", "description": "可选：背景"},
          "recommend": {"type": "string", "description": "可选：推荐选项原文"},
          "if_not": {"type": "string", "description": "可选：不选推荐代价"},
          "background": {"type": "string", "description": "兼容 context"},

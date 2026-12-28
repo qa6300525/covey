@@ -302,7 +302,10 @@ def decision_page_digest(record: dict, *, topic_label: str = "", topic_title: st
         "summary": record.get("summary"),
         "questions": record.get("questions"),
         "blocking": record.get("blocking"),
-        "triage": {k: found.get(k) for k in ("state", "by", "why", "context", "recommend", "if_not")},
+        "triage": {
+            k: found.get(k)
+            for k in ("state", "by", "why", "context", "background", "evidence", "recommend", "if_not", "cost")
+        },
         "steward": record.get("steward"),
         "topic_label": topic_label,
         "topic_title": topic_title,
@@ -338,10 +341,13 @@ def build_decision_brief(record: dict, *, topic_label: str = "", topic_title: st
         headline_title = f"{headline_title}（共 {len(questions)} 项决策）"
 
     summary_text = _clean_text(record.get("summary"), 2000)
-    triage_context = _clean_text(tri.get("context"), 2000)
+    triage_context = _clean_text(tri.get("context") or tri.get("background"), 2000)
+    triage_background = _clean_text(tri.get("background"), 2000)
+    triage_evidence = _clean_text(tri.get("evidence"), 2000)
     triage_why = _clean_text(tri.get("why"), 1000)
     triage_recommend = _clean_text(tri.get("recommend"), 400)
-    triage_if_not = _clean_text(tri.get("if_not"), 1000)
+    triage_if_not = _clean_text(tri.get("if_not") or tri.get("cost"), 1000)
+    triage_cost = _clean_text(tri.get("cost"), 1000)
 
     question_blocks = []
     recommendations = []
@@ -425,8 +431,11 @@ def build_decision_brief(record: dict, *, topic_label: str = "", topic_title: st
         "summary": summary_text,
         "triage_why": triage_why,
         "triage_context": triage_context,
+        "triage_background": triage_background,
+        "triage_evidence": triage_evidence,
         "triage_recommend": triage_recommend,
         "triage_if_not": triage_if_not,
+        "triage_cost": triage_cost,
         "source_topics": sources_out,
         "turn_excerpt": _clean_text(turn_excerpt, MAX_TURN_EXCERPT_CHARS),
         "questions": question_blocks,
@@ -453,6 +462,10 @@ def render_decision_page(brief: dict) -> str:
         s1_parts.append('<div class="sub-card"><div class="sub-title">整体背景</div>' + render_text_blocks(brief["summary"]) + "</div>")
     if brief.get("triage_context"):
         s1_parts.append('<div class="sub-card"><div class="sub-title">转交补充背景</div>' + render_text_blocks(brief["triage_context"]) + "</div>")
+    if brief.get("triage_background") and brief["triage_background"] != brief.get("triage_context"):
+        s1_parts.append('<div class="sub-card"><div class="sub-title">转交前因背景</div>' + render_text_blocks(brief["triage_background"]) + "</div>")
+    if brief.get("triage_evidence"):
+        s1_parts.append('<div class="sub-card"><div class="sub-title">负责人已查证据</div>' + render_text_blocks(brief["triage_evidence"]) + "</div>")
     if brief.get("source_topics"):
         chips = "".join(
             f'<span class="pill">{esc(s["label"] + (" · " + s["title"] if s.get("title") else ""))}</span>'
@@ -524,6 +537,10 @@ def render_decision_page(brief: dict) -> str:
     if brief.get("triage_if_not"):
         s3_parts.append(
             '<div class="cost-box"><strong>不采纳转交建议的代价：</strong>' + esc(brief["triage_if_not"]) + "</div>"
+        )
+    if brief.get("triage_cost") and brief["triage_cost"] != brief.get("triage_if_not"):
+        s3_parts.append(
+            '<div class="cost-box"><strong>补充风险与代价：</strong>' + esc(brief["triage_cost"]) + "</div>"
         )
 
     # Section 4: 推荐选项与理由

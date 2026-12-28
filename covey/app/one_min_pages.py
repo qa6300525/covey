@@ -175,11 +175,40 @@ def upload_decision_page(ctx, artifacts, questions, token: str) -> str:
             return ""
         if str(page.get("url") or "").startswith("https://"):
             return str(page["url"])
-        source = Path(str(page.get("path") or ""))
-        if not source.is_file():
-            return ""
         digest = str(page.get("digest") or "")
         revision_before = record.get("revision")
+
+        def _clear_uploading() -> None:
+            should_repaint = False
+
+            def clear_flag(current):
+                nonlocal should_repaint
+                cur_page = current.get("decision_page")
+                if not isinstance(cur_page, dict) or cur_page.get("digest") != digest:
+                    return current
+                if str(cur_page.get("url") or "").startswith("https://") or not cur_page.get("uploading"):
+                    return current
+                should_repaint = (
+                    current.get("status") == "pending"
+                    and current.get("revision") == revision_before
+                    and not current.get("display_pending")
+                )
+                return {**current, "decision_page": {**cur_page, "uploading": False}}
+
+            try:
+                updated = update_question(qpath, clear_flag)
+            except (OSError, ValueError):
+                return
+            if questions is not None and isinstance(updated, dict) and should_repaint:
+                try:
+                    questions.paint_question_state(ctx, updated)
+                except Exception as exc:  # noqa: BLE001 - local/web preview still works
+                    artifacts.runtime.log(f"decision page card repaint failed token={token[:8]}: {type(exc).__name__}")
+
+        source = Path(str(page.get("path") or ""))
+        if not source.is_file():
+            _clear_uploading()
+            return ""
         name = str(page.get("name") or source.name)
         try:
             with private_folder(ctx.state_dir, "one-min-upload") as stage:
@@ -192,8 +221,10 @@ def upload_decision_page(ctx, artifacts, questions, token: str) -> str:
             url = str(data.get("url") or drive_link("file", data["file_token"], *artifacts.space_links(ctx)) or "")
         except Exception as exc:  # noqa: BLE001 - best-effort async upload; local/web preview still works
             artifacts.runtime.log(f"decision page upload failed token={token[:8]}: {type(exc).__name__}")
+            _clear_uploading()
             return ""
         if not url.startswith("https://"):
+            _clear_uploading()
             return ""
 
         should_repaint = False

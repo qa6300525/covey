@@ -438,6 +438,72 @@ class AppAndWebIntegrationTests(unittest.TestCase):
             arts = web_turns.artifacts_of(state, record)
             self.assertTrue(any(a.get("path") == str(out_file.resolve()) for a in arts))
 
+    def test_upload_decision_page_clears_uploading_on_exception_and_invalid_url(self):
+        with tempfile.TemporaryDirectory(prefix="covey-one-min-fail-", dir="/tmp") as tmp:
+            state = Path(tmp)
+            ctx = SimpleNamespace(state_dir=state, profile="test", topic_id="topic_fail")
+            fake_artifacts = SimpleNamespace(
+                runtime=SimpleNamespace(log=lambda msg: None),
+                in_day_folder=lambda _ctx, put: put("fld_day_1"),
+                space_links=lambda _ctx: ["https://tenant.feishu.cn/drive/folder/fld_root"],
+            )
+
+            def _make_record(token: str) -> tuple[Path, dict]:
+                qpath = state / "questions" / f"{token}.json"
+                rec = {
+                    "token": token,
+                    "topic_id": "topic_fail",
+                    "chat_id": "oc_fail",
+                    "job_id": 11,
+                    "status": "pending",
+                    "revision": 1,
+                    "blocking": True,
+                    "origin": "project_ask",
+                    "summary": "上传失败清理测试",
+                    "questions": [{
+                        "id": "q1",
+                        "header": "测试",
+                        "question": "确认上传失败后不会卡在上传中？",
+                        "options": [{"label": "确认（推荐）"}, {"label": "取消"}],
+                    }],
+                }
+                write_private_text(qpath, json.dumps(rec, ensure_ascii=False))
+                return qpath, rec
+
+            with mock.patch.dict(os.environ, {"COVEY_ARTIFACT_UPLOAD": "1"}, clear=False):
+                # 1. drive_upload 抛异常 -> uploading 置为 False，保留本地路径与 web 预览
+                qpath1, rec1 = _make_record("fail0001aaaa1111")
+                page1 = one_min_pages.ensure_decision_page(ctx, rec1)
+                self.assertTrue(page1["uploading"])
+                painted1 = []
+                fake_q1 = SimpleNamespace(paint_question_state=lambda _ctx, rec: painted1.append(rec))
+                with mock.patch("covey.app.one_min_pages.drive_upload", side_effect=RuntimeError("drive boom")):
+                    url1 = one_min_pages.upload_decision_page(ctx, fake_artifacts, fake_q1, "fail0001aaaa1111")
+                self.assertEqual(url1, "")
+                saved1 = json.loads(qpath1.read_text(encoding="utf-8"))
+                self.assertFalse(saved1["decision_page"]["uploading"])
+                self.assertEqual(saved1["decision_page"]["url"], "")
+                self.assertTrue(Path(saved1["decision_page"]["path"]).is_file())
+                self.assertEqual(len(painted1), 1)
+
+                # 2. drive_upload 返回无效非 https 链接 -> uploading 同样置为 False
+                qpath2, rec2 = _make_record("fail0002bbbb2222")
+                page2 = one_min_pages.ensure_decision_page(ctx, rec2)
+                self.assertTrue(page2["uploading"])
+                painted2 = []
+                fake_q2 = SimpleNamespace(paint_question_state=lambda _ctx, rec: painted2.append(rec))
+                with mock.patch(
+                    "covey.app.one_min_pages.drive_upload",
+                    return_value={"file_token": "tok_bad", "url": "http://insecure.example/x"},
+                ):
+                    url2 = one_min_pages.upload_decision_page(ctx, fake_artifacts, fake_q2, "fail0002bbbb2222")
+                self.assertEqual(url2, "")
+                saved2 = json.loads(qpath2.read_text(encoding="utf-8"))
+                self.assertFalse(saved2["decision_page"]["uploading"])
+                self.assertEqual(saved2["decision_page"]["url"], "")
+                self.assertTrue(Path(saved2["decision_page"]["path"]).is_file())
+                self.assertEqual(len(painted2), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
