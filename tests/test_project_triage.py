@@ -2999,6 +2999,174 @@ class T603Round2LineABlockersTest(HeldFixture):
         self.assertIn("你提了反馈", qc.settled_title(owner_feedback))
         self.assertIn("你的反馈：", qc.settled_summary(owner_feedback))
 
+    def test_r4_p0_primary_goal_and_postpositive_scope_reduction_across_three_paths(self):
+        """T603 R4 P0: 主要目标/本期目标及目标后置缩减句型在凭依据/可逆/幕僚长三路均拒答且 0 入队；技术路径与否定说明照常放行。"""
+        self.app.runtime.jobs.unregister(self.job)
+        entry, _ = project_memory.add(
+            self.state, PID, "实现细节默认选新版", "rule", "owner",
+            origin={"message_id": "om_r4_p0", "topic": self.job.topic_id},
+        )
+        sid = "stwd00005555"
+        srec = projects.new_record(chat_id="oc_chat", project_id=sid, name="子房")
+        srec["coordinating"] = {PID: ""}
+        projects.create(self.state, srec)
+
+        cases = [
+            ("r4_primary_goal_period",
+             [{"id": "0", "header": "范围",
+               "question": "本期的主要目标从双端覆盖缩减为只支持网页吗？",
+               "options": [{"label": "新版"}, {"label": "旧版"}]}], True),
+            ("r4_primary_goal_project",
+             [{"id": "0", "header": "范围",
+               "question": "本专项的主要目标从双端覆盖缩减为只支持网页吗？",
+               "options": [{"label": "新版"}, {"label": "旧版"}]}], True),
+            ("r4_primary_goal_in_background",
+             [{"id": "0", "header": "版本",
+               "question": "选哪个版本？",
+               "background": "本期的主要目标从双端覆盖缩减为只支持网页。新版只覆盖网页，旧版继续覆盖双端。",
+               "options": [{"label": "新版"}, {"label": "旧版"}]}], True),
+            ("r4_postpositive_bare_goal_reduce",
+             [{"id": "0", "header": "范围",
+               "question": "目标从双端覆盖缩减为只支持网页吗？",
+               "options": [{"label": "新版"}, {"label": "旧版"}]}], True),
+            ("r4_tech_target_path_postpositive",
+             [{"id": "0", "header": "路径",
+               "question": "本地输出的目标路径改为 dist 吗？",
+               "options": [{"label": "新版"}, {"label": "旧版"}]}], False),
+            ("r4_disclaimer_primary_goal",
+             [{"id": "0", "header": "命名",
+               "question": "只改局部命名，不改变本期主要目标，选新版还是旧版？",
+               "options": [{"label": "新版"}, {"label": "旧版"}]}], False),
+            ("r4_tech_target_path_plain",
+             [{"id": "0", "header": "路径",
+               "question": "调整本地输出的目标路径，放 build 还是 dist？",
+               "options": [{"label": "build"}, {"label": "dist"}]}], False),
+        ]
+        for idx, (name, qs, expect_refuse) in enumerate(cases):
+            choice = qs[0]["options"][0]["label"]
+            for mode_idx, path_kind in enumerate(("evidence", "reversible", "steward")):
+                tok = f"c4{idx:02x}{mode_idx:x}" + "d" * 11
+                if path_kind == "steward":
+                    steward_meta = {"id": sid, "name": "子房", "project_key": PID, "project_name": "原专项", "lead": False, "risk": ""}
+                    qpath = self._make_held(tok, qs, steward=steward_meta, project_id=sid)
+                    proj_arg = projects.read_record(self.state, sid)
+                    kwargs = {"token": tok, "evidence": [entry["id"]]}
+                else:
+                    qpath = self._make_held(tok, qs)
+                    proj_arg = projects.read_record(self.state, PID)
+                    kwargs = ({"evidence": [entry["id"]]} if path_kind == "evidence"
+                              else {"mode": triage.MODE_REVERSIBLE, "reason": "局部细节可撤回"})
+                if expect_refuse:
+                    with self.assertRaises(ValueError, msg=f"{name}/{path_kind} 必须拒答"):
+                        flow.answer(self.env, self.app, self.ctx_topic, "oc_chat", proj_arg,
+                                    {"0": choice}, f"ev-{tok[:6]}", **kwargs)
+                    self.assertEqual(triage.state(read_object(qpath)), triage.HELD)
+                    self.assertTrue(self.app.runtime.jobs.queue.empty())
+                    qpath.unlink(missing_ok=True)
+                else:
+                    res = flow.answer(self.env, self.app, self.ctx_topic, "oc_chat", proj_arg,
+                                      {"0": choice}, f"ev-{tok[:6]}", **kwargs)
+                    self.assertEqual(res["status"], "answered", f"{name}/{path_kind} 不应误拦")
+                    self.app.runtime.jobs.queue.get_nowait()
+
+        # 主要目标题仍支持负责人打回与补背景转给主人
+        goal_q = [{"id": "0", "header": "范围", "question": "本期的主要目标从双端覆盖缩减为只支持网页吗？",
+                   "options": [{"label": "新版"}, {"label": "旧版"}]}]
+        self._make_held("c5" * 8, goal_q)
+        bounced = flow.bounce(self.env, self.app, self.ctx_topic, "oc_chat",
+                              projects.read_record(self.state, PID), "先补齐影响范围后再问主人", "lead-bounce-r4")
+        self.assertEqual(bounced["status"], "answered")
+        self.app.runtime.jobs.queue.get_nowait()
+
+        p_esc = self._make_held("c6" * 8, goal_q)
+        with mock.patch.object(self.app.questions, "paint_later", return_value=True):
+            flow.escalate(self.env, read_object(p_esc), "需主人亲定是否缩减目标范围",
+                          background="涉及本期交付目标调整")
+        esc_rec = read_object(p_esc)
+        self.assertEqual(triage.state(esc_rec), triage.ESCALATED)
+        self.assertEqual(triage.of(esc_rec).get("background"), "涉及本期交付目标调整")
+
+    def test_r4_p1_3_same_op_id_waits_for_delivery_confirmation_and_ledger_eviction(self):
+        """T603 R4 P1-3: 网页同 op_id 在 submitting/answered + awaiting_ack 期间绝不误报同答成功，保持幂等且提示等待确认。"""
+        from covey.app.web_ops import Ops
+        from covey.core import web_sync as core_web_sync
+        from covey.core.store import update_question
+
+        qs = [{"id": "0", "header": "方案", "question": "选新版还是旧版？",
+               "options": [{"label": "新版"}, {"label": "旧版"}]}]
+        op_id = "op_same_r4_01"
+        tok = "d4" * 8
+        qpath = self.state / "questions" / f"{tok}.json"
+        qpath.parent.mkdir(parents=True, exist_ok=True)
+        base = {
+            "schema_version": 1, "revision": 1, "token": tok,
+            "topic_id": self.job.topic_id, "chat_id": "oc_chat", "job_id": 20,
+            "questions": qs, "status": "submitting", "delivery_state": "awaiting_ack",
+            "native_live_question": True, "request_id": "req-r4-op",
+            "answers": {"0": {"answers": ["新版"]}},
+            "answer_event": core_web_sync.PREFIX + op_id,
+            "answered_at": time.time(),
+        }
+        qpath.write_text(json.dumps(base, ensure_ascii=False))
+        payload = {"token": tok, "answers": {"0": "新版"}}
+        row = {"op_id": op_id, "kind": "answer", "topic_key": self.job.topic_id, "payload": payload}
+        ops = Ops(self.env, self.app.runtime)
+
+        # 1. submitting + awaiting_ack：同 op_id 重入（模拟账本压缩未命中）不重发，返回等待确认提示而非“同答成功”
+        with mock.patch.object(self.app.questions, "submit_answer") as mocked_submit:
+            msg_sub = ops.answer(self.state, "oc_chat", row, payload)
+        self.assertEqual(mocked_submit.call_count, 0)
+        self.assertIn("等待原任务确认", msg_sub)
+        self.assertIn("没有重复发送", msg_sub)
+        self.assertNotIn("已经答过同样的答案", msg_sub)
+
+        # 2. answered + awaiting_ack：同 op_id 重入同样不得误报“同答成功”
+        update_question(qpath, lambda r: {**r, "status": "answered", "delivery_state": "awaiting_ack"})
+        with mock.patch.object(self.app.questions, "submit_answer") as mocked_submit:
+            msg_wait = ops.answer(self.state, "oc_chat", row, payload)
+        self.assertEqual(mocked_submit.call_count, 0)
+        self.assertIn("等待原任务确认", msg_wait)
+        self.assertNotIn("已经答过同样的答案", msg_wait)
+
+        # 2b. 真实账本命中 -> 压缩压出旧 op_id 后经 Ops.run 重入：仍走等待确认提示且 0 重发
+        ledger = core_web_sync.Ledger(self.state)
+        with mock.patch.object(core_web_sync, "LEDGER_KEPT", 4), \
+                mock.patch.object(core_web_sync, "LEDGER_COMPACT_OPS", 2):
+            ledger.take(op_id, 1)
+            ledger.finish(op_id, "done", "答案已交给任务")
+            ledger.acked([op_id])
+            self.assertEqual(ledger.get(op_id)["message"], "答案已交给任务")
+            for i in range(2, 10):
+                oid = f"evict_{i}"
+                ledger.take(oid, i)
+                ledger.finish(oid, "done", "ok")
+                ledger.acked([oid])
+            self.assertIsNone(ledger.get(op_id))
+        with mock.patch.object(self.app.runtime.access, "owner_chat", return_value="oc_chat"), \
+                mock.patch.object(self.app.questions, "submit_answer") as mocked_submit:
+            st_wait, run_msg = ops.run(row)
+        self.assertEqual(mocked_submit.call_count, 0)
+        self.assertEqual(st_wait, "done")
+        self.assertIn("等待原任务确认", run_msg)
+        self.assertNotIn("已经答过同样的答案", run_msg)
+
+        # 3. 确认送达（answered + delivered）后，同 op_id 正常返回“这题你已经答过同样的答案”
+        update_question(qpath, lambda r: {**r, "delivery_state": "delivered"})
+        msg_done = ops.answer(self.state, "oc_chat", row, payload)
+        self.assertIn("已经答过同样的答案", msg_done)
+
+        # 4. 取消后（answered + delivery_cancelled=True），同 op_id 必须拒绝并提示作废/取消
+        tok_c = "d5" * 8
+        qpath_c = self.state / "questions" / f"{tok_c}.json"
+        qpath_c.write_text(json.dumps({
+            **base, "token": tok_c, "status": "answered",
+            "delivery_state": "cancelled", "delivery_cancelled": True,
+        }, ensure_ascii=False))
+        payload_c = {"token": tok_c, "answers": {"0": "新版"}}
+        row_c = {"op_id": op_id, "kind": "answer", "topic_key": self.job.topic_id, "payload": payload_c}
+        with self.assertRaisesRegex(ValueError, "作废|取消"):
+            ops.answer(self.state, "oc_chat", row_c, payload_c)
+
 
 if __name__ == "__main__":
     unittest.main()

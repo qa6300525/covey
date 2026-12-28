@@ -852,6 +852,8 @@ class Ops:
         cancelled_delivery = record.get("delivery_cancelled") is True or record.get("delivery_state") == "cancelled"
         if (op_id and not cancelled_delivery and record.get("status") in ("answered", "submitting")
                 and record.get("answer_event") == PREFIX + op_id and actual_submitter(record) == "owner"):
+            if not app_triage.delivery_confirmed(record):
+                return "你的回答已经保存，正在等待原任务确认；这次没有重复发送，稍等看话题里的结果。"
             return "这题你已经答过同样的答案，已经交给任务，这次没有重复发送"
         if (actual_submitter(record) == "owner" and app_triage.delivery_confirmed(record)
                 and record.get("status") == "answered"
