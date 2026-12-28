@@ -11,7 +11,7 @@ from covey.core.checkpoint import normalize_questions
 from covey.core.jobs import upsert_job_record
 from covey.core.locks import resource_lock
 from covey.cards.elements import md
-from covey.cards.question_cards import question_element
+from covey.cards.question_cards import decision_page_element, question_element
 from covey.app.question_display import question_card_lock
 from covey.app.triage import LEAD
 from covey.core.store import directory_store, transition_question, update_question
@@ -217,6 +217,10 @@ class CheckpointQuestions:
                         if use_result_card and not record.get("steward"):
                             set_failure(None)
                             on_result_card = bool(self.cards.set_task_element(ctx, job, question_element(visible)))
+                            if on_result_card:
+                                brief_el = decision_page_element(visible)
+                                if brief_el is not None:
+                                    self.cards.set_task_element(ctx, job, brief_el, before="q_" + record["token"], under=True)
                             if not on_result_card and is_ambiguous_failure(last_failure()):
                                 failure = last_failure()
                                 intent.mark_uncertain(reason=getattr(failure, "category", "") or "ambiguous_task_element")

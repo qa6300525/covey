@@ -400,9 +400,6 @@ def _question_form(record, token, tags="", headed=False, compact=0):
                      "content": f"**{tags + ' · ' if tags else ''}{look.word('waiting')} · {waiting_state(record)}**"}]
     if triage.state(record) == triage.ESCALATED and triage.of(record).get("why"):
         elements.extend(lead_notes(record))
-    brief_line = decision_page_element(record)
-    if brief_line is not None:
-        elements.append(brief_line)
     draft = record.get(DRAFT) if isinstance(record.get(DRAFT), dict) else {}
     if compact >= BRIEF:
         elements.append(brief_questions(record))
@@ -465,25 +462,34 @@ def lead_notes(record):
     return elements
 
 
+DECISION_PAGE_PREFIX = "qdp_"
+
+
+def decision_page_element_id(token) -> str:
+    """Stable CardKit element_id (<=20 chars) for the standalone decision background link outside the form."""
+    return DECISION_PAGE_PREFIX + str(token or "")[: 20 - len(DECISION_PAGE_PREFIX)]
+
+
 def decision_page_element(record):
-    """Compact link row to the 1-minute decision background page when attached on ``record``; None otherwise."""
+    """Compact link row (independent from the form) to the 1-minute decision background page; None otherwise."""
     page = record.get("decision_page") if isinstance(record, dict) else None
     if not isinstance(page, dict) or not (page.get("path") or page.get("url") or page.get("web_url")):
         return None
+    eid = decision_page_element_id(record.get("token"))
     url = str(page.get("url") or "").strip()
     web_url = str(page.get("web_url") or "").strip()
     if url.startswith("https://"):
         text = f"**1 分钟决策背景页**：[查看完整现状、证据与各选项代价]({url})"
         if web_url.startswith(("https://", "http://")):
             text += f" · [网页工作台]({web_url})"
-        return {"tag": "markdown", "text_size": "notation", "content": text}
+        return {"tag": "markdown", "element_id": eid, "text_size": "notation", "content": text}
     if web_url.startswith(("https://", "http://")):
         suffix = "（云空间上传中…）" if page.get("uploading") else ""
-        return {"tag": "markdown", "text_size": "notation",
+        return {"tag": "markdown", "element_id": eid, "text_size": "notation",
                 "content": f"**1 分钟决策背景页**：[在网页工作台查看完整背景]({web_url}){suffix}"}
     if page.get("uploading"):
-        return note("1 分钟决策背景页已生成，正在上传云空间（稍后刷新为可点链接）…")
-    return note("1 分钟决策背景页已生成，可在网页工作台打开查看完整现状、证据与各选项代价。")
+        return {**note("1 分钟决策背景页已生成，正在上传云空间（稍后刷新为可点链接）…"), "element_id": eid}
+    return {**note("1 分钟决策背景页已生成，可在网页工作台打开查看完整现状、证据与各选项代价。"), "element_id": eid}
 
 
 def question_context(q):
@@ -665,7 +671,8 @@ def question_fit(record, topic="", title="", *, rowed=False, outer=None, scope="
 
     def drawn(compact=0):
         element = question_element(record, tags, headed=own_row or rowed, compact=compact)
-        elements = [*row, element, *others_row(record)]
+        brief_line = decision_page_element(record) if form else None
+        elements = [*row, *([brief_line] if brief_line is not None else ()), element, *others_row(record)]
         if record.get('refusal'):
             elements.append({"tag": "markdown", "content": "⚠️ " + record['refusal']})
         built = banded(card(elements, summary, default_width=True, **look_of))

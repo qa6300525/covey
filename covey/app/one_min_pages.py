@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 import shutil
+import time
 from pathlib import Path
 
 from covey.app import answer_cards
@@ -32,6 +33,7 @@ from covey.core.trace_store import load_trace
 from covey.feishu.drive import drive_link, drive_upload
 
 PAGES_DIR = "one-min-pages"
+UPLOAD_CLAIM_TTL = 300.0
 _IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
 _SAFE_NAME_RE = re.compile(r"[^\w.\-一-鿿]+")
 
@@ -134,6 +136,8 @@ def prepare_decision_page(state_dir: Path, record: dict, *, turn_excerpt: str = 
         "url": "",
         **({"web_url": web_url} if web_url else {}),
         "uploading": bool(artifact_upload()),
+        "upload_state": "idle",
+        "synced_targets": {},
     }
 
 
@@ -156,60 +160,167 @@ def ensure_decision_page(ctx, record: dict, *, turn_excerpt: str = "") -> dict |
     if token and prev != page:
         qpath = ctx.state_dir / "questions" / f"{token}.json"
         if qpath.exists():
+            def _merge_page(current):
+                cur_page = current.get("decision_page")
+                if (
+                    isinstance(cur_page, dict)
+                    and cur_page.get("digest") == page.get("digest")
+                    and cur_page.get("path") == page.get("path")
+                ):
+                    return current
+                return {**current, "decision_page": page}
+
             try:
-                update_question(qpath, lambda current: {**current, "decision_page": page})
+                updated = update_question(qpath, _merge_page)
+                if isinstance(updated, dict) and isinstance(updated.get("decision_page"), dict):
+                    page = updated["decision_page"]
+                    record["decision_page"] = page
             except (OSError, ValueError):
                 pass
     return page
 
 
-def upload_decision_page(ctx, artifacts, questions, token: str) -> str:
-    """Upload one question's decision background HTML to Drive (outside record locks) and repaint if still pending."""
+def decision_page_sync_sig(page: dict | None) -> str:
+    """Signature of a settled decision page upload state needing card sync; '' while idle or uploading."""
+    if not isinstance(page, dict):
+        return ""
+    digest = str(page.get("digest") or "")
+    state = str(page.get("upload_state") or "")
+    url = str(page.get("url") or "").strip()
+    if state not in ("done", "failed"):
+        if url.startswith("https://"):
+            state = "done"
+        else:
+            return ""
+    return f"{digest}:{state}:{url}"
+
+
+def _decision_card_targets(record: dict) -> list[str]:
+    targets = []
+    if record.get("question_message_id") and record.get("card_id"):
+        targets.append("standalone")
+    if record.get("mirror_message_id"):
+        targets.append("mirror")
+    if not record.get("question_message_id") and record.get("card_id"):
+        targets.append("task")
+    return targets
+
+
+def sync_decision_page_display(ctx, questions, token: str) -> list[str]:
+    """Idempotently sync the independent decision-page link element on shown pending cards.
+
+    Driven jointly by upload completion and display confirmation (commit_display / mirror / publish)
+    so any completion order converges to the exact same card without replacing the active form.
+    """
+    if questions is None or not token:
+        return []
+    display = getattr(questions, "display", None)
+    patcher = getattr(display, "paint_decision_page", None)
+    if not callable(patcher):
+        return []
+    qpath = ctx.state_dir / "questions" / f"{token}.json"
+    with resource_lock("decision-page-sync", str(qpath)):
+        record = read_object(qpath)
+        if not isinstance(record, dict) or record.get("status") != "pending" or record.get("display_pending"):
+            return []
+        page = record.get("decision_page") if isinstance(record.get("decision_page"), dict) else None
+        sig = decision_page_sync_sig(page)
+        if not sig or not page:
+            return []
+        digest = str(page.get("digest") or "")
+        synced = page.get("synced_targets") if isinstance(page.get("synced_targets"), dict) else {}
+        available = _decision_card_targets(record)
+        pending_targets = [target for target in available if synced.get(target) != sig]
+        if not pending_targets:
+            return []
+        done_targets = patcher(ctx, record, targets=pending_targets) or []
+        if not done_targets:
+            return []
+
+        def mark_synced(current):
+            cur_page = current.get("decision_page")
+            if not isinstance(cur_page, dict) or cur_page.get("digest") != digest:
+                return current
+            if decision_page_sync_sig(cur_page) != sig:
+                return current
+            prev_synced = cur_page.get("synced_targets") if isinstance(cur_page.get("synced_targets"), dict) else {}
+            next_synced = {**prev_synced, **{target: sig for target in done_targets}}
+            return {**current, "decision_page": {**cur_page, "synced_targets": next_synced}}
+
+        try:
+            update_question(qpath, mark_synced)
+        except (OSError, ValueError):
+            pass
+        return list(done_targets)
+
+
+def upload_decision_page(ctx, artifacts, questions, token: str, expected_digest: str = "") -> str:
+    """Upload one question's decision background HTML to Drive (outside record locks) and sync card link.
+
+    Cross-process deduplication uses an in-flight claim persisted on the question record by digest.
+    Stale uploads whose digest no longer matches the latest page are discarded without touching disk or cards.
+    """
     if not artifacts or not artifact_upload() or not token:
         return ""
     qpath = ctx.state_dir / "questions" / f"{token}.json"
-    with resource_lock("decision-page-upload", str(qpath)):
-        record = read_object(qpath)
-        page = record.get("decision_page") if isinstance(record.get("decision_page"), dict) else {}
-        if not page:
-            return ""
-        if str(page.get("url") or "").startswith("https://"):
-            return str(page["url"])
-        digest = str(page.get("digest") or "")
-        revision_before = record.get("revision")
+    if not qpath.exists():
+        return ""
+    now = time.time()
+    claim = {"action": "skip", "digest": "", "path": "", "name": "", "url": ""}
 
-        def _clear_uploading() -> None:
-            should_repaint = False
+    def claim_upload(current):
+        if current.get("status") != "pending":
+            return current
+        cur_page = current.get("decision_page")
+        if not isinstance(cur_page, dict):
+            return current
+        digest = str(cur_page.get("digest") or "")
+        if expected_digest and digest != expected_digest:
+            return current
+        existing_url = str(cur_page.get("url") or "").strip()
+        if existing_url.startswith("https://") and cur_page.get("upload_state") == "done":
+            claim.update(action="already_done", digest=digest, url=existing_url)
+            return current
+        if (
+            cur_page.get("upload_state") == "uploading"
+            and cur_page.get("upload_digest") == digest
+            and now - float(cur_page.get("upload_started_at") or 0) < UPLOAD_CLAIM_TTL
+        ):
+            claim.update(action="in_flight", digest=digest)
+            return current
+        claim.update(
+            action="upload",
+            digest=digest,
+            path=str(cur_page.get("path") or ""),
+            name=str(cur_page.get("name") or ""),
+        )
+        return {
+            **current,
+            "decision_page": {
+                **cur_page,
+                "uploading": True,
+                "upload_state": "uploading",
+                "upload_digest": digest,
+                "upload_started_at": now,
+            },
+        }
 
-            def clear_flag(current):
-                nonlocal should_repaint
-                cur_page = current.get("decision_page")
-                if not isinstance(cur_page, dict) or cur_page.get("digest") != digest:
-                    return current
-                if str(cur_page.get("url") or "").startswith("https://") or not cur_page.get("uploading"):
-                    return current
-                should_repaint = (
-                    current.get("status") == "pending"
-                    and current.get("revision") == revision_before
-                    and not current.get("display_pending")
-                )
-                return {**current, "decision_page": {**cur_page, "uploading": False}}
+    try:
+        update_question(qpath, claim_upload)
+    except (OSError, ValueError):
+        return ""
 
-            try:
-                updated = update_question(qpath, clear_flag)
-            except (OSError, ValueError):
-                return
-            if questions is not None and isinstance(updated, dict) and should_repaint:
-                try:
-                    questions.paint_question_state(ctx, updated)
-                except Exception as exc:  # noqa: BLE001 - local/web preview still works
-                    artifacts.runtime.log(f"decision page card repaint failed token={token[:8]}: {type(exc).__name__}")
+    if claim["action"] == "already_done":
+        sync_decision_page_display(ctx, questions, token)
+        return claim["url"]
+    if claim["action"] != "upload":
+        return ""
 
-        source = Path(str(page.get("path") or ""))
-        if not source.is_file():
-            _clear_uploading()
-            return ""
-        name = str(page.get("name") or source.name)
+    digest = claim["digest"]
+    source = Path(claim["path"])
+    name = claim["name"] or source.name
+    url = ""
+    if source.is_file():
         try:
             with private_folder(ctx.state_dir, "one-min-upload") as stage:
                 staged = stage / name
@@ -221,36 +332,52 @@ def upload_decision_page(ctx, artifacts, questions, token: str) -> str:
             url = str(data.get("url") or drive_link("file", data["file_token"], *artifacts.space_links(ctx)) or "")
         except Exception as exc:  # noqa: BLE001 - best-effort async upload; local/web preview still works
             artifacts.runtime.log(f"decision page upload failed token={token[:8]}: {type(exc).__name__}")
-            _clear_uploading()
-            return ""
-        if not url.startswith("https://"):
-            _clear_uploading()
-            return ""
+            url = ""
 
-        should_repaint = False
+    succeeded = url.startswith("https://")
+    shutdown = getattr(getattr(artifacts, "runtime", None), "shutdown", None)
+    if not succeeded and shutdown is not None and shutdown.is_set():
+        return ""
+    settled = False
 
-        def apply_url(current):
-            nonlocal should_repaint
-            cur_page = current.get("decision_page")
-            if not isinstance(cur_page, dict) or cur_page.get("digest") != digest:
-                return current
-            should_repaint = (
-                current.get("status") == "pending"
-                and current.get("revision") == revision_before
-                and not current.get("display_pending")
-            )
-            return {**current, "decision_page": {**cur_page, "url": url, "uploading": False}}
+    def settle_upload(current):
+        nonlocal settled
+        cur_page = current.get("decision_page")
+        if not isinstance(cur_page, dict) or cur_page.get("digest") != digest:
+            return current  # Stale upload result for a superseded digest: discard.
+        if str(cur_page.get("url") or "").startswith("https://") and cur_page.get("upload_state") == "done":
+            settled = True
+            return current
+        settled = True
+        if succeeded:
+            return {
+                **current,
+                "decision_page": {
+                    **cur_page,
+                    "url": url,
+                    "uploading": False,
+                    "upload_state": "done",
+                    "upload_digest": digest,
+                },
+            }
+        return {
+            **current,
+            "decision_page": {
+                **cur_page,
+                "uploading": False,
+                "upload_state": "failed",
+                "upload_digest": digest,
+            },
+        }
 
-        try:
-            updated = update_question(qpath, apply_url)
-        except (OSError, ValueError):
-            return url
-        if questions is not None and isinstance(updated, dict) and should_repaint:
-            try:
-                questions.paint_question_state(ctx, updated)
-            except Exception as exc:  # noqa: BLE001 - URL is persisted for next render/web sync
-                artifacts.runtime.log(f"decision page card repaint failed token={token[:8]}: {type(exc).__name__}")
-        return url
+    try:
+        update_question(qpath, settle_upload)
+    except (OSError, ValueError):
+        return url if succeeded else ""
+
+    if settled:
+        sync_decision_page_display(ctx, questions, token)
+    return url if succeeded else ""
 
 
 def schedule_decision_page_upload(ctx, artifacts, questions, record: dict) -> bool:
@@ -262,14 +389,21 @@ def schedule_decision_page_upload(ctx, artifacts, questions, record: dict) -> bo
         return False
     page = record.get("decision_page") if isinstance(record.get("decision_page"), dict) else {}
     token = str(record.get("token") or "").strip()
+    digest = str(page.get("digest") or "")
     if not token or not page.get("path") or str(page.get("url") or "").startswith("https://"):
+        return False
+    if (
+        page.get("upload_state") == "uploading"
+        and page.get("upload_digest") == digest
+        and time.time() - float(page.get("upload_started_at") or 0) < UPLOAD_CLAIM_TTL
+    ):
         return False
     try:
         starter = getattr(artifacts, "in_background", None)
         if callable(starter):
-            starter(upload_decision_page, ctx, artifacts, questions, token)
+            starter(upload_decision_page, ctx, artifacts, questions, token, digest)
         else:
-            background.start(background.UPLOAD, upload_decision_page, ctx, artifacts, questions, token)
+            background.start(background.UPLOAD, upload_decision_page, ctx, artifacts, questions, token, digest)
         return True
     except RuntimeError:
         return False

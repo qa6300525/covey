@@ -25,8 +25,9 @@ from covey.app.card_lanes import clicked_message
 from covey.core.card_sequence import file_card, reserve
 from covey.core.locks import resource_lock
 from covey.cards.pages import fits
-from covey.cards.question_cards import (OTHERS, SET_ASIDE, answer_notice_card, mirror_fit, output_pages, question_card,
-                                        question_element, triage_element)
+from covey.cards.question_cards import (OTHERS, SET_ASIDE, answer_notice_card, decision_page_element, mirror_fit,
+                                        output_pages, question_card, question_element, triage_element)
+from covey.cards.cardkit_actions import element_body
 from covey.core import app_manifest, butler, butler_settings, placement, projects, triage, web_sync
 from covey.core.jobs import find_job_record
 from covey.core.state import read_object, write_private_text
@@ -178,11 +179,16 @@ class QuestionDisplay:
 
     def commit_display(self, ctx, path, shown, **fields):
         """Record whether the form went out. A question cancelled or answered while it was being
-        sent skipped its repaint (the form was not shown yet), so it is repainted now."""
+        sent skipped its repaint (the form was not shown yet), so it is repainted now; a pending
+        question whose decision background page finished uploading before display confirmation syncs
+        its standalone link element in place without replacing the form."""
         record = update_question(path, lambda current: {**current, "display_pending": not shown,
                                                         **(fields if shown else {})})
         if shown and record.get("status") != "pending":
             self.questions.paint_question_state(ctx, record)
+        elif shown and record.get("status") == "pending" and isinstance(record.get("decision_page"), dict):
+            from covey.app import one_min_pages
+            one_min_pages.sync_decision_page_display(ctx, getattr(self, "questions", None), str(record.get("token") or ""))
         return record
 
     def with_others(self, ctx, record):
@@ -233,6 +239,76 @@ class QuestionDisplay:
         except Exception as exc:  # noqa: BLE001 - answer delivery is independent from UI
             self.runtime.log(f"Answer state display failed: {exc}")
 
+    def paint_decision_page(self, ctx, record, *, targets=None) -> list[str]:
+        """Update only the independent decision-page link element on pending question cards via CardKit element PUT.
+
+        Never replaces the full card or touches the active question form, preserving any in-progress owner input.
+        Returns the target names (``standalone``, ``mirror``, ``task``) that were updated successfully.
+        """
+        if not isinstance(record, dict) or record.get("status") != "pending" or record.get("display_pending"):
+            return []
+        element = decision_page_element(record)
+        if element is None:
+            return []
+        token = str(record.get("token") or "")
+        page = record.get("decision_page") if isinstance(record.get("decision_page"), dict) else {}
+        digest = str(page.get("digest") or "")
+        want = set(targets) if targets is not None else None
+        updated: list[str] = []
+        if record.get("question_message_id") and record.get("card_id") and (want is None or "standalone" in want):
+            if self._patch_decision_element(ctx, record, record["question_message_id"], record["card_id"],
+                                            element, digest, "qdp"):
+                updated.append("standalone")
+        if record.get("mirror_message_id") and (want is None or "mirror" in want):
+            mid = record["mirror_message_id"]
+            cid = record.get("mirror_card_id") or mid
+            if self._patch_decision_element(ctx, record, mid, cid, element, digest, "qdp-top"):
+                updated.append("mirror")
+        if not record.get("question_message_id") and record.get("card_id") and (want is None or "task" in want):
+            try:
+                if self._paint_task_element(ctx, record, element):
+                    updated.append("task")
+            except Exception as exc:  # noqa: BLE001 - best-effort task element sync
+                self.runtime.log(f"decision page task element update failed token={token[:8]}: {type(exc).__name__}")
+        return updated
+
+    def _patch_decision_element(self, ctx, record, mid, cid, element, digest: str, key_prefix: str) -> bool:
+        """Replace only ``element['element_id']`` on card ``cid`` (CardKit PUT elements/<id>), never the whole card."""
+        token = str(record.get("token") or "")
+        path = ctx.state_dir / "browse-cards" / (self.voice.safe_key(mid) + ".json")
+        qpath = ctx.state_dir / "questions" / (token + ".json")
+        if not path.exists():
+            return False
+        try:
+            with resource_lock("card", cid):
+                disk = read_object(qpath) if token else {}
+                if disk:
+                    disk_page = disk.get("decision_page") if isinstance(disk.get("decision_page"), dict) else {}
+                    if (disk.get("status") != "pending" or disk.get("display_pending")
+                            or (digest and disk_page.get("digest") != digest)):
+                        return False
+                    latest_el = decision_page_element(disk)
+                    if latest_el is not None:
+                        element = latest_el
+                saved = json.loads(path.read_text())
+                if saved.get("question_token") != token:
+                    raise ValueError("问题卡片归属不一致")
+                card_id = saved.get("card_id") or cid
+                sequence = reserve(file_card(path, saved))
+                result = self.messenger.write_card(
+                    ctx.profile,
+                    "PUT",
+                    card_id,
+                    f"elements/{element['element_id']}",
+                    element_body(element),
+                    sequence=sequence,
+                    key=f"{key_prefix}-{token}-{sequence}",
+                )
+                return result is not None
+        except Exception as exc:  # noqa: BLE001 - link stays persisted on disk and in web_sync
+            self.runtime.log(f"decision page element update failed token={token[:8]}: {type(exc).__name__}")
+            return False
+
     def paint_task_card(self, ctx, record):
         """The question's element on its task's card, drawn as the record says now (the task's live card, or the record's card
         when the task is gone): what a question the lead held shows once it is the owner's (app/triage.py). Raises on a card
@@ -242,32 +318,32 @@ class QuestionDisplay:
         element = triage_element(record) if triage.state(record) == triage.ESCALATED and record.get("status") == "pending" else question_element(record)
         self._paint_task_element(ctx, record, element)
 
-    def _paint_task_element(self, ctx, record, element):
+    def _paint_task_element(self, ctx, record, element) -> bool:
         if not isinstance(record, dict):
-            return
+            return False
         chat_id = record.get("chat_id")
         token = record.get("token")
         if not chat_id or not token:
-            return
+            return False
         raw_job_id = record.get("job_id")
         if isinstance(raw_job_id, bool):
-            return
+            return False
         try:
             job_id = int(raw_job_id)
         except (TypeError, ValueError):
-            return
+            return False
         with self.runtime.jobs.lock:
             job = self.runtime.jobs.by_id.get(job_id)
             if job and (job.topic_id != ctx.topic_id or job.chat_id != chat_id):
                 job = None
         if job:
-            self.cards.set_task_element(ctx, job, element)
-            return
+            return bool(self.cards.set_task_element(ctx, job, element))
         # The question may have its own published card even when quiet mode omitted the original task card.
         original = self.harness.topic_record(ctx, chat_id, job_id)
         if original and original.get("card_id") and original.get("card_message_id"):
-            self.cards.update_record_panel(ctx, chat_id, "answer-state-" + str(time.time_ns()),
-                {"message_id": original["card_message_id"]}, original, element)
+            return bool(self.cards.update_record_panel(ctx, chat_id, "answer-state-" + str(time.time_ns()),
+                {"message_id": original["card_message_id"]}, original, element))
+        return False
 
     @staticmethod
     def _asked_target(ctx, job, target):
@@ -430,9 +506,11 @@ class QuestionDisplay:
         self.runtime.log(f"main relay state={'sent' if sent else 'uncertain'} outcome=question job=#{record.get('job_id')}"
                          f" kind={target.get('kind')} token={token[:10]} message={(sent[0] if sent else '')[-8:]}")
         if sent:
+            synced_record = latest or current
             one_min_pages.schedule_decision_page_upload(
-                ctx, getattr(self, "artifacts", None), getattr(self, "questions", None), latest or current
+                ctx, getattr(self, "artifacts", None), getattr(self, "questions", None), synced_record
             )
+            one_min_pages.sync_decision_page_display(ctx, getattr(self, "questions", None), token)
         return sent[0] if sent else ""
 
     @staticmethod
@@ -672,6 +750,7 @@ class QuestionDisplay:
             one_min_pages.schedule_decision_page_upload(
                 ctx, getattr(self, "artifacts", None), getattr(self, "questions", None), record
             )
+            one_min_pages.sync_decision_page_display(ctx, getattr(self, "questions", None), str(record.get("token") or ""))
         return sent
 
     def paint_standalone(self, ctx, record):
