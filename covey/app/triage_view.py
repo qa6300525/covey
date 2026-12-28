@@ -7,59 +7,155 @@ from pathlib import Path
 
 from covey.core import board_read, memory, project_memory, projects, triage, turn_source
 from covey.core.jobs import topic_job_records
+from covey.core.state import epoch_seconds
 from covey.core.text import cut
 from covey.core.store import directory_store
 from covey.core.topics import topic_label
 
+_CONFIRMED_DELIVERY_STATES = frozenset({"delivered", "queued", "running", "done"})
+
+
+def immutable_done_at(job) -> float:
+    """Immutable completion epoch for a ``done`` job record; NEVER falls back to mutable ``updated_at``
+    (which metadata backfills such as ``delivery_page`` refresh)."""
+    if not isinstance(job, dict) or job.get("status") != "done":
+        return 0.0
+    timings = board_read.timings_of(job)
+    for stage in ("execution_finished", "delivered"):
+        val = timings.get(stage)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+            return float(val)
+    for field in ("execution_finished_at", "completed_at", "ended_at"):
+        val = job.get(field)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+            return float(val)
+        if isinstance(val, str) and val.strip():
+            parsed = epoch_seconds(val)
+            if parsed and parsed > 0:
+                return float(parsed)
+    return 0.0
+
 
 def last_done_at(state_dir, topic_id) -> float:
-    """Epoch timestamp of the latest cleanly finished (``done``) turn for ``topic_id``, or 0.0."""
+    """Immutable completion epoch of the latest cleanly finished (``done``) turn for ``topic_id``, or 0.0."""
     topic = str(topic_id or "")
     if not state_dir or not topic:
         return 0.0
     latest = 0.0
     for job in topic_job_records(Path(state_dir), topic):
-        if job.get("status") == "done":
-            at = float(board_read.ended_at(job) or 0.0)
-            if at > latest:
-                latest = at
+        at = immutable_done_at(job)
+        if at > latest:
+            latest = at
     return latest
+
+
+def _confirmed_bounce_question(row) -> bool:
+    """Whether ``row`` is a confirmed lead bounce whose count has not yet been flushed into ``bounce_streaks``."""
+    if not isinstance(row, dict) or row.get("steward"):
+        return False
+    if row.get("status") != "answered":
+        return False
+    if row.get("delivery_cancelled") is True or row.get("delivery_state") == "cancelled":
+        return False
+    ds = str(row.get("delivery_state") or "")
+    if ds == "awaiting_ack":
+        return False
+    if row.get("native_live_question") is True and ds not in _CONFIRMED_DELIVERY_STATES:
+        return False
+    if ds and ds not in _CONFIRMED_DELIVERY_STATES:
+        return False
+    tri = triage.of(row)
+    state = tri.get("state")
+    if state == triage.BOUNCED and tri.get("ledger_pending"):
+        return True
+    return state == triage.HELD and tri.get("action") == "bounce" and bool(tri.get("answering"))
+
+
+def _bounce_row_at(row) -> float:
+    tri = triage.of(row)
+    for val in (tri.get("ledger_at"), tri.get("at"), row.get("answered_at"), tri.get("answering"), row.get("created_at")):
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+            return float(val)
+        if isinstance(val, str) and val.strip():
+            parsed = epoch_seconds(val)
+            if parsed and parsed > 0:
+                return float(parsed)
+    return 0.0
+
+
+def pending_ledger_questions(state_dir, topics=None) -> list:
+    """[(path, record)] of questions whose triage settlement still needs durable flush into the project record."""
+    rows = [(path, row) for path, row in directory_store(Path(state_dir) / "questions").query()
+            if triage.of(row).get("ledger_pending")]
+    rows = [row for row in rows if topics is None or row[1].get("topic_id") in topics]
+    return sorted(rows, key=lambda row: row[1].get("created_at") or 0)
 
 
 def consecutive_bounces(state_dir, project, topic_id) -> int:
     """Consecutive bounces for ``topic_id`` in ``project`` since its last reset event or cleanly finished (``done``)
     turn. Reads the persistent per-topic ``bounce_streaks`` counter first (independent of the rolling 40-row display
-    list ``triage``); falls back to scanning ``triage`` only for legacy project records without an entry."""
+    list ``triage``), falls back to ``triage`` only for legacy project records without an entry, and always includes
+    distinct confirmed-but-unflushed bounce tokens on disk so a transient project-write OSError never allows over-limit
+    bounces."""
     topic = str(topic_id or "")
     if not topic or not isinstance(project, dict):
         return 0
+    pid = str(project.get("id") or "")
     done_at = last_done_at(state_dir, topic)
     streaks = project.get("bounce_streaks")
+    counted_tokens: set[str] = set()
+    reset_at = 0.0
     if isinstance(streaks, dict) and topic in streaks:
         entry = streaks.get(topic)
-        if not isinstance(entry, dict):
-            return 0
-        count = int(entry.get("count") or 0)
-        at = float(entry.get("at") or 0.0)
-        if count <= 0:
-            return 0
-        if done_at and at and at < done_at:
-            return 0
-        return count
-    rows = project.get("triage") if isinstance(project.get("triage"), list) else []
-    if not rows:
-        return 0
-    count = 0
-    for row in reversed(rows):
-        if not isinstance(row, dict) or str(row.get("topic") or "") != topic:
-            continue
-        if row.get("kind") != "bounced":
-            break
-        row_at = float(row.get("at") or 0.0)
-        if done_at and row_at and row_at < done_at:
-            break
-        count += 1
-    return count
+        if isinstance(entry, dict):
+            base_count = int(entry.get("count") or 0)
+            streak_at = float(entry.get("at") or 0.0)
+            if base_count <= 0:
+                base_count = 0
+                reset_at = streak_at
+            elif done_at and streak_at and streak_at < done_at:
+                base_count = 0
+            else:
+                for tok in entry.get("tokens") or ():
+                    if tok:
+                        counted_tokens.add(str(tok))
+                if entry.get("last_token"):
+                    counted_tokens.add(str(entry["last_token"]))
+        else:
+            base_count = 0
+    else:
+        rows = project.get("triage") if isinstance(project.get("triage"), list) else []
+        base_count = 0
+        for row in reversed(rows):
+            if not isinstance(row, dict) or str(row.get("topic") or "") != topic:
+                continue
+            row_at = float(row.get("at") or 0.0)
+            if row.get("kind") != "bounced":
+                reset_at = max(reset_at, row_at)
+                break
+            if done_at and row_at and row_at < done_at:
+                break
+            base_count += 1
+            if row.get("token"):
+                counted_tokens.add(str(row["token"]))
+    if state_dir:
+        cutoff = max(done_at, reset_at)
+        extra_tokens: set[str] = set()
+        for _, row in directory_store(Path(state_dir) / "questions").query(topic_id=topic):
+            if not _confirmed_bounce_question(row):
+                continue
+            tri = triage.of(row)
+            if pid and tri.get("project") and str(tri.get("project")) != pid:
+                continue
+            tok = str(row.get("token") or "")
+            if not tok or tok in counted_tokens or tok in extra_tokens:
+                continue
+            row_at = _bounce_row_at(row)
+            if cutoff and row_at and row_at < cutoff:
+                continue
+            extra_tokens.add(tok)
+        base_count += len(extra_tokens)
+    return base_count
 
 
 def held_questions(state_dir, topics=None) -> list:

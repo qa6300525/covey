@@ -81,7 +81,7 @@ test('第一句：去掉 Markdown 记号，太长截到 60 字', () => {
   assert.equal(firstSentence('字'.repeat(80)).length, 60);
 });
 
-test('P1-3：负责人打回原话题（lead_bounce / bounced）排除出主人等待、主人答题量与负责人代答量，且兼容旧记录', () => {
+test('P1-3：负责人打回（含在途/未确认）与非主人未确认记录排除出主人等待、主人答题与负责人代答，且兼容旧记录', () => {
   const q = (over) => ({
     token: 'q1',
     topic_key: 'a',
@@ -94,13 +94,15 @@ test('P1-3：负责人打回原话题（lead_bounce / bounced）排除出主人�
   });
   const topics = [topic('a', 1, '在做')];
 
-  // 1. 仅存在负责人打回时：主人等待、主人答题、负责人代答、问题总数均为 0
+  // 1. 仅存在打回（在途 lead_bounce_pending / 未确认 lead_bounce_unconfirmed / 已确认 lead_bounce / 旧 bounced）时：全部排除含总题数
   const onlyBounce = {
     project_key: 'p',
     turns: [turn('a', 1, { e: NOW - 100, seconds: 60 })],
     questions: [
+      q({ token: 'qb0', state: 'held', closed_by: 'lead_bounce_pending', asked_at: NOW - 320, closed_at: null, answered_at: null }),
       q({ token: 'qb1', closed_by: 'lead_bounce', asked_at: NOW - 300, closed_at: NOW - 270, answered_at: NOW - 270 }),
       q({ token: 'qb2', closed_by: 'bounced', asked_at: NOW - 200, closed_at: NOW - 155, answered_at: NOW - 155 }),
+      q({ token: 'qb3', closed_by: 'lead_bounce_unconfirmed', asked_at: NOW - 180, closed_at: NOW - 150, answered_at: NOW - 150 }),
     ],
   };
   const mOnly = buildReport(onlyBounce, topics, undefined, NOW, NOW - 3600);
@@ -113,12 +115,30 @@ test('P1-3：负责人打回原话题（lead_bounce / bounced）排除出主人�
   assert.deepEqual(laneOnly.said, []);
   assert.deepEqual(laneOnly.leadSaid, []);
 
-  // 2. 混合场景：打回排除，旧记录（feedback、无 closed_by 旧答题）与负责人代答（lead）按原有口径统计
+  // 2. 负责人/幕僚长写入中断或超时（lead_unconfirmed / steward_unconfirmed）：严禁计入主人等待、主人答题或成功代答
+  const unconfirmedOnly = {
+    project_key: 'p',
+    turns: [turn('a', 1, { e: NOW - 100, seconds: 60 })],
+    questions: [
+      q({ token: 'qu1', closed_by: 'lead_unconfirmed', asked_at: NOW - 300, closed_at: NOW - 270, answered_at: NOW - 270 }),
+      q({ token: 'qu2', closed_by: 'steward_unconfirmed', asked_at: NOW - 260, closed_at: NOW - 230, answered_at: NOW - 230 }),
+    ],
+  };
+  const mUnc = buildReport(unconfirmedOnly, topics, undefined, NOW, NOW - 3600);
+  const laneUnc = mUnc.lanes.find((l) => l.key === 'a');
+  assert.deepEqual(mUnc.answeredWaits, []);
+  assert.equal(mUnc.leadAnswered, 0);
+  assert.deepEqual(laneUnc.waits, []);
+  assert.deepEqual(laneUnc.said, []);
+
+  // 3. 混合场景：打回与未确认排除，旧记录（feedback、无 closed_by 旧答题）、转主人后主人答题（owner）与负责人代答（lead）按原口径统计
   const mixed = {
     project_key: 'p',
     turns: [turn('a', 1, { e: NOW - 100, seconds: 60 })],
     questions: [
+      q({ token: 'qbp', state: 'held', closed_by: 'lead_bounce_pending', asked_at: NOW - 520, closed_at: null, answered_at: null }),
       q({ token: 'qb', closed_by: 'lead_bounce', asked_at: NOW - 500, closed_at: NOW - 470, answered_at: NOW - 470 }),
+      q({ token: 'qu', closed_by: 'lead_unconfirmed', asked_at: NOW - 480, closed_at: NOW - 450, answered_at: NOW - 450 }),
       q({ token: 'ql', closed_by: 'lead', asked_at: NOW - 450, closed_at: NOW - 430, answered_at: NOW - 430 }),
       q({ token: 'qo', closed_by: 'owner', asked_at: NOW - 400, closed_at: NOW - 340, answered_at: NOW - 340 }),
       q({ token: 'qf', closed_by: 'feedback', asked_at: NOW - 300, closed_at: NOW - 180, answered_at: NOW - 180 }),
@@ -131,5 +151,5 @@ test('P1-3：负责人打回原话题（lead_bounce / bounced）排除出主人�
   assert.deepEqual(mMix.answeredWaits, [60, 120, 180]);
   assert.equal(laneMix.said.length, 3);
   assert.equal(laneMix.waits.length, 3);
-  assert.equal(mMix.questions.length, 4);
+  assert.equal(mMix.questions.length, 5);
 });

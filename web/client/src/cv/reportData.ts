@@ -78,17 +78,21 @@ export interface ReportModel {
 const BUCKETS = 12;
 /** 你自己答的（答了、只发补充说明、每题都选了不回答）：画成“你交代或拍板” */
 const BY_OWNER = new Set(['owner', 'feedback', 'skipped']);
-/** 负责人打回原话题自查补齐：未流向主人，也不算负责人代答 */
-const BY_LEAD_BOUNCE = new Set(['lead_bounce', 'bounced']);
+/** 负责人打回原话题自查补齐（含在途与未确认）：未流向主人，也不算负责人代答或报告总题数 */
+const BY_LEAD_BOUNCE = new Set(['lead_bounce', 'bounced', 'lead_bounce_pending', 'lead_bounce_unconfirmed']);
+/** 非主人的送达未确认记录（负责人/幕僚长/打回异常中断或超时）：不计入主人等待、主人答题或成功代答 */
+const BY_UNCONFIRMED_NON_OWNER = new Set(['lead_unconfirmed', 'steward_unconfirmed', 'lead_bounce_unconfirmed']);
 
 /** 谁关的：旧推送没有 closed_by，有答题时间的当作你答的 */
 export const closedBy = (q: ReportQuestion): string => q.closed_by || (q.state === 'answered' || (!q.state && q.answered_at) ? 'owner' : '');
 /** 是否由主人亲自回复/处理（含旧推送缺 closed_by 但有答题时间的记录） */
 export const isOwnerClosed = (q: ReportQuestion): boolean => BY_OWNER.has(closedBy(q));
-/** 是否为负责人打回原话题（独立归属，不计入主人等待、主人答题或负责人代答） */
+/** 是否为负责人打回原话题（含在途/未确认：独立归属，不计入主人等待、主人答题、负责人代答或总题数） */
 export const isLeadBounce = (q: ReportQuestion): boolean => BY_LEAD_BOUNCE.has(closedBy(q));
+/** 是否为非主人的未确认代答/打回（独立归属，排除出主人等待与成功统计） */
+export const isUnconfirmedNonOwner = (q: ReportQuestion): boolean => BY_UNCONFIRMED_NON_OWNER.has(closedBy(q));
 /** 题目现在还等不等你：Covey 推的 state 为准（open 才算）；没有 state 的旧数据按有没有答题时间算 */
-export const isWaiting = (q: ReportQuestion): boolean => (isLeadBounce(q) ? false : q.state ? q.state === 'open' : !q.answered_at);
+export const isWaiting = (q: ReportQuestion): boolean => (isLeadBounce(q) || isUnconfirmedNonOwner(q) ? false : q.state ? q.state === 'open' : !q.answered_at);
 /** 题目不再等的时刻：Covey 推的 closed_at，旧推送退回 answered_at；不知道为 null */
 export const closedAt = (q: ReportQuestion): number | null => q.closed_at ?? q.answered_at ?? null;
 
@@ -190,7 +194,7 @@ export function buildReport(rep: ReportResponse | undefined, topics: SnapshotTop
       if (lane && end) lane.leadSaid.push(end);
       continue;
     }
-    if (BY_LEAD_BOUNCE.has(by)) {
+    if (BY_LEAD_BOUNCE.has(by) || BY_UNCONFIRMED_NON_OWNER.has(by)) {
       continue;
     }
     if (!lane || !q.asked_at || q.state === 'held') continue;

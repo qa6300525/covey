@@ -305,26 +305,69 @@ def _answer_pairs(block, questions):
     return [(lines[i], lines[i + 1]) for i in range(0, len(lines), 2)]
 
 
+def _answer_event(record) -> str:
+    return str(record.get("answer_event") or "").strip() if isinstance(record, Mapping) else ""
+
+
 def is_lead_bounce(record) -> bool:
-    """Whether ``record`` was bounced back to its member topic by a project lead (project_bounce)."""
+    """Whether ``record`` was (or is being) bounced back to its member topic by a project lead (project_bounce).
+    Prioritizes actual submitted ``answer_event`` over stale triage intent so an owner answer after a failed
+    bounce escalation is never misclassified as a lead bounce."""
     if not isinstance(record, Mapping) or record.get("steward"):
         return False
-    if triage.state(record) == triage.BOUNCED or triage.of(record).get("action") == "bounce":
+    ev = _answer_event(record)
+    if ev:
+        if ev.startswith("lead-bounce-"):
+            return True
+        if triage.state(record) != triage.BOUNCED:
+            return False
+    if triage.state(record) == triage.BOUNCED:
         return True
-    return str(record.get("answer_event") or "").startswith("lead-bounce-")
+    tri = triage.of(record)
+    if tri.get("action") == "bounce" and (tri.get("state") == triage.HELD or tri.get("delivery_outcome") == "unconfirmed"):
+        return True
+    return False
+
+
+def actual_submitter(record) -> str:
+    """Actual submitter of a non-pending question record: ``lead_bounce``, ``steward``, ``lead``, or ``owner``.
+    Decouples the real submitter from stale or failed triage intent."""
+    if not isinstance(record, Mapping):
+        return "owner"
+    if is_lead_bounce(record):
+        return "lead_bounce"
+    ev = _answer_event(record)
+    tri = triage.of(record)
+    tri_ev = str(tri.get("event") or "").strip()
+    tri_state = tri.get("state") or ""
+    if isinstance(record.get("steward"), Mapping):
+        if tri_state == triage.ANSWERED:
+            return "steward"
+        if ev:
+            if (tri_ev and ev == tri_ev) or ev.startswith("lead-"):
+                return "steward"
+            return "owner"
+        if tri.get("delivery_outcome") == "unconfirmed" or (tri_state == triage.HELD and tri.get("answering")):
+            return "steward"
+        return "owner"
+    if tri_state == triage.ANSWERED and tri.get("by") != "steward":
+        return "lead"
+    by = record.get("answer_by")
+    if isinstance(by, Mapping) and by.get("party") == turn_source.PARTY_LEAD:
+        return "lead"
+    if ev:
+        if (tri_ev and ev == tri_ev and tri.get("action") != "bounce") or ev.startswith("lead-"):
+            return "lead"
+        return "owner"
+    if tri.get("delivery_outcome") == "unconfirmed" or (tri_state == triage.HELD and tri.get("answering")):
+        return "lead"
+    return "owner"
 
 
 def is_lead_answer(record) -> bool:
     """Whether ``record`` is an answer given by a project's lead in the owner's place (project_answer, not a steward review
     answer): steward review answers keep their own steward label (app/triage.py) and never get triage.LEAD_ANSWERED."""
-    if not isinstance(record, Mapping) or record.get("steward") or is_lead_bounce(record):
-        return False
-    by = record.get("answer_by")
-    if isinstance(by, Mapping) and by.get("party") == turn_source.PARTY_LEAD:
-        return True
-    if triage.state(record) == triage.ANSWERED and triage.of(record).get("by") != "steward":
-        return True
-    return str(record.get("answer_event") or "").startswith("lead-")
+    return actual_submitter(record) == "lead"
 
 
 def answer_message(record, answers, feedback, notes):

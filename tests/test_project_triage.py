@@ -2019,7 +2019,7 @@ class T603ReviewLineARegressionTest(ToolsCase):
         }
         view_inflight = web_pairing.question(inflight, self.topic, 0, PID, 1)
         self.assertEqual(view_inflight["state"], "held")
-        self.assertEqual(view_inflight["closed_by"], "")
+        self.assertEqual(view_inflight["closed_by"], "lead_bounce_pending")
         self.assertIsNone(view_inflight["answered_at"])
 
         # 3. 兼容旧记录：普通主人补充说明仍归为 closed_by="feedback"
@@ -2206,6 +2206,454 @@ class NativeLiveTriageDeliveryTest(HeldFixture):
         proj = projects.read_record(self.state, PID)
         self.assertEqual([r for r in proj.get("triage") or () if r.get("kind") in {"bounced", "answered"}], [])
         self.assertEqual(flow.consecutive_bounces(self.state, proj, self.job.topic_id), 0)
+
+
+class T603Round2LineABlockersTest(HeldFixture):
+    """T603 二轮线 A 5 组阻断真实复现回归：P0 九组三路径矩阵、P1-8 RunnerLink 零写专项、P1-1 ClaudeControl 取消双序、P1-2 回填免疫与写失败恢复、P1-3 真实回答人解耦。"""
+
+    def setUp(self):
+        super().setUp()
+        self.env = SimpleNamespace(
+            state_dir=self.state,
+            runtime=self.app.runtime,
+            topics=SimpleNamespace(target=lambda state, topic, chat: (self.app, self.ctx_topic, None)),
+        )
+        self.addCleanup(lambda: self.job.card_updates.close() if self.job.card_updates else None)
+        upsert_job_record(self.state, self.job.message_id, status="running", execution_status="running")
+
+    def _make_held(self, token, questions, *, native=False, req_id="", steward=None, project_id=PID):
+        self._seq = getattr(self, "_seq", 0) + 1
+        path = self.state / "questions" / f"{token}.json"
+        rec = {
+            **self.record,
+            "token": token,
+            "created_at": float(self.record.get("created_at") or time.time()) + self._seq,
+            "request_id": req_id or f"checkpoint-{token[:6]}",
+            "status": "pending",
+            "blocking": True,
+            "native_live_question": native,
+            "display_pending": True,
+            "body_delivery_required": not native,
+            "body_delivery_confirmed": True,
+            "questions": questions,
+            "triage": {"state": triage.HELD, "at": time.time(), "deadline": time.time() + 180,
+                       "project": project_id, "receipt": True},
+        }
+        if steward is not None:
+            rec["steward"] = steward
+        write_json(path, rec, ensure_ascii=False)
+        return path
+
+    def test_p0_nine_case_matrix_across_evidence_reversible_and_steward_paths(self):
+        # 构造幕僚长专项与合法主人记忆依据（带真实 message_id 出处）
+        sid = "stwd00001111"
+        srec = projects.new_record(chat_id="oc_chat", project_id=sid, name="幕僚长")
+        srec["coordinating"] = {PID: ""}
+        projects.create(self.state, srec)
+        entry, _ = project_memory.add(
+            self.state, PID, "实现细节统一选选项 A", "rule", "owner",
+            origin={"message_id": "om_owner_p0_1", "topic": self.job.topic_id},
+        )
+        ev_ref = entry["id"]
+        opts = [{"label": "选项 A"}, {"label": "选项 B"}]
+        matrix = [
+            ("orig_goal", [{"id": "0", "header": "目标", "question": "是否修改专项目标和验收范围？", "options": opts}], True),
+            ("orig_habit", [{"id": "0", "header": "习惯", "question": "是否改变日常工作习惯，改为每次改动自动弹审批卡？", "options": opts}], True),
+            ("ctx_goal", [{"id": "0", "header": "范围", "question": "本期选哪一版？", "context": "这次要调整专项核心目标", "options": opts}], True),
+            ("bg_goal", [{"id": "0", "header": "版本", "question": "本期选哪一版？", "background": "调整专项核心目标，从双端缩到仅网页", "options": opts}], True),
+            ("bg_habit", [{"id": "0", "header": "流程", "question": "采用哪种流程？", "background": "改变主人的日常习惯，改为周五集中验收", "options": opts}], True),
+            ("para_goal", [{"id": "0", "header": "目标", "question": "是否把本专项的目标从覆盖两端改为只支持网页？", "options": opts}], True),
+            ("para_habit", [{"id": "0", "header": "习惯", "question": "是否改变主人每天的操作习惯，今后只在每周五集中验收？", "options": opts}], True),
+            ("ctrl_name", [{"id": "0", "header": "命名", "question": "内部解析函数名选选项 A 还是选项 B？", "options": opts}], False),
+            ("ctrl_spacing", [{"id": "0", "header": "排版", "question": "本地预览行距选选项 A 还是选项 B？", "options": opts}], False),
+            ("neg_disclaimer", [{"id": "0", "header": "命名", "question": "内部解析函数名选选项 A 还是选项 B？",
+                                 "context": "只改局部命名，不改变核心目标或日常习惯", "options": opts}], False),
+            ("ask_goal_alt", [{"id": "0", "header": "目标", "question": "要不要修改专项目标和验收范围？", "options": opts}], True),
+            ("tech_target_path", [{"id": "0", "header": "路径", "question": "修改目标路径选选项 A 还是选项 B？", "options": opts}], False),
+        ]
+        self.app.runtime.jobs.unregister(self.job)
+        proj = projects.read_record(self.state, PID)
+        found = flow.grounds(self.env, proj, [ev_ref])
+        with mock.patch.dict(os.environ, {**SWITCH, "COVEY_COLLAB": "1", projects.MEMORY_ENV: "1"}):
+            for idx, (name, qs, must_refuse) in enumerate(matrix):
+                # 1) 负责人凭依据路径
+                tok_ev = f"10{idx:02x}" * 4
+                p_ev = self._make_held(tok_ev, qs)
+                if must_refuse:
+                    with self.assertRaisesRegex(ValueError, "严禁代答", msg=f"{name}/evidence 漏判"):
+                        flow.answer(self.env, self.app, self.ctx_topic, "oc_chat", projects.read_record(self.state, PID),
+                                    {"0": "选项 A"}, f"lead-ev-{idx}", found, mode=triage.MODE_EVIDENCE)
+                    self.assertEqual(triage.state(read_object(p_ev)), triage.HELD, name)
+                    self.assertTrue(self.app.runtime.jobs.queue.empty(), f"{name}/evidence 不应入队")
+                    p_ev.unlink()
+                else:
+                    done = flow.answer(self.env, self.app, self.ctx_topic, "oc_chat", projects.read_record(self.state, PID),
+                                       {"0": "选项 A"}, f"lead-ev-{idx}", found, mode=triage.MODE_EVIDENCE)
+                    self.assertEqual(done["status"], "answered", name)
+                    self.assertEqual(triage.state(read_object(p_ev)), triage.ANSWERED, name)
+                    self.app.runtime.jobs.queue.get_nowait()
+
+                # 2) 负责人可逆原则路径
+                tok_rv = f"20{idx:02x}" * 4
+                p_rv = self._make_held(tok_rv, qs)
+                if must_refuse:
+                    with self.assertRaisesRegex(ValueError, "严禁代答", msg=f"{name}/reversible 漏判"):
+                        flow.answer(self.env, self.app, self.ctx_topic, "oc_chat", projects.read_record(self.state, PID),
+                                    {"0": "选项 A"}, f"lead-rv-{idx}", mode=triage.MODE_REVERSIBLE, reason="局部可逆可回退")
+                    self.assertEqual(triage.state(read_object(p_rv)), triage.HELD, name)
+                    self.assertTrue(self.app.runtime.jobs.queue.empty(), f"{name}/reversible 不应入队")
+                    p_rv.unlink()
+                else:
+                    done = flow.answer(self.env, self.app, self.ctx_topic, "oc_chat", projects.read_record(self.state, PID),
+                                       {"0": "选项 A"}, f"lead-rv-{idx}", mode=triage.MODE_REVERSIBLE, reason="局部可逆可回退")
+                    self.assertEqual(done["status"], "answered", name)
+                    self.assertEqual(triage.state(read_object(p_rv)), triage.ANSWERED, name)
+                    self.app.runtime.jobs.queue.get_nowait()
+
+                # 3) 幕僚长凭来源专项依据路径
+                tok_sw = f"30{idx:02x}" * 4
+                steward_meta = {"id": sid, "name": "子房", "project_key": PID, "project_name": "原专项", "lead": False, "risk": ""}
+                p_sw = self._make_held(tok_sw, qs, steward=steward_meta, project_id=sid)
+                if must_refuse:
+                    with self.assertRaisesRegex(ValueError, "不能代答", msg=f"{name}/steward 漏判"):
+                        flow.answer(self.env, self.app, self.ctx_topic, "oc_chat", projects.read_record(self.state, sid),
+                                    {"0": "选项 A"}, f"lead-sw-{idx}", token=tok_sw, evidence=[ev_ref])
+                    self.assertEqual(triage.state(read_object(p_sw)), triage.HELD, name)
+                    self.assertTrue(self.app.runtime.jobs.queue.empty(), f"{name}/steward 不应入队")
+                    p_sw.unlink()
+                else:
+                    done = flow.answer(self.env, self.app, self.ctx_topic, "oc_chat", projects.read_record(self.state, sid),
+                                       {"0": "选项 A"}, f"lead-sw-{idx}", token=tok_sw, evidence=[ev_ref])
+                    self.assertEqual(done["status"], "answered", name)
+                    self.assertEqual(triage.state(read_object(p_sw)), triage.ANSWERED, name)
+                    self.app.runtime.jobs.queue.get_nowait()
+
+    def test_p1_8_runner_process_never_writes_project_record_on_native_ack_and_bridge_settles_once(self):
+        from covey.app.interaction import _resolve_live_question
+        from covey.app.runner_ipc import RunnerLink
+
+        class FakeControl:
+            def __init__(self):
+                import threading
+                self.control_lock = threading.Lock()
+                self.user_requests = {}
+
+            def answer(self, request_id, delivered):
+                pass
+
+        self.job.backend_control = FakeControl()
+        qs = [{"id": "0", "header": "细节", "question": "辅助函数用 foo 还是 bar？",
+               "options": [{"label": "foo"}, {"label": "bar"}]}]
+        with mock.patch.object(self.app.questions.native, "live_control", return_value=None), \
+                mock.patch.object(self.app.questions, "paint_later", return_value=True):
+            for kind, tok, req_id in (("bounce", "41" * 8, "req-r-bnc"), ("reversible", "42" * 8, "req-r-rev")):
+                path = self._make_held(tok, qs, native=True, req_id=req_id)
+                self.job.backend_control.user_requests[req_id] = True
+                # Bridge 发起提交，返回 pending（awaiting_ack）
+                if kind == "bounce":
+                    res = flow.bounce(self.env, self.app, self.ctx_topic, "oc_chat", projects.read_record(self.state, PID),
+                                      "先自查单测", f"lead-bounce-{tok[:4]}")
+                else:
+                    res = flow.answer(self.env, self.app, self.ctx_topic, "oc_chat", projects.read_record(self.state, PID),
+                                      {"0": "foo"}, f"lead-rev-{tok[:4]}", mode=triage.MODE_REVERSIBLE, reason="内部命名随时可改")
+                self.assertEqual(res["status"], "pending")
+
+                # 切入真实 RunnerLink 任务进程模式：收到原生确认与重画均严禁写专项记录（0 次）
+                real_update = projects.update
+                runner_writes = []
+                self.app.runtime.runner = RunnerLink(self.state / "runs" / "fake-run")
+                self.assertTrue(self.app.runtime.in_runner)
+                try:
+                    with mock.patch.object(projects, "update", side_effect=lambda *a, **kw: (runner_writes.append(a), real_update(*a, **kw))[1]):
+                        _resolve_live_question(self.app.cards, self.app.questions, self.ctx_topic, self.job, {"requestId": req_id})
+                        self.app.questions.paint_question_state(self.ctx_topic, read_object(path))
+                        if self.job.card_updates:
+                            self.job.card_updates.close()
+                            self.job.card_updates = None
+                finally:
+                    self.app.runtime.runner = None
+                self.assertEqual(len(runner_writes), 0, f"任务进程（{kind}）绝对禁止写专项记录")
+                self.assertEqual(read_object(path)["delivery_state"], "delivered")
+                self.assertEqual(triage.state(read_object(path)), triage.HELD)
+
+                # Bridge 清扫幂等结算：仅写 1 次专项记录，二次清扫 0 次
+                bridge_writes = []
+                with mock.patch.object(projects, "update", side_effect=lambda *a, **kw: (bridge_writes.append(a), real_update(*a, **kw))[1]):
+                    flow.sweep(self.env, time.time() + 1)
+                    flow.sweep(self.env, time.time() + 2)
+                self.assertEqual(len(bridge_writes), 1, f"Bridge 清扫（{kind}）只应写 1 次专项记录")
+                self.assertEqual(triage.state(read_object(path)), triage.BOUNCED if kind == "bounce" else triage.ANSWERED)
+
+    def test_p1_1_claude_control_cancel_before_and_after_resolved_in_both_orders(self):
+        import threading
+        from covey.backends.claude.control import ClaudeControl
+        from covey.core.store import update_question
+
+        def run_with_claude_control(tok, req_id, call_id, order, action):
+            sent_responses = []
+            events = []
+            transport = SimpleNamespace(
+                send=sent_responses.append,
+                cancel=threading.Event(),
+                stop=threading.Event(),
+                process=SimpleNamespace(poll=lambda: None),
+                deadline=None,
+            )
+            reply_state = SimpleNamespace(
+                session_id="sess-1",
+                run_id="run-" + tok[:4],
+                generation=1,
+                ctx=SimpleNamespace(options={"harness_id": "claude"}),
+            )
+            ctrl = ClaudeControl(
+                transport,
+                reply_state,
+                lambda kind, data: (
+                    events.append((kind, data)),
+                    self.app.interaction._dispatch_structured_event(self.ctx_topic, self.job, kind, data, ctrl)
+                    if kind in {"question_cancelled", "question_resolved"} else None,
+                ),
+            )
+            ctrl.accepting_steer = True
+            self.job.backend_control = ctrl
+            # 1. ClaudeControl 收到 assistant tool_use + AskUserQuestion control_request
+            ctrl.accept({
+                "type": "assistant", "session_id": "sess-1", "parent_tool_use_id": None,
+                "uuid": "u-" + call_id,
+                "message": {"id": "m-" + call_id, "content": [{
+                    "type": "tool_use", "id": call_id, "name": "AskUserQuestion",
+                    "input": {"questions": [{"question": "辅助函数用 foo 还是 bar？", "header": "细节",
+                                             "options": [{"label": "foo"}, {"label": "bar"}]}]},
+                }]},
+            })
+            ctrl.accept({
+                "type": "control_request", "request_id": req_id,
+                "request": {
+                    "subtype": "can_use_tool", "tool_name": "AskUserQuestion", "tool_use_id": call_id,
+                    "input": {"questions": [{"question": "辅助函数用 foo 还是 bar？", "header": "细节",
+                                             "options": [{"label": "foo"}, {"label": "bar"}]}]},
+                },
+            })
+            q_events = [d for k, d in events if k == "question"]
+            self.assertEqual(len(q_events), 1)
+            proof = q_events[0]["live_question_proof"]
+            path = self._make_held(
+                tok,
+                q_events[0]["questions"],
+                native=True, req_id=req_id,
+            )
+            update_question(path, lambda r: {**r, "live_question_proof": proof})
+            with mock.patch.object(self.app.questions.native, "live_control", return_value=ctrl), \
+                    mock.patch.object(self.app.questions, "paint_later", return_value=True):
+                if action == "answer":
+                    qid = q_events[0]["questions"][0]["id"]
+                    res = flow.answer(self.env, self.app, self.ctx_topic, "oc_chat", projects.read_record(self.state, PID),
+                                      {qid: "foo"}, f"lead-ans-{tok[:4]}",
+                                      mode="reversible", reason="局部命名可随时改回")
+                else:
+                    res = flow.bounce(self.env, self.app, self.ctx_topic, "oc_chat", projects.read_record(self.state, PID),
+                                      "先跑完单测再回来", f"lead-bounce-{tok[:4]}")
+                    ctrl.answered[call_id] = req_id
+            self.assertEqual(res["status"], "pending")
+            self.assertEqual(read_object(path)["delivery_state"], "awaiting_ack")
+
+            cancel_row = {"type": "control_cancel_request", "request_id": req_id}
+            resolve_row = {
+                "type": "user", "session_id": "sess-1", "parent_tool_use_id": None,
+                "message": {"content": [{"type": "tool_result", "tool_use_id": call_id, "is_error": False}]},
+            }
+            if order == "cancel_then_resolve":
+                ctrl.accept(cancel_row)
+                flow.sweep(self.env, time.time() + 1)
+                ctrl.accept(resolve_row)
+                flow.sweep(self.env, time.time() + 2)
+            else:
+                ctrl.accept(resolve_row)
+                flow.sweep(self.env, time.time() + 1)
+                ctrl.accept(cancel_row)
+                flow.sweep(self.env, time.time() + 2)
+            return path, events
+
+        # 顺序 A（answer 与 bounce）：question -> question_cancelled -> question_resolved，严禁记为成功或递增计数
+        p_ans_cancel, ev_ans_c = run_with_claude_control("50" * 8, "req-a1", "call-a1", "cancel_then_resolve", "answer")
+        self.assertEqual([k for k, _ in ev_ans_c], ["question", "question_cancelled", "question_resolved"])
+        rec_ans_cancel = read_object(p_ans_cancel)
+        self.assertEqual(rec_ans_cancel["status"], "answered")  # 保持合法状态机，无 answered -> cancelled 非法边
+        self.assertTrue(rec_ans_cancel["delivery_cancelled"])
+        self.assertEqual(rec_ans_cancel["delivery_state"], "cancelled")
+        self.assertEqual(triage.state(rec_ans_cancel), triage.ESCALATED)
+        self.assertEqual([r for r in projects.read_record(self.state, PID).get("triage") or ()
+                          if r.get("kind") == "answered"], [])
+
+        p_cancel, ev_b_c = run_with_claude_control("51" * 8, "req-c1", "call-c1", "cancel_then_resolve", "bounce")
+        self.assertEqual([k for k, _ in ev_b_c], ["question", "question_cancelled", "question_resolved"])
+        rec_cancel = read_object(p_cancel)
+        self.assertEqual(rec_cancel["status"], "answered")
+        self.assertTrue(rec_cancel["delivery_cancelled"])
+        self.assertEqual(rec_cancel["delivery_state"], "cancelled")
+        self.assertEqual(triage.state(rec_cancel), triage.ESCALATED)
+        self.assertEqual(rec_cancel["triage"]["by"], "system")
+        self.assertEqual(flow.consecutive_bounces(self.state, projects.read_record(self.state, PID), self.job.topic_id), 0)
+        self.assertEqual([r for r in projects.read_record(self.state, PID).get("triage") or () if r.get("kind") == "bounced"], [])
+
+        # 顺序 B：question -> question_resolved -> question_cancelled，已确认送达不被迟到取消覆盖
+        p_ok, ev_b_ok = run_with_claude_control("52" * 8, "req-c2", "call-c2", "resolve_then_cancel", "bounce")
+        self.assertEqual([k for k, _ in ev_b_ok], ["question", "question_resolved", "question_cancelled"])
+        rec_ok = read_object(p_ok)
+        self.assertEqual(rec_ok["delivery_state"], "delivered")
+        self.assertFalse(rec_ok.get("delivery_cancelled"))
+        self.assertEqual(triage.state(rec_ok), triage.BOUNCED)
+        self.assertEqual(flow.consecutive_bounces(self.state, projects.read_record(self.state, PID), self.job.topic_id), 1)
+
+    def test_p1_2_old_done_backfill_and_oserror_ledger_recovery_never_allow_third_bounce(self):
+        self.app.runtime.jobs.unregister(self.job)
+        # 预先放一条无固定完成时间的旧 done 任务
+        upsert_job_record(self.state, "legacy-done-job", topic_id=self.job.topic_id, chat_id="oc_chat",
+                          job_id=50, status="done", message_id="legacy-done-job")
+        qs = [{"id": "0", "header": "细节", "question": "选项？", "options": [{"label": "A"}, {"label": "B"}]}]
+
+        # 1. 第 1 次打回正常确认
+        self._make_held("61" * 8, qs)
+        res1 = flow.bounce(self.env, self.app, self.ctx_topic, "oc_chat", projects.read_record(self.state, PID),
+                           "第 1 次先自查", "lead-bounce-p12a")
+        self.assertEqual((res1["status"], res1["count"]), ("answered", 1))
+        self.app.runtime.jobs.queue.get_nowait()
+
+        # 2. 第 2 次打回确认期间专项存储持续抛出 OSError（写专项计数失败）
+        p2 = self._make_held("62" * 8, qs)
+        with mock.patch.object(projects, "update", side_effect=OSError("simulated transient project store failure")):
+            res2 = flow.bounce(self.env, self.app, self.ctx_topic, "oc_chat", projects.read_record(self.state, PID),
+                               "第 2 次先自查", "lead-bounce-p12b")
+        self.assertEqual(res2["status"], "answered")
+        self.app.runtime.jobs.queue.get_nowait()
+        self.assertTrue(triage.of(read_object(p2)).get("ledger_pending"))
+        self.assertEqual(projects.read_record(self.state, PID)["bounce_streaks"][self.job.topic_id]["count"], 1)
+
+        # 即使落账尚未恢复，consecutive_bounces 也把未落账的已确认打回算入，绝不放行第 3 次（也不重发）
+        self.assertEqual(flow.consecutive_bounces(self.state, projects.read_record(self.state, PID), self.job.topic_id), 2)
+        p3 = self._make_held("63" * 8, qs)
+        with mock.patch.object(projects, "update", side_effect=OSError("still failing")):
+            with self.assertRaisesRegex(ValueError, "连续被打回 2 次"):
+                flow.bounce(self.env, self.app, self.ctx_topic, "oc_chat", projects.read_record(self.state, PID),
+                            "还想打回第 3 次", "lead-bounce-p12c")
+        self.assertTrue(self.app.runtime.jobs.queue.empty())
+
+        # 3. 故障恢复后，sweep 补齐持久化计数与日志且幂等
+        self.assertTrue(flow.has_pending_work(self.state))
+        flow.sweep(self.env, time.time() + 1)
+        flow.sweep(self.env, time.time() + 2)
+        self.assertFalse(triage.of(read_object(p2)).get("ledger_pending"))
+        proj_rec = projects.read_record(self.state, PID)
+        self.assertEqual(proj_rec["bounce_streaks"][self.job.topic_id]["count"], 2)
+        self.assertEqual(len([r for r in proj_rec["triage"] if r.get("kind") == "bounced"]), 2)
+
+        # 4. 回填旧 done 任务的 delivery_page 刷新 updated_at：严禁据此误清零连续打回计数
+        upsert_job_record(self.state, "legacy-done-job", delivery_page={"url": "https://example.test/delivery"})
+        self.assertEqual(flow.consecutive_bounces(self.state, projects.read_record(self.state, PID), self.job.topic_id), 2)
+        with self.assertRaisesRegex(ValueError, "连续被打回 2 次"):
+            flow.bounce(self.env, self.app, self.ctx_topic, "oc_chat", projects.read_record(self.state, PID),
+                        "回填后仍应拦截第 3 次", "lead-bounce-p12d")
+        self.assertEqual(triage.state(read_object(p3)), triage.HELD)
+
+        # 5. 仅有不可变完成时间的新 done 任务才清零计数
+        streak_at = float(projects.read_record(self.state, PID)["bounce_streaks"][self.job.topic_id]["at"])
+        upsert_job_record(self.state, "real-new-done-job", topic_id=self.job.topic_id, chat_id="oc_chat",
+                          job_id=51, status="done", message_id="real-new-done-job",
+                          timings={"execution_finished": streak_at + 5})
+        self.assertEqual(flow.consecutive_bounces(self.state, projects.read_record(self.state, PID), self.job.topic_id), 0)
+
+    def test_p1_3_decouples_actual_submitter_from_triage_intent_across_web_and_steward_receipts(self):
+        from covey.app import answers as answers_mod, web_pairing
+        from covey.app.interaction import _resolve_live_question
+        from covey.core import run_dir
+        from covey.core.store import update_question
+
+        qs = [{"id": "0", "header": "细节", "question": "选 A 还是 B？", "options": [{"label": "新版"}, {"label": "旧版"}]}]
+
+        # 1. 打回因重启保护未发出 -> 转交主人 -> 主人实际点选“旧版”：必须归 owner，不可误标 lead_bounce
+        self.app.runtime.jobs.unregister(self.job)
+        p_fail_bnc = self._make_held("71" * 8, qs)
+        with mock.patch.object(self.app.questions, "submit_answer", side_effect=run_dir.RestartGateBlockedError("restarting")), \
+                mock.patch.object(flow, "show", return_value=True):
+            with self.assertRaisesRegex(ValueError, "转给主人"):
+                flow.bounce(self.env, self.app, self.ctx_topic, "oc_chat", projects.read_record(self.state, PID),
+                            "先自查再问", "lead-bounce-rfail")
+        esc_rec = read_object(p_fail_bnc)
+        self.assertEqual(triage.state(esc_rec), triage.ESCALATED)
+        self.assertNotIn("action", triage.of(esc_rec))
+        update_question(p_fail_bnc, lambda r: {**r, "display_pending": False})
+        self.app.questions.submit_answer(self.ctx_topic, "oc_chat", "71" * 8, {"option_0": "1"}, "owner-click")
+        self.app.runtime.jobs.queue.get_nowait()
+        owner_rec = read_object(p_fail_bnc)
+        self.assertFalse(answers_mod.is_lead_bounce(owner_rec))
+        self.assertEqual(answers_mod.actual_submitter(owner_rec), "owner")
+        view_owner = web_pairing.question(owner_rec, self.job.topic_id, 1, PID, 1)
+        self.assertEqual(view_owner["closed_by"], "owner")
+        self.assertIn("答过了", web_pairing.settled_words(owner_rec))
+
+        # 2. 负责人代答写入中断（uncertain -> escalated/error）与迟到确认：均归 lead_unconfirmed，绝不误归 owner
+        self.app.runtime.jobs.register(self.job)
+
+        class FailControl:
+            def __init__(self):
+                import threading
+                self.control_lock = threading.Lock()
+                self.user_requests = {}
+
+            def answer(self, request_id, delivered):
+                raise RuntimeError("pipe lost after write")
+
+        self.job.backend_control = FailControl()
+        p_unc_lead = self._make_held("72" * 8, qs, native=True, req_id="req-unc-lead")
+        self.job.backend_control.user_requests["req-unc-lead"] = True
+        with mock.patch.object(self.app.questions.native, "live_control", return_value=None), \
+                mock.patch.object(self.app.questions, "paint_later", return_value=True):
+            with self.assertRaisesRegex(ValueError, "送达未确认"):
+                flow.answer(self.env, self.app, self.ctx_topic, "oc_chat", projects.read_record(self.state, PID),
+                            {"0": "新版"}, "lead-unc-1", mode=triage.MODE_REVERSIBLE, reason="局部可逆")
+        rec_unc = read_object(p_unc_lead)
+        self.assertEqual(web_pairing.question(rec_unc, self.job.topic_id, 1, PID, 1)["closed_by"], "lead_unconfirmed")
+        # 迟到确认到达后，原提交者仍是负责人，仍不可归 owner
+        _resolve_live_question(self.app.cards, self.app.questions, self.ctx_topic, self.job, {"requestId": "req-unc-lead"})
+        rec_unc_late = read_object(p_unc_lead)
+        self.assertEqual(web_pairing.question(rec_unc_late, self.job.topic_id, 1, PID, 1)["closed_by"], "lead_unconfirmed")
+
+        # 3. 负责人打回写入中断（uncertain -> escalated/error）：归 lead_bounce_unconfirmed，不伪装成成功 lead_bounce
+        p_unc_bnc = self._make_held("73" * 8, qs, native=True, req_id="req-unc-bnc")
+        self.job.backend_control.user_requests["req-unc-bnc"] = True
+        with mock.patch.object(self.app.questions.native, "live_control", return_value=None), \
+                mock.patch.object(self.app.questions, "paint_later", return_value=True):
+            with self.assertRaisesRegex(ValueError, "送达未确认"):
+                flow.bounce(self.env, self.app, self.ctx_topic, "oc_chat", projects.read_record(self.state, PID),
+                            "先自查", "lead-bounce-unc2")
+        self.assertEqual(web_pairing.question(read_object(p_unc_bnc), self.job.topic_id, 1, PID, 1)["closed_by"],
+                         "lead_bounce_unconfirmed")
+
+        # 4. 幕僚长代答写入中断后收到迟到确认：绝不向幕僚长收件箱虚构 owner_said（“主人已在原题回复”）
+        sid = "stwd00002222"
+        srec = projects.new_record(chat_id="oc_chat", project_id=sid, name="子房")
+        srec["coordinating"] = {PID: ""}
+        projects.create(self.state, srec)
+        entry, _ = project_memory.add(
+            self.state, PID, "实现细节统一选新版", "rule", "owner",
+            origin={"message_id": "om_owner_sw_1", "topic": self.job.topic_id},
+        )
+        steward_meta = {"id": sid, "name": "子房", "project_key": PID, "project_name": "原专项", "lead": False, "risk": ""}
+        p_unc_sw = self._make_held("74" * 8, qs, native=True, req_id="req-unc-sw", steward=steward_meta, project_id=sid)
+        self.job.backend_control.user_requests["req-unc-sw"] = True
+        with mock.patch.object(self.app.questions.native, "live_control", return_value=None), \
+                mock.patch.object(self.app.questions, "paint_later", return_value=True), \
+                mock.patch.object(flow, "_show_uncertain_card", return_value=True):
+            with self.assertRaisesRegex(ValueError, "送达未确认"):
+                flow.answer(self.env, self.app, self.ctx_topic, "oc_chat", projects.read_record(self.state, sid),
+                            {"0": "新版"}, "lead-sw-unc", token="74" * 8, evidence=[entry["id"]])
+        _resolve_live_question(self.app.cards, self.app.questions, self.ctx_topic, self.job, {"requestId": "req-unc-sw"})
+        flow.sweep(self.env, time.time() + 1)
+        inbox = project_lead.inbox_items(self.state, sid)
+        self.assertFalse(any(i.get("kind") == "owner_said" and "主人已在原题回复" in str(i.get("text") or "") for i in inbox),
+                         f"幕僚长代答迟到确认严禁虚构主人发言：{inbox}")
+        self.assertEqual(web_pairing.question(read_object(p_unc_sw), self.job.topic_id, 1, PID, 1)["closed_by"],
+                         "steward_unconfirmed")
 
 
 if __name__ == "__main__":

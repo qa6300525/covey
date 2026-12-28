@@ -391,7 +391,7 @@ export function metrics(rep: ReportResponse | undefined, p: SnapshotProject, top
     inp += t.usage?.input ?? 0;
     if (t.started_at && (first === null || t.started_at < first)) first = t.started_at;
   }
-  // 你答过的题各等了多久（负责人代答、打回原话题、关掉的不算你回得慢）
+  // 你答过的题各等了多久（负责人代答、打回原话题、未确认代答与关掉的不算你回得慢）
   const visibleQuestions = (rep?.questions ?? []).filter((q) => !isLeadBounce(q));
   const waits: number[] = visibleQuestions
     .filter((q) => q.asked_at && closedAt(q) && isOwnerClosed(q))

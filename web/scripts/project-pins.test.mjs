@@ -105,25 +105,39 @@ test('前端接入：侧栏、专项一览、专项详情与看板均接入专�
   }
 });
 
-test('P1-3：projectData.metrics 排除负责人打回原话题（lead_bounce / bounced），保留旧记录口径', () => {
+test('P1-3：projectData.metrics 排除打回（含在途/未确认）与非主人未确认记录，保留旧记录口径', () => {
   const p = proj('p1', { started_at: 1000 });
   const onlyBounce = {
     project_key: 'p1',
     turns: [],
     questions: [
+      { token: 'b0', topic_key: 't1', state: 'held', asked_at: 1080, answered_at: null, closed_at: null, closed_by: 'lead_bounce_pending' },
       { token: 'b1', topic_key: 't1', state: 'answered', asked_at: 1100, answered_at: 1130, closed_at: 1130, closed_by: 'lead_bounce' },
       { token: 'b2', topic_key: 't1', state: 'answered', asked_at: 1200, answered_at: 1245, closed_at: 1245, closed_by: 'bounced' },
+      { token: 'b3', topic_key: 't1', state: 'answered', asked_at: 1250, answered_at: 1280, closed_at: 1280, closed_by: 'lead_bounce_unconfirmed' },
     ],
   };
   const mOnly = metrics(onlyBounce, p, []);
   assert.equal(mOnly.avgWait, null);
   assert.equal(mOnly.questions, 0);
 
+  const unconfirmedOnly = {
+    project_key: 'p1',
+    turns: [],
+    questions: [
+      { token: 'u1', topic_key: 't1', state: 'answered', asked_at: 1100, answered_at: 1130, closed_at: 1130, closed_by: 'lead_unconfirmed' },
+      { token: 'u2', topic_key: 't1', state: 'answered', asked_at: 1200, answered_at: 1230, closed_at: 1230, closed_by: 'steward_unconfirmed' },
+    ],
+  };
+  assert.equal(metrics(unconfirmedOnly, p, []).avgWait, null);
+
   const mixed = {
     project_key: 'p1',
     turns: [],
     questions: [
+      { token: 'b0', topic_key: 't1', state: 'held', asked_at: 1080, answered_at: null, closed_at: null, closed_by: 'lead_bounce_pending' },
       { token: 'b1', topic_key: 't1', state: 'answered', asked_at: 1100, answered_at: 1130, closed_at: 1130, closed_by: 'lead_bounce' },
+      { token: 'u1', topic_key: 't1', state: 'answered', asked_at: 1120, answered_at: 1150, closed_at: 1150, closed_by: 'lead_unconfirmed' },
       { token: 'l1', topic_key: 't1', state: 'answered', asked_at: 1150, answered_at: 1170, closed_at: 1170, closed_by: 'lead' },
       { token: 'o1', topic_key: 't1', state: 'answered', asked_at: 1200, answered_at: 1260, closed_at: 1260, closed_by: 'owner' },
       { token: 'f1', topic_key: 't1', state: 'answered', asked_at: 1300, answered_at: 1420, closed_at: 1420, closed_by: 'feedback' },
@@ -132,5 +146,5 @@ test('P1-3：projectData.metrics 排除负责人打回原话题（lead_bounce / 
   };
   const mMix = metrics(mixed, p, []);
   assert.equal(mMix.avgWait, 120);
-  assert.equal(mMix.questions, 4);
+  assert.equal(mMix.questions, 5);
 });

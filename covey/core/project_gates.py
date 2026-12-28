@@ -37,6 +37,21 @@ def texts(questions) -> list:
     return [text for text in found if isinstance(text, str) and text.strip()]
 
 
+def decision_texts(questions) -> list:
+    """All decision-bearing strings of ``questions`` shared across all triage paths: header, question, options,
+    plus structured ``context``, ``background``, ``cost`` and ``evidence`` fields."""
+    found = []
+    for question in questions if isinstance(questions, (list, tuple)) else ():
+        if not isinstance(question, dict):
+            continue
+        found.extend(texts([question]))
+        for key in ("context", "background", "cost", "evidence"):
+            val = question.get(key)
+            if isinstance(val, str) and val.strip():
+                found.append(val)
+    return found
+
+
 def hits(questions) -> list:
     """Context-aware gate hits in ``questions``, once each, in order. Reuses ``ask_kinds`` action/context rules plus
     credential/ops/personal guards so pure design discussions mentioning 部署/删除/线上/密码 do not false-trigger."""
@@ -59,10 +74,7 @@ def hits(questions) -> list:
         decl = ask_kinds.declared(question)
         if decl in ask_kinds.MUST_OWNER:
             add("主人点名亲定" if decl == "owner_asked" else ask_kinds.BY_KEY[decl].short)
-        parts = texts([question])
-        ctx = question.get("context")
-        if isinstance(ctx, str) and ctx.strip():
-            parts.append(ctx)
+        parts = decision_texts([question])
         for text in parts:
             for key in ask_kinds.ORDER:
                 for match in ask_kinds.PATTERNS[key].finditer(text):
@@ -118,12 +130,37 @@ _OPS_EXTRA = re.compile(
 )
 
 
+_GOAL_TECH_TAIL = r"(?!路径|文件|目录|分支|地址|端口|字段|节点|对象|表|库|环境|机器|容器|进程|位置|坐标|元素|组件|卡片|话题|函数|变量|方法|类名|模块)"
 _CORE_GOAL_HABIT = re.compile(
-    r"(?:核心|专项|项目)目标|(?:日常|工作|交互|使用|验收)习惯|改变(?:你|主人)?的?(?:日常|工作|交互|使用|验收)?习惯"
+    rf"(?:(?:核心|专项|项目|产品|最终|整体)的?目标{_GOAL_TECH_TAIL}|"
+    rf"(?:改变|改动|更改|修改|调整|变更|重定|重写|收缩|缩窄|扩大)[^，,。；;！？!?\n]{{0,8}}目标{_GOAL_TECH_TAIL}|"
+    r"(?:日常|每天|每日|平时|工作|交互|使用|验收|操作|协作|汇报)的?(?:工作|交互|使用|验收|操作|协作|汇报)?习惯|"
+    r"(?:改变|改动|更改|修改|调整|变更|打破)[^，,。；;！？!?\n]{0,10}习惯)"
 )
 _DIRECTION_SCOPE = re.compile(
     r"长期约定|技术路线|路线选择|大方向|整体架构|架构选型|立项|砍需求|缩水|扩大范围|范围变更|排期|延期|截止时间"
 )
+_CLAUSE_SPLIT = re.compile(r"([，,。；;！？!?\n]|(?:但是|但|不过|而是|然而|还是))")
+_ASK_OR_CHANGE = re.compile(r"是否|要不要|会不会|能不能|是不是|需不需要|可不可以|该不该|应不应该|改为|调整为|换成|变更成|改成")
+_NEGATED_DISCLAIMER = re.compile(
+    r"(?<![要会能是改该应])(?:并不|并未|不会|不能|不是|无须|无需|不必|不|未|非|没有|绝不|决不|避免)"
+    r"(?:会|要|去|再|主动|直接)?(?:改变|改动|更改|修改|调整|变更|影响|涉及|触及|动到|打破|重定|重写)"
+    r"[^，,。；;！？!?\n]{0,28}(?:目标|习惯|方向|路线|范围|排期|长期约定)"
+    r"|(?:保持|维持)[^，,。；;！？!?\n]{0,16}(?:目标|习惯|方向|路线|长期约定)[^，,。；;！？!?\n]{0,4}不变"
+)
+
+
+def _strip_disclaimers(text: str) -> str:
+    """Remove explicit clause-level disclaimers (e.g. '只改局部命名，不改变核心目标或日常习惯') while preserving
+    positive decision clauses or questions asking whether to change goals/habits."""
+    if not text:
+        return ""
+    out = []
+    for part in _CLAUSE_SPLIT.split(text):
+        if _NEGATED_DISCLAIMER.search(part) and not _ASK_OR_CHANGE.search(part):
+            part = _NEGATED_DISCLAIMER.sub("", part)
+        out.append(part)
+    return "".join(out)
 
 
 def _question_risk(questions, *, include_blocked: bool) -> str:
@@ -134,12 +171,12 @@ def _question_risk(questions, *, include_blocked: bool) -> str:
     for q in questions:
         if q.get("isSecret"):
             return "涉凭据安全"
-        kind = ask_kinds.question_kind(q)
+        combined = "\n".join(decision_texts([q]))
+        kind = ask_kinds.classify(combined) or ask_kinds.declared(q) or ask_kinds.OTHER
         if kind in ask_kinds.MUST_OWNER:
             return "主人点名亲定" if kind == "owner_asked" else ask_kinds.BY_KEY[kind].short
         if (include_blocked and kind == ask_kinds.BLOCKED) or ask_kinds.has_approval_metadata(q):
             return "需本人确认"
-        combined = "\n".join([*texts([q]), str(q.get("context") or "")])
         if _CREDENTIALS.search(combined):
             return "涉凭据安全"
         if _OPS_EXTRA.search(combined):
@@ -160,11 +197,11 @@ def lead_risk(questions) -> str:
 
 
 def goal_habit_risk(questions) -> str:
-    """核心目标与日常习惯检查：涉及核心目标或日常习惯决定时返回阻断原因，空串代表未命中。"""
+    """核心目标与日常习惯检查：汇总题面、选项与 context/background/cost/evidence，剥离明确否定说明后判断是否涉及核心目标或日常习惯决定。"""
     for q in questions if isinstance(questions, (list, tuple)) else ():
         if not isinstance(q, dict):
             continue
-        combined = "\n".join([*texts([q]), str(q.get("context") or "")])
+        combined = "\n".join(_strip_disclaimers(part) for part in decision_texts([q]))
         if _CORE_GOAL_HABIT.search(combined):
             return "核心目标或日常习惯"
     return ""
@@ -176,8 +213,8 @@ def answer_risk(questions) -> str:
 
 
 def tradeoff(questions) -> bool:
-    return any(re.search("方向|承诺|优先级|取舍|优先做|先做哪|优先哪|先保|改期", text)
-               for text in [*texts(questions), *(str(q.get("context") or "") for q in questions)])
+    return any(re.search("方向|承诺|优先级|取舍|优先做|先做哪|优先哪|先保|改期", _strip_disclaimers(text))
+               for text in decision_texts(questions))
 
 
 def reversible_risk(questions) -> str:
@@ -190,7 +227,7 @@ def reversible_risk(questions) -> str:
     for q in questions if isinstance(questions, (list, tuple)) else ():
         if not isinstance(q, dict):
             continue
-        combined = "\n".join([*texts([q]), str(q.get("context") or "")])
+        combined = "\n".join(_strip_disclaimers(part) for part in decision_texts([q]))
         if _DIRECTION_SCOPE.search(combined):
             return "长期约定或高代价方向/范围选择"
     return ""
