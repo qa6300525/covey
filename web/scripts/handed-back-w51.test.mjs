@@ -48,6 +48,7 @@ function loadAnswerFoot() {
       turnStats: (t) => (t.seconds ? { seconds: t.seconds } : null),
     },
     './workspaceView': workspaceView,
+    './filePreview': { openFilePreview: () => {} },
     './v34': {
       criteriaSummary: (items) => {
         if (!Array.isArray(items) || !items.length) return { text: '', unmet: false };
