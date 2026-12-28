@@ -5,6 +5,7 @@ import base64
 import json
 import os
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,12 +14,15 @@ from unittest import mock
 from covey.app import answer_cards, artifact_policy, one_min_pages, web_pairing, web_turns
 from covey.app.artifacts import Artifacts
 from covey.app.question_display import QuestionDisplay
+from covey.app.record_cards import RecordCards
 from covey.cards import answer_card, question_cards
 from covey.core import checkpoint, one_min_page
 from covey.core.jobs import job_key, upsert_job_record
+from covey.core.locks import resource_lock
 from covey.core.state import write_json, write_private_text
 from covey.core.trace import ToolTrace
 from covey.core.trace_store import load_trace, save_trace
+from covey.feishu.drive import DriveError
 
 # Valid 1x1 transparent PNG bytes.
 _TINY_PNG = base64.b64decode(
@@ -337,7 +341,8 @@ class AppAndWebIntegrationTests(unittest.TestCase):
                 saved = json.loads(qpath.read_text())
                 self.assertEqual(saved["decision_page"]["url"], "https://tenant.feishu.cn/file/boxcn999")
                 self.assertFalse(saved["decision_page"]["uploading"])
-                self.assertEqual(saved["decision_page"]["upload_state"], "done")
+                self.assertEqual(saved["decision_page"]["status"], "ready")
+                self.assertEqual(saved["decision_page"]["upload_state"], "ready")
                 self.assertIn("standalone", saved["decision_page"]["synced_targets"])
 
                 web_q_after = web_pairing.question_body(saved, "topic_9", 1)
@@ -484,7 +489,7 @@ class AppAndWebIntegrationTests(unittest.TestCase):
                 return qpath, rec
 
             with mock.patch.dict(os.environ, {"COVEY_ARTIFACT_UPLOAD": "1"}, clear=False):
-                # 1. drive_upload 抛异常 -> uploading 置为 False，保留本地路径与 web 预览
+                # 1. 无服务端拒绝确认的异常 -> 记为 uncertain（规则 1 严禁自动重发），保留本地路径与 web 预览
                 qpath1, rec1 = _make_record("fail0001aaaa1111")
                 page1 = one_min_pages.ensure_decision_page(ctx, rec1)
                 self.assertTrue(page1["uploading"])
@@ -499,12 +504,13 @@ class AppAndWebIntegrationTests(unittest.TestCase):
                 self.assertEqual(url1, "")
                 saved1 = json.loads(qpath1.read_text(encoding="utf-8"))
                 self.assertFalse(saved1["decision_page"]["uploading"])
-                self.assertEqual(saved1["decision_page"]["upload_state"], "failed")
+                self.assertEqual(saved1["decision_page"]["status"], "uncertain")
+                self.assertEqual(saved1["decision_page"]["upload_state"], "uncertain")
                 self.assertEqual(saved1["decision_page"]["url"], "")
                 self.assertTrue(Path(saved1["decision_page"]["path"]).is_file())
                 self.assertEqual(len(painted1), 1)
 
-                # 2. drive_upload 返回无效非 https 链接 -> uploading 同样置为 False
+                # 2. drive_upload 返回无效非 https 链接 -> 同样记为 uncertain，避免重复上传
                 qpath2, rec2 = _make_record("fail0002bbbb2222")
                 page2 = one_min_pages.ensure_decision_page(ctx, rec2)
                 self.assertTrue(page2["uploading"])
@@ -522,10 +528,33 @@ class AppAndWebIntegrationTests(unittest.TestCase):
                 self.assertEqual(url2, "")
                 saved2 = json.loads(qpath2.read_text(encoding="utf-8"))
                 self.assertFalse(saved2["decision_page"]["uploading"])
-                self.assertEqual(saved2["decision_page"]["upload_state"], "failed")
+                self.assertEqual(saved2["decision_page"]["status"], "uncertain")
+                self.assertEqual(saved2["decision_page"]["upload_state"], "uncertain")
                 self.assertEqual(saved2["decision_page"]["url"], "")
                 self.assertTrue(Path(saved2["decision_page"]["path"]).is_file())
                 self.assertEqual(len(painted2), 1)
+
+                # 3. 明确服务端拒绝（非歧义 DriveError）-> 记为 failed（与 uncertain 严格区分）
+                qpath3, rec3 = _make_record("fail0003cccc3333")
+                page3 = one_min_pages.ensure_decision_page(ctx, rec3)
+                self.assertTrue(page3["uploading"])
+                painted3 = []
+                fake_q3 = SimpleNamespace(
+                    display=SimpleNamespace(
+                        paint_decision_page=lambda _ctx, rec, targets=None: (painted3.append((rec, targets)), list(targets or ["standalone"]))[1]
+                    )
+                )
+                with mock.patch(
+                    "covey.app.one_min_pages.drive_upload",
+                    side_effect=DriveError("文件夹已满", code=1062507, ambiguous=False, category="api_error"),
+                ):
+                    url3 = one_min_pages.upload_decision_page(ctx, fake_artifacts, fake_q3, "fail0003cccc3333")
+                self.assertEqual(url3, "")
+                saved3 = json.loads(qpath3.read_text(encoding="utf-8"))
+                self.assertFalse(saved3["decision_page"]["uploading"])
+                self.assertEqual(saved3["decision_page"]["status"], "failed")
+                self.assertEqual(saved3["decision_page"]["upload_state"], "failed")
+                self.assertEqual(len(painted3), 1)
 
 
 class ReviewFixRegressionTests(unittest.TestCase):
@@ -1038,6 +1067,340 @@ class ReviewFixRegressionTests(unittest.TestCase):
         html_out = one_min_page.render_delivery_page(brief)
         self.assertIn(long_commit, html_out)
         self.assertIn(".lead { margin: 0; font-size: 14px; color: var(--read); overflow-wrap: anywhere; word-break: break-word; }", html_out)
+
+    def test_p1_4_r2_uncertain_timeout_blocks_mirror_and_cross_process_resend(self):
+        with tempfile.TemporaryDirectory(prefix="covey-p1-4-r2-uncertain-", dir="/tmp") as tmp:
+            state = Path(tmp)
+            ctx = SimpleNamespace(state_dir=state, profile="test", topic_id="topic_race")
+            token = "uncert11aaaa0001"
+            display, questions, artifacts, writes, puts, _ = self._make_display_env(state)
+            qpath, rec = self._seed_question(state, token, display_pending=False)
+            with mock.patch.dict(os.environ, {"COVEY_ARTIFACT_UPLOAD": "1"}, clear=False):
+                page = one_min_pages.ensure_decision_page(ctx, rec)
+                digest = page["digest"]
+
+                # Main card upload hits timeout without server confirmation -> status='uncertain', 1 upload, 1 PUT.
+                with mock.patch(
+                    "covey.app.one_min_pages.drive_upload",
+                    side_effect=DriveError("云空间接口调用失败（timeout）", ambiguous=True, category="timeout"),
+                ) as mock_upload:
+                    self.assertEqual(one_min_pages.upload_decision_page(ctx, artifacts, questions, token, digest), "")
+                    self.assertEqual(mock_upload.call_count, 1)
+
+                saved = json.loads(qpath.read_text(encoding="utf-8"))
+                self.assertEqual(saved["decision_page"]["status"], "uncertain")
+                self.assertEqual(saved["decision_page"]["upload_state"], "uncertain")
+                self.assertEqual(saved["decision_page"]["upload_digest"], digest)
+                self.assertFalse(saved["decision_page"]["uploading"])
+                self.assertEqual(len(writes), 1)
+                self.assertGreater(writes[0]["sequence"], 1)
+                self.assertEqual(
+                    json.loads((state / "browse-cards" / f"om_{token}.json").read_text(encoding="utf-8"))["sequence"],
+                    writes[0]["sequence"],
+                )
+                self.assertIn("上传结果待确认", json.loads(writes[0]["body"]["element"])["content"])
+                self.assertEqual(len(puts), 0)
+
+                # Mirror card arrives with the SAME digest (or another process triggers upload) -> MUST NOT re-upload!
+                mirror_mid = f"om_top_{token}"
+                mirror_cid = f"card_top_{token}"
+                write_private_text(
+                    state / "browse-cards" / f"{mirror_mid}.json",
+                    json.dumps({
+                        "card_id": mirror_cid, "topic_id": "topic_race", "chat_id": "oc_race",
+                        "question_token": token, "sequence": 10,
+                    }, ensure_ascii=False),
+                )
+                saved["mirror_message_id"] = mirror_mid
+                saved["mirror_card_id"] = mirror_cid
+                write_private_text(qpath, json.dumps(saved, ensure_ascii=False))
+
+                # Scheduling from mirror / another process is rejected (even if caller holds stale record).
+                stale_record = {**rec, "decision_page": {**page, "status": "idle", "upload_state": "idle"}}
+                self.assertFalse(one_min_pages.schedule_decision_page_upload(ctx, artifacts, questions, stale_record))
+
+                # Direct upload call from another process skips drive_upload and only syncs the new mirror target once.
+                with mock.patch("covey.app.one_min_pages.drive_upload") as mock_upload2:
+                    self.assertEqual(one_min_pages.upload_decision_page(ctx, artifacts, questions, token, digest), "")
+                    mock_upload2.assert_not_called()
+
+                self.assertEqual(len(writes), 2)  # 1 standalone + 1 mirror
+                self.assertEqual(writes[1]["card_id"], mirror_cid)
+                self.assertGreater(writes[1]["sequence"], 10)
+                self.assertEqual(
+                    json.loads((state / "browse-cards" / f"{mirror_mid}.json").read_text(encoding="utf-8"))["sequence"],
+                    writes[1]["sequence"],
+                )
+                self.assertIn("上传结果待确认", json.loads(writes[1]["body"]["element"])["content"])
+                # Repeated sync on both targets writes 0 additional times.
+                self.assertEqual(one_min_pages.sync_decision_page_display(ctx, questions, token), [])
+                self.assertEqual(len(writes), 2)
+
+    def test_p1_4_r2_concurrent_sync_claim_prevents_duplicate_put_and_keeps_network_outside_record_lock(self):
+        with tempfile.TemporaryDirectory(prefix="covey-p1-4-r2-dedup-", dir="/tmp") as tmp:
+            state = Path(tmp)
+            ctx = SimpleNamespace(state_dir=state, profile="test", topic_id="topic_race")
+            token = "dedup111aaaa0001"
+            qpath, rec = self._seed_question(state, token, display_pending=False)
+            with mock.patch.dict(os.environ, {"COVEY_ARTIFACT_UPLOAD": "1"}, clear=False):
+                page = one_min_pages.ensure_decision_page(ctx, rec)
+                saved = json.loads(qpath.read_text(encoding="utf-8"))
+                saved["decision_page"].update({
+                    "url": "https://tenant.feishu.cn/file/boxcn_dedup",
+                    "uploading": False,
+                    "status": "ready",
+                    "upload_state": "ready",
+                    "upload_digest": page["digest"],
+                })
+                write_private_text(qpath, json.dumps(saved, ensure_ascii=False))
+
+            entered_write = threading.Event()
+            release_write = threading.Event()
+            lock_free_during_io = {"ok": False}
+            writes: list[dict] = []
+
+            class _SlowMessenger:
+                def write_card(self, profile, method, card_id, resource, body, *, sequence, key):
+                    # Verify question record lock is NOT held across network I/O (Rule 1).
+                    with resource_lock("question", qpath):
+                        lock_free_during_io["ok"] = True
+                    entered_write.set()
+                    release_write.wait(timeout=5.0)
+                    writes.append({"card_id": card_id, "resource": resource, "sequence": sequence, "key": key})
+                    return {"ok": True}
+
+                def put_card(self, *_args, **_kwargs):
+                    raise AssertionError("put_card must never be called during decision page link sync")
+
+            voice = SimpleNamespace(safe_key=lambda v: str(v).replace("/", "_"))
+            harness = SimpleNamespace(voice=voice, topic_record=lambda _ctx, _chat, _jid: None)
+            runtime = SimpleNamespace(log=lambda _msg: None, jobs=SimpleNamespace(lock=mock.MagicMock(), by_id={}))
+            questions = SimpleNamespace(paint_question_state=lambda *_a: None)
+            display = QuestionDisplay(harness, runtime=runtime, messenger=_SlowMessenger(), cards=SimpleNamespace(), questions=questions)
+            questions.display = display
+
+            results: list[list[str]] = []
+
+            def _worker1():
+                results.append(one_min_pages.sync_decision_page_display(ctx, questions, token))
+
+            t1 = threading.Thread(target=_worker1)
+            t1.start()
+            self.assertTrue(entered_write.wait(timeout=5.0))
+            self.assertTrue(lock_free_during_io["ok"])
+
+            # Second concurrent caller sees cross-process syncing_targets claim -> 0 writes!
+            res2 = one_min_pages.sync_decision_page_display(ctx, questions, token)
+            self.assertEqual(res2, [])
+            release_write.set()
+            t1.join(timeout=5.0)
+
+            self.assertEqual(results, [["standalone"]])
+            self.assertEqual(len(writes), 1)
+            self.assertGreater(writes[0]["sequence"], 1)
+            seq_after_first = json.loads((state / "browse-cards" / f"om_{token}.json").read_text(encoding="utf-8"))["sequence"]
+            self.assertEqual(seq_after_first, writes[0]["sequence"])
+            # Third caller after settlement sees synced_targets -> 0 writes and sequence unchanged!
+            self.assertEqual(one_min_pages.sync_decision_page_display(ctx, questions, token), [])
+            self.assertEqual(len(writes), 1)
+            self.assertEqual(
+                json.loads((state / "browse-cards" / f"om_{token}.json").read_text(encoding="utf-8"))["sequence"],
+                seq_after_first,
+            )
+
+    def test_p1_4_r2_finished_task_card_update_record_panel_none_return_writes_once(self):
+        with tempfile.TemporaryDirectory(prefix="covey-p1-4-r2-task-", dir="/tmp") as tmp:
+            state = Path(tmp)
+            ctx = SimpleNamespace(state_dir=state, profile="test", topic_id="topic_done_task")
+            token = "task8888aaaa0001"
+            jkey = job_key("om_task_root_88", 88)
+            upsert_job_record(
+                state,
+                jkey,
+                message_id="om_task_root_88",
+                job_id=88,
+                topic_id="topic_done_task",
+                chat_id="oc_done_task",
+                status="waiting_user",
+                card_id="card_task_done_88",
+                card_message_id="om_task_card_88",
+                card_sequence=20,
+            )
+            qpath = state / "questions" / f"{token}.json"
+            rec = {
+                "token": token,
+                "topic_id": "topic_done_task",
+                "chat_id": "oc_done_task",
+                "job_id": 88,
+                "job_key": jkey,
+                "status": "pending",
+                "revision": 1,
+                "blocking": True,
+                "display_pending": False,
+                "origin": "project_ask",
+                "card_id": "card_task_done_88",
+                "summary": "已结束任务卡仅局部更新一次测试",
+                "questions": [{
+                    "id": "q1",
+                    "header": "确认",
+                    "question": "确认已结束任务卡不重复局部写？",
+                    "background": "背景" * 50,
+                    "options": [{"label": "确认（推荐）"}, {"label": "取消"}],
+                }],
+            }
+            write_private_text(qpath, json.dumps(rec, ensure_ascii=False))
+
+            writes: list[dict] = []
+
+            class _FakeMessenger:
+                def write_card(self, profile, method, card_id, resource, body, *, sequence, key):
+                    writes.append({"method": method, "card_id": card_id, "resource": resource, "sequence": sequence})
+                    return {"ok": True}
+
+            voice = SimpleNamespace(
+                safe_key=lambda v: str(v).replace("#", "-"),
+                key=lambda kind, mid: f"{kind}-{mid}",
+            )
+            jobs_mgr = SimpleNamespace(lock=threading.RLock(), by_id={}, topic_jobs=lambda _t, _c: [])
+            runtime = SimpleNamespace(log=lambda _msg: None, jobs=jobs_mgr)
+            cards_host = SimpleNamespace(runtime=runtime, messenger=_FakeMessenger(), voice=voice)
+            record_cards = RecordCards(cards_host)
+            original_rec = {
+                "key": jkey,
+                "job_id": 88,
+                "card_id": "card_task_done_88",
+                "card_message_id": "om_task_card_88",
+                "card_sequence": 20,
+            }
+            harness = SimpleNamespace(voice=voice, topic_record=lambda _ctx, _chat, _jid: original_rec)
+            questions = SimpleNamespace(paint_question_state=lambda *_a: None)
+            display = QuestionDisplay(harness, runtime=runtime, messenger=cards_host.messenger, cards=record_cards, questions=questions)
+            questions.display = display
+            artifacts = SimpleNamespace(
+                runtime=runtime,
+                in_day_folder=lambda _ctx, put: put("fld_day_task"),
+                space_links=lambda _ctx: ["https://tenant.feishu.cn/drive/folder/fld_root"],
+            )
+
+            with mock.patch.dict(os.environ, {"COVEY_ARTIFACT_UPLOAD": "1"}, clear=False):
+                page = one_min_pages.ensure_decision_page(ctx, rec)
+                with mock.patch(
+                    "covey.app.one_min_pages.drive_upload",
+                    return_value={"file_token": "ft_task", "url": "https://tenant.feishu.cn/file/boxcn_task_ok"},
+                ) as mock_upload:
+                    url = one_min_pages.upload_decision_page(ctx, artifacts, questions, token, page["digest"])
+                    self.assertEqual(url, "https://tenant.feishu.cn/file/boxcn_task_ok")
+                    self.assertEqual(mock_upload.call_count, 1)
+
+                # update_record_panel returns None on success -> must be treated as synced!
+                self.assertEqual(len(writes), 1)
+                self.assertEqual(writes[0]["card_id"], "card_task_done_88")
+                self.assertEqual(writes[0]["resource"], f"elements/{question_cards.decision_page_element_id(token)}")
+                self.assertGreater(writes[0]["sequence"], 20)
+                saved = json.loads(qpath.read_text(encoding="utf-8"))
+                self.assertIn("task", saved["decision_page"]["synced_targets"])
+
+                # Second sync must produce 0 extra writes (no duplicate PUT on finished task card).
+                self.assertEqual(one_min_pages.sync_decision_page_display(ctx, questions, token), [])
+                self.assertEqual(len(writes), 1)
+
+    def test_p1_7_r2_conflicting_single_select_lead_recommend_keeps_single_badge_and_separate_costs(self):
+        # Exact T603 R2 conflict scenario:
+        # Q1 配色: 保留（推荐） vs 提高对比度, Q1.cost = 不保留原色要更新图例
+        # Q2 布局: 保留 vs 调整（推荐）, Q2.cost = 不调整则窄屏偏松散
+        # Lead escalation recommends 提高对比度 with if_not = 小字仍难辨认
+        record = {
+            "token": "conflict00112233",
+            "status": "pending",
+            "origin": "project_ask",
+            "triage": {
+                "state": "escalated",
+                "by": "lead",
+                "why": "配色与布局方案存在可读性取舍，需主人拍板",
+                "context": "暗色模式下原浅灰小字对比度偏低",
+                "recommend": "提高对比度",
+                "if_not": "小字仍难辨认",
+            },
+            "questions": [
+                {
+                    "id": "q_color",
+                    "header": "配色",
+                    "question": "卡片文字配色如何定？",
+                    "cost": "不保留原色要更新图例",
+                    "options": [
+                        {"label": "保留（推荐）", "description": "沿用当前浅灰，图例无需同步修改"},
+                        {"label": "提高对比度", "description": "加深文字颜色，暗色模式更清晰"},
+                    ],
+                },
+                {
+                    "id": "q_layout",
+                    "header": "布局",
+                    "question": "卡片间距布局如何定？",
+                    "cost": "不调整则窄屏偏松散",
+                    "options": [
+                        {"label": "保留", "description": "维持原单栏间距"},
+                        {"label": "调整（推荐）", "description": "收紧留白以适配窄屏"},
+                    ],
+                },
+            ],
+        }
+        brief = one_min_page.build_decision_brief(record)
+        q_color, q_layout = brief["questions"]
+
+        # Single-select Q1 strictly has 1 recommended option (保留（推荐）); 提高对比度 carries separate 负责人意见.
+        self.assertEqual(sum(1 for o in q_color["options"] if o["recommended"]), 1)
+        self.assertTrue(q_color["options"][0]["recommended"])
+        self.assertFalse(q_color["options"][1]["recommended"])
+        self.assertEqual(q_color["options"][1]["alt_opinion"]["source"], "负责人意见")
+        self.assertEqual(q_color["options"][1]["alt_opinion"]["cost"], "小字仍难辨认")
+        self.assertTrue(q_color["has_lead_conflict"])
+
+        # Single-select Q2 strictly has 1 recommended option (调整（推荐）).
+        self.assertEqual(sum(1 for o in q_layout["options"] if o["recommended"]), 1)
+        self.assertTrue(q_layout["options"][1]["recommended"])
+
+        # Recommendations keep (question_id, label, source_kind) distinct with zero cross-cost contamination.
+        recs = brief["recommendations"]
+        rec_origin_color = next(r for r in recs if r["question_id"] == "q_color" and r["source_kind"] == "origin")
+        rec_lead_color = next(r for r in recs if r["question_id"] == "q_color" and r["source_kind"] == "lead")
+        rec_origin_layout = next(r for r in recs if r["question_id"] == "q_layout" and r["source_kind"] == "origin")
+
+        self.assertEqual(rec_origin_color["label"], "保留（推荐）")
+        self.assertEqual(rec_origin_color["cost"], "不保留原色要更新图例")
+        self.assertNotIn("小字仍难辨认", rec_origin_color["cost"])
+
+        self.assertEqual(rec_lead_color["label"], "提高对比度")
+        self.assertEqual(rec_lead_color["cost"], "小字仍难辨认")
+        self.assertEqual(rec_lead_color["conflicts_with"], "保留（推荐）")
+        self.assertNotIn("不保留原色要更新图例", rec_lead_color["cost"])
+
+        self.assertEqual(rec_origin_layout["label"], "调整（推荐）")
+        self.assertEqual(rec_origin_layout["cost"], "不调整则窄屏偏松散")
+
+        # HTML assertions: strictly 2 推荐 badges (1 per single-select question), conflict opinion & costs cleanly separated.
+        html_out = one_min_page.render_decision_page(brief)
+        self.assertEqual(html_out.count('<span class="pill pill-brand">推荐</span>'), 2)
+        self.assertIn('<span class="pill pill-info">负责人意见</span>', html_out)
+        self.assertIn("不选原题推荐（保留（推荐））的代价：", html_out)
+        self.assertIn("不采纳后果：小字仍难辨认", html_out)
+        sec4 = html_out.split("推荐选项与理由</h2>", 1)[1]
+        lead_box = next(box for box in sec4.split('<div class="rec-box">')[1:] if "提高对比度" in box)
+        self.assertIn("小字仍难辨认", lead_box)
+        self.assertNotIn("不保留原色要更新图例", lead_box)
+
+        # Multi-select question still allows multiple recommended badges while keeping costs strictly separated by source.
+        multi_record = {
+            **record,
+            "questions": [
+                {**record["questions"][0], "multiple": True},
+                record["questions"][1],
+            ],
+        }
+        multi_brief = one_min_page.build_decision_brief(multi_record)
+        self.assertEqual(sum(1 for o in multi_brief["questions"][0]["options"] if o["recommended"]), 2)
+        multi_lead = next(r for r in multi_brief["recommendations"] if r["question_id"] == "q_color" and r["source_kind"] == "lead")
+        self.assertEqual(multi_lead["cost"], "小字仍难辨认")
+        self.assertNotIn("不保留原色要更新图例", multi_lead["cost"])
 
 
 if __name__ == "__main__":

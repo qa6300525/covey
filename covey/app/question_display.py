@@ -257,12 +257,12 @@ class QuestionDisplay:
         updated: list[str] = []
         if record.get("question_message_id") and record.get("card_id") and (want is None or "standalone" in want):
             if self._patch_decision_element(ctx, record, record["question_message_id"], record["card_id"],
-                                            element, digest, "qdp"):
+                                            element, digest, "qdp", "standalone"):
                 updated.append("standalone")
         if record.get("mirror_message_id") and (want is None or "mirror" in want):
             mid = record["mirror_message_id"]
             cid = record.get("mirror_card_id") or mid
-            if self._patch_decision_element(ctx, record, mid, cid, element, digest, "qdp-top"):
+            if self._patch_decision_element(ctx, record, mid, cid, element, digest, "qdp-top", "mirror"):
                 updated.append("mirror")
         if not record.get("question_message_id") and record.get("card_id") and (want is None or "task" in want):
             try:
@@ -272,8 +272,14 @@ class QuestionDisplay:
                 self.runtime.log(f"decision page task element update failed token={token[:8]}: {type(exc).__name__}")
         return updated
 
-    def _patch_decision_element(self, ctx, record, mid, cid, element, digest: str, key_prefix: str) -> bool:
-        """Replace only ``element['element_id']`` on card ``cid`` (CardKit PUT elements/<id>), never the whole card."""
+    def _patch_decision_element(self, ctx, record, mid, cid, element, digest: str, key_prefix: str, target_name: str = "") -> bool:
+        """Replace only ``element['element_id']`` on card ``cid`` (CardKit PUT elements/<id>), never the whole card.
+
+        Reserves the monotonic card sequence under the short cross-process ``card`` lock, then performs the
+        CardKit network write outside all locks (Rule 1 + Rule 3).
+        """
+        from covey.app import one_min_pages
+
         token = str(record.get("token") or "")
         path = ctx.state_dir / "browse-cards" / (self.voice.safe_key(mid) + ".json")
         qpath = ctx.state_dir / "questions" / (token + ".json")
@@ -287,6 +293,10 @@ class QuestionDisplay:
                     if (disk.get("status") != "pending" or disk.get("display_pending")
                             or (digest and disk_page.get("digest") != digest)):
                         return False
+                    sig = one_min_pages.decision_page_sync_sig(disk_page)
+                    synced = disk_page.get("synced_targets") if isinstance(disk_page.get("synced_targets"), dict) else {}
+                    if target_name and sig and synced.get(target_name) == sig:
+                        return False
                     latest_el = decision_page_element(disk)
                     if latest_el is not None:
                         element = latest_el
@@ -295,16 +305,16 @@ class QuestionDisplay:
                     raise ValueError("问题卡片归属不一致")
                 card_id = saved.get("card_id") or cid
                 sequence = reserve(file_card(path, saved))
-                result = self.messenger.write_card(
-                    ctx.profile,
-                    "PUT",
-                    card_id,
-                    f"elements/{element['element_id']}",
-                    element_body(element),
-                    sequence=sequence,
-                    key=f"{key_prefix}-{token}-{sequence}",
-                )
-                return result is not None
+            result = self.messenger.write_card(
+                ctx.profile,
+                "PUT",
+                card_id,
+                f"elements/{element['element_id']}",
+                element_body(element),
+                sequence=sequence,
+                key=f"{key_prefix}-{token}-{sequence}",
+            )
+            return result is not None
         except Exception as exc:  # noqa: BLE001 - link stays persisted on disk and in web_sync
             self.runtime.log(f"decision page element update failed token={token[:8]}: {type(exc).__name__}")
             return False
@@ -341,8 +351,10 @@ class QuestionDisplay:
         # The question may have its own published card even when quiet mode omitted the original task card.
         original = self.harness.topic_record(ctx, chat_id, job_id)
         if original and original.get("card_id") and original.get("card_message_id"):
-            return bool(self.cards.update_record_panel(ctx, chat_id, "answer-state-" + str(time.time_ns()),
-                {"message_id": original["card_message_id"]}, original, element))
+            # update_record_panel signals success by returning None and failure by raising ValueError.
+            result = self.cards.update_record_panel(ctx, chat_id, "answer-state-" + str(time.time_ns()),
+                {"message_id": original["card_message_id"]}, original, element)
+            return True if result is None else bool(result)
         return False
 
     @staticmethod
@@ -479,13 +491,26 @@ class QuestionDisplay:
                 self.output_apart(ctx, current, text, ask, reply_to)
             sent = []
 
+            drawn_sig = one_min_pages.decision_page_sync_sig(
+                current.get("decision_page") if isinstance(current.get("decision_page"), dict) else None
+            )
+
             def remember(mid):
                 sent.append(mid)
                 mapping = ctx.state_dir / "browse-cards" / (self.voice.safe_key(mid) + ".json")
                 saved = json.loads(mapping.read_text())
                 saved["question_token"] = token
                 write_private_text(mapping, json.dumps(saved))
-                update_question(path, lambda r: {**r, "mirror_message_id": mid, "mirror_card_id": saved["card_id"]})
+
+                def _record_mirror(r):
+                    next_r = {**r, "mirror_message_id": mid, "mirror_card_id": saved["card_id"]}
+                    cur_page = next_r.get("decision_page")
+                    if drawn_sig and isinstance(cur_page, dict) and one_min_pages.decision_page_sync_sig(cur_page) == drawn_sig:
+                        prev_synced = cur_page.get("synced_targets") if isinstance(cur_page.get("synced_targets"), dict) else {}
+                        next_r["decision_page"] = {**cur_page, "synced_targets": {**prev_synced, "mirror": drawn_sig}}
+                    return next_r
+
+                update_question(path, _record_mirror)
                 # A quote of it goes to the topic; a reply to it stays where the topic's replies go.
                 route_message(ctx.state_dir, chat, mid, record["topic_id"], holder=record["topic_id"])
 

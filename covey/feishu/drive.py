@@ -11,7 +11,7 @@ import subprocess
 from urllib.parse import urlsplit
 
 from covey.core.text import safe_text
-from covey.feishu.transport import cli_result, lark_argv, set_failure
+from covey.feishu.transport import cli_result, is_ambiguous_failure, lark_argv, set_failure
 
 # Feishu holds at most 1500 children in a folder and answers this code when one more is created in a full one.
 FOLDER_LIMIT = 1500
@@ -25,9 +25,10 @@ class DriveError(ValueError):
     ``log_id`` as Feishu answered, ``code`` None when it gave none. A ValueError, so the callers' except clauses
     that show the reason still take it."""
 
-    def __init__(self, text, *, code=None, detail="", log_id=""):
+    def __init__(self, text, *, code=None, detail="", log_id="", ambiguous=None, category=""):
         super().__init__(text)
         self.code, self.detail, self.log_id = code, detail, log_id
+        self.ambiguous, self.category = ambiguous, category
 
     @property
     def full(self):
@@ -42,7 +43,7 @@ def _error_code(error):
         return None
 
 
-def drive_error(payload, category):
+def drive_error(payload, category, *, ambiguous=None):
     """The DriveError of a failed call that printed ``payload`` (lark-cli's error JSON, or None)."""
     error = (payload or {}).get("error") or {}
     if not isinstance(error, dict):
@@ -57,7 +58,7 @@ def drive_error(payload, category):
         text = f"云空间接口调用失败（错误码 {code}" + (f"：{detail}" if detail else "") + "）"
     else:
         text = f"云空间接口调用失败（{category}）"
-    return DriveError(text, code=code, detail=detail, log_id=log_id)
+    return DriveError(text, code=code, detail=detail, log_id=log_id, ambiguous=ambiguous, category=str(category or ""))
 
 
 def drive_call(profile, *args, cwd=None, timeout=120, log=None, need=()):
@@ -67,7 +68,8 @@ def drive_call(profile, *args, cwd=None, timeout=120, log=None, need=()):
                                   timeout=timeout, cwd=cwd, runner=subprocess.run)
     op = args[0] if args else "-"
     if failure:
-        exc = drive_error(payload, failure.category)
+        set_failure(failure)
+        exc = drive_error(payload, failure.category, ambiguous=is_ambiguous_failure(failure))
         if log is not None:
             log(f"drive call failed op={op} code={exc.code if exc.code is not None else '-'} "
                 f"category={failure.category} msg={exc.detail or '-'} log_id={exc.log_id or '-'}")
@@ -77,7 +79,11 @@ def drive_call(profile, *args, cwd=None, timeout=120, log=None, need=()):
     if missing:
         if log is not None:
             log(f"drive call answered without {','.join(missing)} op={op} fields={','.join(sorted(data)) or '-'}")
-        raise DriveError(f"云空间接口没有返回{FIELD_WORDS.get(missing[0], missing[0])}，可重新上传")
+        raise DriveError(
+            f"云空间接口没有返回{FIELD_WORDS.get(missing[0], missing[0])}，可重新上传",
+            ambiguous=True,
+            category="incomplete_response",
+        )
     return data
 
 

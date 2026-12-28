@@ -366,19 +366,26 @@ def build_decision_brief(record: dict, *, topic_label: str = "", topic_title: st
 
     triage_norm = _strip_recommend_suffix(triage_recommend) if triage_recommend else ""
     triage_matches = norm_to_qids.get(triage_norm, set()) if triage_norm else set()
+    lead_role = str(steward.get("name") or "负责人")
     # Bind card-wide triage.recommend to a specific question only when it uniquely matches exactly one question.
     triage_bound_qid = next(iter(triage_matches)) if len(triage_matches) == 1 else ""
     if triage_recommend and not triage_bound_qid:
-        lead_role = str(steward.get("name") or "负责人")
         recommendations.append({
             "question_id": "",
             "question_index": 0,
             "source": f"{lead_role}总建议",
+            "source_kind": "lead_overall",
             "question": "",
             "label": triage_recommend,
             "reason": triage_context,
             "cost": triage_if_not,
+            "conflicts_with": "",
         })
+
+    def _join_distinct(first: str, second: str) -> str:
+        if first and second and first != second:
+            return f"{first}；{second}"
+        return first or second
 
     for idx, q in enumerate(questions, 1):
         qid = str(q.get("id") or f"q{idx}")
@@ -391,40 +398,147 @@ def build_decision_brief(record: dict, *, topic_label: str = "", topic_title: st
         q_recommend = _clean_text(q.get("recommend"), 400)
         q_rec_norm = _strip_recommend_suffix(q_recommend) if q_recommend else ""
         multiple = bool(q.get("multiple") or q.get("multiSelect"))
-        options_out = []
-        seen_rec_norms: set[str] = set()
+
+        parsed_opts = []
+        origin_indices: list[int] = []
+        triage_index: int | None = None
         for opt_idx, opt in enumerate(q.get("options") or (), 1):
             if not isinstance(opt, dict):
                 continue
             label = _clean_text(opt.get("label"), 200)
             desc = _clean_text(opt.get("description"), 2000)
             opt_norm = _strip_recommend_suffix(label)
-            by_label = _is_recommended_label(label)
-            by_q_rec = bool(q_rec_norm) and opt_norm == q_rec_norm
+            by_origin = _is_recommended_label(label) or (bool(q_rec_norm) and opt_norm == q_rec_norm)
             by_triage = bool(triage_bound_qid) and qid == triage_bound_qid and opt_norm == triage_norm
-            is_rec = by_label or by_q_rec or by_triage
-            options_out.append({
+            pos = len(parsed_opts)
+            if by_origin:
+                origin_indices.append(pos)
+            if by_triage and triage_index is None:
+                triage_index = pos
+            parsed_opts.append({
                 "index": opt_idx,
                 "label": label,
-                "description": desc,
-                "recommended": is_rec,
+                "desc": desc,
+                "norm": opt_norm,
+                "by_origin": by_origin,
+                "by_triage": by_triage,
             })
-            if is_rec and opt_norm and opt_norm not in seen_rec_norms:
-                seen_rec_norms.add(opt_norm)
-                rec_reason = desc or (triage_context if by_triage else "")
-                rec_cost = cost or (triage_if_not if by_triage else "")
-                rec_source = header or f"第 {idx} 题"
-                if by_triage and not by_label and not by_q_rec:
-                    rec_source = f"{str(steward.get('name') or '负责人')} · {rec_source}"
-                recommendations.append({
-                    "question_id": qid,
-                    "question_index": idx,
-                    "source": rec_source,
-                    "question": q_text,
-                    "label": label,
-                    "reason": rec_reason,
-                    "cost": rec_cost,
-                })
+
+        primary_origin_idx = origin_indices[0] if origin_indices else None
+        lead_conflicts_origin = (
+            not multiple
+            and primary_origin_idx is not None
+            and triage_index is not None
+            and triage_index != primary_origin_idx
+        )
+        origin_rec_label = parsed_opts[primary_origin_idx]["label"] if primary_origin_idx is not None else ""
+
+        options_out = []
+        seen_rec_keys: set[tuple[str, str, str]] = set()
+        q_label_short = header or f"第 {idx} 题"
+        for pos, item in enumerate(parsed_opts):
+            by_origin = item["by_origin"]
+            by_triage = item["by_triage"]
+            if multiple:
+                is_rec = by_origin or by_triage
+                alt_opinion = None
+            else:
+                if primary_origin_idx is not None:
+                    is_rec = pos == primary_origin_idx
+                    if lead_conflicts_origin and pos == triage_index:
+                        alt_opinion = {
+                            "source": f"{lead_role}意见",
+                            "reason": triage_context,
+                            "cost": triage_if_not,
+                        }
+                    else:
+                        alt_opinion = None
+                else:
+                    is_rec = pos == triage_index
+                    alt_opinion = None
+
+            rec_source_tag = ""
+            if is_rec:
+                if by_origin and by_triage:
+                    rec_source_tag = f"{lead_role}与原题一致推荐"
+                elif by_triage and not by_origin:
+                    rec_source_tag = f"{lead_role}推荐"
+                else:
+                    rec_source_tag = "原题推荐" if lead_conflicts_origin else "推荐"
+
+            options_out.append({
+                "index": item["index"],
+                "label": item["label"],
+                "description": item["desc"],
+                "recommended": is_rec,
+                "recommend_source": rec_source_tag,
+                **({"alt_opinion": alt_opinion} if alt_opinion else {}),
+            })
+
+            opt_norm = item["norm"]
+            if not opt_norm:
+                continue
+            if is_rec and by_origin and by_triage:
+                key = (qid, opt_norm, "aligned")
+                if key not in seen_rec_keys:
+                    seen_rec_keys.add(key)
+                    recommendations.append({
+                        "question_id": qid,
+                        "question_index": idx,
+                        "source": f"{q_label_short}（{lead_role}一致推荐）",
+                        "source_kind": "aligned",
+                        "question": q_text,
+                        "label": item["label"],
+                        "reason": _join_distinct(item["desc"], triage_context),
+                        "cost": _join_distinct(triage_if_not, cost),
+                        "conflicts_with": "",
+                    })
+            elif is_rec and by_origin:
+                key = (qid, opt_norm, "origin")
+                if key not in seen_rec_keys:
+                    seen_rec_keys.add(key)
+                    recommendations.append({
+                        "question_id": qid,
+                        "question_index": idx,
+                        "source": f"{q_label_short} · 原题推荐" if lead_conflicts_origin else q_label_short,
+                        "source_kind": "origin",
+                        "question": q_text,
+                        "label": item["label"],
+                        "reason": item["desc"],
+                        "cost": cost,
+                        "conflicts_with": "",
+                    })
+            elif is_rec and by_triage:
+                key = (qid, opt_norm, "lead")
+                if key not in seen_rec_keys:
+                    seen_rec_keys.add(key)
+                    recommendations.append({
+                        "question_id": qid,
+                        "question_index": idx,
+                        "source": f"{lead_role} · {q_label_short}",
+                        "source_kind": "lead",
+                        "question": q_text,
+                        "label": item["label"],
+                        "reason": triage_context or item["desc"],
+                        "cost": triage_if_not,
+                        "conflicts_with": "",
+                    })
+            elif alt_opinion is not None:
+                key = (qid, opt_norm, "lead")
+                if key not in seen_rec_keys:
+                    seen_rec_keys.add(key)
+                    recommendations.append({
+                        "question_id": qid,
+                        "question_index": idx,
+                        "source": f"{lead_role}转交意见 · {q_label_short}",
+                        "source_kind": "lead",
+                        "question": q_text,
+                        "label": item["label"],
+                        "reason": triage_context or item["desc"],
+                        "cost": triage_if_not,
+                        "conflicts_with": origin_rec_label,
+                    })
+
         question_blocks.append({
             "id": qid,
             "index": idx,
@@ -435,6 +549,8 @@ def build_decision_brief(record: dict, *, topic_label: str = "", topic_title: st
             "evidence": ev,
             "cost": cost,
             "multiple": multiple,
+            "origin_recommended_label": origin_rec_label,
+            "has_lead_conflict": lead_conflicts_origin,
             "options": options_out,
         })
 
@@ -550,13 +666,33 @@ def render_decision_page(brief: dict) -> str:
         if opts:
             rows = []
             for o in opts:
-                rec_badge = '<span class="pill pill-brand">推荐</span>' if o.get("recommended") else ""
-                cls = "opt-row is-rec" if o.get("recommended") else "opt-row"
+                alt = o.get("alt_opinion") if isinstance(o.get("alt_opinion"), dict) else None
+                if o.get("recommended"):
+                    rec_badge = '<span class="pill pill-brand">推荐</span>'
+                    cls = "opt-row is-rec"
+                elif alt:
+                    rec_badge = f'<span class="pill pill-info">{esc(alt.get("source") or "负责人意见")}</span>'
+                    cls = "opt-row"
+                else:
+                    rec_badge = ""
+                    cls = "opt-row"
                 desc_html = f'<div class="opt-desc">{render_text_blocks(o["description"])}</div>' if o.get("description") else '<div class="opt-desc muted">未填额外影响说明</div>'
+                alt_html = ""
+                if alt:
+                    alt_bits = []
+                    if alt.get("reason"):
+                        alt_bits.append(esc(alt["reason"]))
+                    if alt.get("cost"):
+                        alt_bits.append("不采纳后果：" + esc(alt["cost"]))
+                    alt_body = "；".join(alt_bits) if alt_bits else "转交时建议优先考虑此项"
+                    alt_html = (
+                        f'<div class="cost-box"><strong>{esc(alt.get("source") or "负责人意见")}'
+                        f'（与原题默认推荐不同）：</strong>{alt_body}</div>'
+                    )
                 rows.append(
                     f'<div class="{cls}">'
                     f'<div class="opt-idx">{o["index"]}.</div>'
-                    f'<div><div class="opt-label">{esc(o["label"])}</div>{desc_html}</div>'
+                    f'<div><div class="opt-label">{esc(o["label"])}</div>{desc_html}{alt_html}</div>'
                     f'<div>{rec_badge}</div>'
                     "</div>"
                 )
@@ -565,7 +701,11 @@ def render_decision_page(brief: dict) -> str:
             inner = '<p class="muted">本题无预设选项，需你直接给出意见或要求。</p>'
         cost_html = ""
         if q.get("cost"):
-            cost_html = '<div class="cost-box"><strong>不选推荐的代价：</strong>' + esc(q["cost"]) + "</div>"
+            if q.get("has_lead_conflict") and q.get("origin_recommended_label"):
+                cost_label = f"不选原题推荐（{q['origin_recommended_label']}）的代价："
+            else:
+                cost_label = "不选推荐的代价："
+            cost_html = f'<div class="cost-box"><strong>{esc(cost_label)}</strong>{esc(q["cost"])}</div>'
         s3_parts.append(f'<div class="sub-card"><div class="sub-title">{esc(q_head)}</div>{inner}{cost_html}</div>')
     if brief.get("triage_if_not"):
         s3_parts.append(
@@ -581,15 +721,22 @@ def render_decision_page(brief: dict) -> str:
     recs = brief.get("recommendations") or []
     if recs:
         for rec in recs:
-            src_pill = f'<span class="pill pill-brand">{esc(rec["source"])}</span>' if rec.get("source") else ""
+            is_conflict_lead = rec.get("source_kind") == "lead" and bool(rec.get("conflicts_with"))
+            pill_cls = "pill pill-info" if is_conflict_lead else "pill pill-brand"
+            src_pill = f'<span class="{pill_cls}">{esc(rec["source"])}</span>' if rec.get("source") else ""
+            conflict_note = (
+                f'<span class="muted">（与原题默认推荐「{esc(rec["conflicts_with"])}」不同）</span>'
+                if is_conflict_lead else ""
+            )
             reason_html = render_text_blocks(rec.get("reason")) if rec.get("reason") else '<p class="muted">未另写推荐理由，见上方选项说明。</p>'
+            cost_prefix = "不采纳此意见的代价：" if is_conflict_lead else "不选它的代价："
             cost_html = (
-                '<div class="cost-box"><strong>不选它的代价：</strong>' + esc(rec["cost"]) + "</div>"
+                f'<div class="cost-box"><strong>{cost_prefix}</strong>' + esc(rec["cost"]) + "</div>"
                 if rec.get("cost") else ""
             )
             s4_parts.append(
                 '<div class="rec-box">'
-                f'<div class="rec-head">{src_pill}<span>{esc(rec["label"])}</span></div>'
+                f'<div class="rec-head">{src_pill}<span>{esc(rec["label"])}</span>{conflict_note}</div>'
                 f"{reason_html}{cost_html}"
                 "</div>"
             )

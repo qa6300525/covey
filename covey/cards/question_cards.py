@@ -478,11 +478,17 @@ def decision_page_element(record):
     eid = decision_page_element_id(record.get("token"))
     url = str(page.get("url") or "").strip()
     web_url = str(page.get("web_url") or "").strip()
+    status = str(page.get("status") or page.get("upload_state") or "")
     if url.startswith("https://"):
         text = f"**1 分钟决策背景页**：[查看完整现状、证据与各选项代价]({url})"
         if web_url.startswith(("https://", "http://")):
             text += f" · [网页工作台]({web_url})"
         return {"tag": "markdown", "element_id": eid, "text_size": "notation", "content": text}
+    if status == "uncertain":
+        if web_url.startswith(("https://", "http://")):
+            return {"tag": "markdown", "element_id": eid, "text_size": "notation",
+                    "content": f"**1 分钟决策背景页**：[在网页工作台查看完整背景]({web_url})（云空间上传结果待确认，可本地或网页查看）"}
+        return {**note("1 分钟决策背景页已生成（云空间上传结果待确认，可本地或网页工作台查看）。"), "element_id": eid}
     if web_url.startswith(("https://", "http://")):
         suffix = "（云空间上传中…）" if page.get("uploading") else ""
         return {"tag": "markdown", "element_id": eid, "text_size": "notation",
