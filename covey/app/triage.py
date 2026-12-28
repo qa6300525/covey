@@ -32,8 +32,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from covey.app import project_lead, steward
-from covey.app.triage_view import consecutive_bounces, held_questions, last_done_at, lead_held
-from covey.app.answers import AnswerIncomplete, answer_fields, question_bounce_fields
+from covey.app.triage_view import consecutive_bounces, held_questions, last_done_at, lead_held, pending_ledger_questions
+from covey.app.answers import AnswerIncomplete, actual_submitter, answer_fields, question_bounce_fields
 from covey.cards.question_cards import triage_element
 from covey.core import memory as core_memory
 from covey.core import butler_settings, project_gates, project_memory, projects, run_dir, triage, turn_source
@@ -59,11 +59,24 @@ CONFIRMED_DELIVERY_STATES = frozenset({"delivered", "queued", "running", "done"}
 CLOSED_STATUSES = frozenset({"cancelled", "superseded", "set_aside"})
 
 
+def delivery_cancelled(record) -> bool:
+    """Whether a live native question's in-flight delivery was withdrawn/cancelled before acknowledgement."""
+    return isinstance(record, dict) and (
+        record.get("delivery_cancelled") is True or record.get("delivery_state") == "cancelled"
+    )
+
+
+def is_closed(record) -> bool:
+    """Whether ``record`` was closed/withdrawn without confirmed delivery (cancelled, superseded, set_aside,
+    or withdrawn while awaiting_ack)."""
+    return isinstance(record, dict) and (record.get("status") in CLOSED_STATUSES or delivery_cancelled(record))
+
+
 def delivery_confirmed(record) -> bool:
     """Shared delivery-confirmation check: a question's answer/bounce is confirmed delivered only when status is
-    ``answered`` and delivery is not ``awaiting_ack`` (native live questions additionally require an explicit
-    confirmed ``delivery_state`` such as ``delivered``)."""
-    if not isinstance(record, dict) or record.get("status") != "answered":
+    ``answered``, not withdrawn via ``delivery_cancelled``, and delivery is not ``awaiting_ack`` (native live
+    questions additionally require an explicit confirmed ``delivery_state`` such as ``delivered``)."""
+    if not isinstance(record, dict) or record.get("status") != "answered" or delivery_cancelled(record):
         return False
     ds = str(record.get("delivery_state") or "")
     if ds == "awaiting_ack":
@@ -75,12 +88,56 @@ def delivery_confirmed(record) -> bool:
 
 def delivery_in_flight(record) -> bool:
     """Whether ``record`` is still submitting or awaiting backend acknowledgement (not yet confirmed or terminal)."""
-    if not isinstance(record, dict):
+    if not isinstance(record, dict) or delivery_cancelled(record):
         return False
     status = record.get("status", "pending")
     if status in {"pending", "submitting"}:
         return True
     return status == "answered" and not delivery_confirmed(record)
+
+
+def _apply_bounce_streak(data, state_dir, topic, tok, now, done_at) -> int:
+    """In-place atomic update of ``data['bounce_streaks'][topic]`` inside ``projects.update``; deduplicated by token."""
+    streaks = data.get("bounce_streaks") if isinstance(data.get("bounce_streaks"), dict) else {}
+    cur = streaks.get(topic) if isinstance(streaks.get(topic), dict) else None
+    if cur is not None:
+        seen = [str(t) for t in (cur.get("tokens") or ()) if t]
+        last_tok = str(cur.get("last_token") or "")
+        if last_tok and last_tok not in seen:
+            seen.append(last_tok)
+        if tok and (tok == last_tok or tok in seen):
+            return max(1, int(cur.get("count") or 0))
+        prev_count = int(cur.get("count") or 0)
+        prev_at = float(cur.get("at") or 0.0)
+        if prev_count == 0 and prev_at and now < prev_at:
+            return 0  # A newer reset event already cleared older bounces.
+        if done_at and prev_at and prev_at < done_at:
+            prev_count = 0
+            seen = []
+        new_count = prev_count + 1
+        if tok:
+            seen.append(tok)
+        streaks[topic] = {"count": new_count, "last_token": tok or last_tok, "tokens": seen[-10:], "at": max(now, prev_at)}
+    else:
+        prev_count = consecutive_bounces(None, data, topic)
+        new_count = prev_count + 1
+        streaks[topic] = {"count": new_count, "last_token": tok, "tokens": [tok] if tok else [], "at": now}
+    data["bounce_streaks"] = streaks
+    return new_count
+
+
+def _apply_reset_streak(data, topic, tok, now) -> None:
+    """In-place reset of ``data['bounce_streaks'][topic]`` inside ``projects.update`` (ignored if a newer event exists)."""
+    streaks = data.get("bounce_streaks") if isinstance(data.get("bounce_streaks"), dict) else {}
+    cur = streaks.get(topic) if isinstance(streaks.get(topic), dict) else {}
+    prev_at = float(cur.get("at") or 0.0)
+    if prev_at and now < prev_at:
+        return
+    prev_tok = str(cur.get("last_token") or "")
+    if cur.get("count") == 0 and (not tok or prev_tok == tok):
+        return
+    streaks[topic] = {"count": 0, "last_token": tok or prev_tok, "tokens": [], "at": now}
+    data["bounce_streaks"] = streaks
 
 
 def record_bounce_settled(state_dir, project_id, topic_id, token, at=None) -> int:
@@ -95,22 +152,7 @@ def record_bounce_settled(state_dir, project_id, topic_id, token, at=None) -> in
     result = [1]
 
     def change(data):
-        streaks = data.get("bounce_streaks") if isinstance(data.get("bounce_streaks"), dict) else {}
-        cur = streaks.get(topic) if isinstance(streaks.get(topic), dict) else None
-        if cur is not None and tok and str(cur.get("last_token") or "") == tok:
-            result[0] = max(1, int(cur.get("count") or 0))
-            return
-        if cur is not None:
-            prev_count = int(cur.get("count") or 0)
-            prev_at = float(cur.get("at") or 0.0)
-            if done_at and prev_at and prev_at < done_at:
-                prev_count = 0
-        else:
-            prev_count = consecutive_bounces(state_dir, data, topic)
-        new_count = prev_count + 1
-        streaks[topic] = {"count": new_count, "last_token": tok, "at": now}
-        data["bounce_streaks"] = streaks
-        result[0] = new_count
+        result[0] = _apply_bounce_streak(data, state_dir, topic, tok, now, done_at)
 
     try:
         projects.update(state_dir, project_id, change)
@@ -129,13 +171,7 @@ def reset_bounce_streak(state_dir, project_id, topic_id, *, token="") -> None:
     now = time.time()
 
     def change(data):
-        streaks = data.get("bounce_streaks") if isinstance(data.get("bounce_streaks"), dict) else {}
-        cur = streaks.get(topic) if isinstance(streaks.get(topic), dict) else {}
-        prev_tok = str(cur.get("last_token") or "")
-        if cur.get("count") == 0 and (not tok or prev_tok == tok):
-            return
-        streaks[topic] = {"count": 0, "last_token": tok or prev_tok, "at": now}
-        data["bounce_streaks"] = streaks
+        _apply_reset_streak(data, topic, tok, now)
 
     try:
         projects.update(state_dir, project_id, change)
@@ -318,7 +354,12 @@ def _escalate_detail(
         now = time.time()
         if skip_answering and _answering_active(row, now):
             return None
-        return {**triage.moved(row, triage.ESCALATED, why=cut(why, 400), by=by, at=now, **extra), "display_pending": True}
+        # Clear any unsent lead/steward claim intent so a later owner answer on this escalated question is never
+        # misclassified as a lead bounce or lead answer.
+        cleaned = {k: v for k, v in triage.of(row).items()
+                   if k not in ("answering", "action", "event", "mode", "reason", "evidence", "actor", "delivery_outcome")}
+        return {**triage.moved({**row, "triage": cleaned}, triage.ESCALATED, why=cut(why, 400), by=by, at=now, **extra),
+                "display_pending": True}
 
     moved = update_question(path, change)
     if moved is None:
@@ -596,7 +637,8 @@ def _settle_uncertain_steward(env, path, record, *, who="", detail="", now=None)
     def move(row):
         if row.get("status") != "uncertain" or triage.state(row) != triage.HELD:
             return None
-        return triage.moved(row, triage.ESCALATED, why=cut(why, 120), by="error", at=now, answering=0)
+        return triage.moved(row, triage.ESCALATED, why=cut(why, 120), by="error", at=now, answering=0,
+                            delivery_outcome="unconfirmed")
 
     moved = update_question(path, move)
     latest = moved or read_object(path) or record
@@ -630,9 +672,9 @@ def _settle_uncertain_steward(env, path, record, *, who="", detail="", now=None)
 
 
 def has_pending_work(state_dir) -> bool:
-    """Whether any triage held, unshown escalated, or unnotified uncertain steward question still requires sweeping."""
+    """Whether any triage held, pending-ledger, unshown escalated, or unnotified uncertain steward question still requires sweeping."""
     state = Path(state_dir)
-    if lead_held(state):
+    if lead_held(state) or pending_ledger_questions(state):
         return True
     store = directory_store(state / "questions")
     if any(unshown(row) and int(triage.of(row).get("reshows") or 0) < RESHOW_TRIES for _, row in store.query(status="pending")):
@@ -673,11 +715,15 @@ def sweep(env, now=None) -> None:
                     if record.get("status") == "uncertain":
                         _settle_uncertain_steward(env, path, record, now=now)
                         continue
+                    if is_closed(record) or delivery_confirmed(record):
+                        settled_review(state, record, now=now)
+                        continue
                     if delivery_in_flight(record) and answering and now - answering >= triage.ANSWERING:
                         job = find_job_record(state, record.get("job_key")) or {}
                         if job.get("status") not in RUNNING:
                             update_question(path, lambda row: triage.moved(row, triage.ESCALATED, why="原生回答未收到任务确认",
-                                                                           by="error", at=now, answering=0)
+                                                                           by="error", at=now, answering=0,
+                                                                           delivery_outcome="unconfirmed")
                                             if triage.state(row) == triage.HELD and delivery_in_flight(row) else None)
                             continue
                     settled_review(state, record, now=now)
@@ -686,7 +732,7 @@ def sweep(env, now=None) -> None:
                 if status == "uncertain":
                     _settle_uncertain_steward(env, path, record, now=now)
                     continue
-                if delivery_confirmed(record) or status in CLOSED_STATUSES:
+                if delivery_confirmed(record) or is_closed(record):
                     settled_review(state, record, now=now)
                     continue
                 if delivery_in_flight(record) and answering and now - answering >= triage.ANSWERING:
@@ -697,7 +743,8 @@ def sweep(env, now=None) -> None:
                     ):
                         why = "原生打回未收到任务确认" if found.get("action") == "bounce" else "原生回答未收到任务确认"
                         moved = update_question(path, lambda row: triage.moved(row, triage.ESCALATED, why=why,
-                                                                               by="error", at=now, answering=0)
+                                                                               by="error", at=now, answering=0,
+                                                                               delivery_outcome="unconfirmed")
                                                 if triage.state(row) == triage.HELD and delivery_in_flight(row) else None)
                         if moved and found.get("project"):
                             label = topic_label(state, moved.get("topic_id")) or str(moved.get("topic_id"))[:8]
@@ -730,6 +777,11 @@ def sweep(env, now=None) -> None:
                     receipt(state, projects.read_record(state, held_pid), record, now)
         except Exception as exc:  # noqa: BLE001 - the others are looked at all the same
             env.runtime.log(f"question triage sweep failed token={str(record.get('token'))[:8]}: {type(exc).__name__}")
+    for path, record in pending_ledger_questions(state):
+        try:
+            _flush_lead_ledger(state, path, record)
+        except Exception as exc:  # noqa: BLE001 - retry on next sweep
+            env.runtime.log(f"question triage ledger flush failed token={str(record.get('token'))[:8]}: {type(exc).__name__}")
     for _, record in directory_store(state / "questions").query(status="pending"):
         if reshow_due(record, now):
             reshow(env, record, now)
@@ -933,14 +985,116 @@ def reviewed_question(state, project, token):
     return row
 
 
+def _flush_lead_ledger(state_dir, path, record) -> bool:
+    """Durably and idempotently flush a confirmed lead/steward settlement (bounce streak + triage audit row)
+    into the project record on the Bridge side. Keeps ``ledger_pending=True`` on OSError so a later sweep or
+    settlement recovers it without losing counts or duplicating rows."""
+    state = Path(state_dir)
+    current = read_object(path) or record
+    saved_triage = triage.of(current)
+    if not saved_triage.get("ledger_pending"):
+        return True
+    token = str(current.get("token") or "")
+    topic = str(current.get("topic_id") or "")
+    tstate = saved_triage.get("state")
+    at = float(saved_triage.get("ledger_at") or saved_triage.get("at") or time.time())
+    owner = current.get("steward")
+
+    def clear_pending():
+        update_question(path, lambda row: {**row, "triage": {**triage.of(row), "ledger_pending": False}}
+                        if triage.of(row).get("ledger_pending") else None)
+
+    if isinstance(owner, dict):
+        pid = str(owner.get("id") or "")
+        if not pid or tstate != triage.ANSWERED:
+            clear_pending()
+            return True
+        if current.get("response_kind") == "feedback":
+            detail = f"{summary(current)} → 补充说明：{cut(str(current.get('feedback') or ''), ROW)}"
+        else:
+            detail = summary(current, current.get("answers"))
+        line = f"「{owner.get('project_name') or '原专项'}」 · {detail}"
+        row_obj = {"at": at, "text": cut("代答：" + line, 300), "token": token, "topic": topic, "kind": "answered",
+                   "source": owner, **({"evidence": list(saved_triage.get("evidence") or ())} if saved_triage.get("evidence") else {})}
+
+        def change_steward(data):
+            rows = data.get("triage") if isinstance(data.get("triage"), list) else []
+            if not any(isinstance(r, dict) and r.get("token") == token and r.get("kind") == "answered" for r in rows):
+                rows.append(row_obj)
+                data["triage"] = rows[-LOG_KEPT:]
+
+        try:
+            projects.update(state, pid, change_steward)
+        except KeyError:
+            clear_pending()
+            return True
+        except (OSError, ValueError):
+            return False
+        clear_pending()
+        return True
+
+    pid = str(saved_triage.get("project") or "")
+    if not pid or tstate not in {triage.BOUNCED, triage.ANSWERED}:
+        clear_pending()
+        return True
+    label = topic_label(state, topic) or topic[:8]
+    done_at = last_done_at(state, topic)
+
+    def change_lead(data):
+        rows = data.get("triage") if isinstance(data.get("triage"), list) else []
+        if tstate == triage.BOUNCED:
+            count = _apply_bounce_streak(data, state, topic, token, at, done_at)
+            reason_clean = str(saved_triage.get("reason") or saved_triage.get("why") or "")
+            if not any(isinstance(r, dict) and r.get("token") == token and r.get("kind") == "bounced" for r in rows):
+                line = f"{label} · {summary(current)}"
+                row_obj = {"at": at, "text": cut(f"打回（第 {count}/{triage.BOUNCE_MAX} 次，{cut(reason_clean, 60)}）：{line}", 300),
+                           "token": token, "topic": topic, "kind": "bounced",
+                           **({"reason": cut(reason_clean, 160)} if reason_clean else {}),
+                           **({"bounce_count": int(count)} if count else {})}
+                rows.append(row_obj)
+                data["triage"] = rows[-LOG_KEPT:]
+        else:
+            _apply_reset_streak(data, topic, token, at)
+            if not any(isinstance(r, dict) and r.get("token") == token and r.get("kind") == "answered" for r in rows):
+                mode = str(saved_triage.get("mode") or triage.MODE_EVIDENCE)
+                reason_clean = str(saved_triage.get("reason") or "")
+                ev = saved_triage.get("evidence") or ()
+                given = current.get("answers") if isinstance(current.get("answers"), dict) else {}
+                line = f"{label} · {summary(current, given)}"
+                if mode == triage.MODE_REVERSIBLE:
+                    row_obj = {"at": at, "text": cut(reversible_row(reason_clean) + line, 300), "token": token,
+                               "topic": topic, "kind": "answered", "mode": triage.MODE_REVERSIBLE,
+                               **({"reason": cut(reason_clean, 160)} if reason_clean else {})}
+                else:
+                    row_obj = {"at": at, "text": cut(ground_row(ev) + line, 300), "token": token, "topic": topic,
+                               "kind": "answered", **({"evidence": list(ev)} if ev else {})}
+                rows.append(row_obj)
+                data["triage"] = rows[-LOG_KEPT:]
+
+    try:
+        projects.update(state, pid, change_lead)
+    except KeyError:
+        clear_pending()
+        return True
+    except (OSError, ValueError):
+        return False
+    clear_pending()
+    return True
+
+
 def _settle_lead(state, record, *, now=None):
-    """Settle a non-steward project lead's held answer/bounce once delivery is confirmed, or exit HELD cleanly
-    without logging success when the question was cancelled/superseded/set_aside. Idempotent across callers."""
+    """Settle a non-steward project lead's held answer/bounce once delivery is confirmed (persisting
+    ``ledger_pending=True`` before flushing to the project record so OSError is recoverable), or exit HELD cleanly
+    without logging success when the question was cancelled/superseded/set_aside/withdrawn. Idempotent across callers."""
     token = str(record.get("token") or "")
-    if not token or triage.state(record) != triage.HELD:
+    if not token:
         return None
-    status = record.get("status")
     path = question_path(state, token)
+    if triage.of(record).get("ledger_pending"):
+        _flush_lead_ledger(state, path, record)
+        return read_object(path) or record
+    if triage.state(record) != triage.HELD:
+        return None
     at = time.time() if now is None else float(now)
     if delivery_confirmed(record):
         found = triage.of(record)
@@ -954,60 +1108,43 @@ def _settle_lead(state, record, *, now=None):
             if triage.state(row) != triage.HELD or not delivery_confirmed(row) or not cur.get("answering"):
                 return None
             extra = {"why": cur.get("why") or cut(str(cur.get("reason") or ""), 120)} if is_bounce else {}
-            return triage.moved(row, target, by="lead", at=at, answering=0, **extra)
+            return triage.moved(row, target, by="lead", at=at, answering=0, ledger_pending=True, ledger_at=at, **extra)
 
         saved = update_question(path, move, expected={"answered"})
         if saved is None:
+            latest = read_object(path)
+            if latest and triage.of(latest).get("ledger_pending"):
+                _flush_lead_ledger(state, path, latest)
             return None
-        saved_triage = triage.of(saved)
-        pid = str(saved_triage.get("project") or "")
-        topic = str(saved.get("topic_id") or "")
-        label = topic_label(state, topic) or topic[:8]
-        if is_bounce:
-            reason_clean = str(saved_triage.get("reason") or saved_triage.get("why") or "")
-            count = record_bounce_settled(state, pid, topic, token, at) if pid else 1
-            if pid:
-                line = f"{label} · {summary(saved)}"
-                log_row(state, pid, f"打回（第 {count}/{triage.BOUNCE_MAX} 次，{cut(reason_clean, 60)}）：{line}",
-                        token=token, topic=topic, kind="bounced", reason=reason_clean, bounce_count=count)
-        else:
-            if pid:
-                reset_bounce_streak(state, pid, topic, token=token)
-            mode = str(saved_triage.get("mode") or triage.MODE_EVIDENCE)
-            reason_clean = str(saved_triage.get("reason") or "")
-            ev = saved_triage.get("evidence") or ()
-            given = saved.get("answers") if isinstance(saved.get("answers"), dict) else {}
-            line = f"{label} · {summary(saved, given)}"
-            if pid:
-                if mode == triage.MODE_REVERSIBLE:
-                    log_row(state, pid, reversible_row(reason_clean) + line, token=token, topic=topic,
-                            kind="answered", mode=triage.MODE_REVERSIBLE, reason=reason_clean)
-                else:
-                    log_row(state, pid, ground_row(ev) + line, token=token, topic=topic, kind="answered", evidence=ev)
-        return saved
-    if status in CLOSED_STATUSES:
-        how = {"cancelled": "原题已取消", "superseded": "原题已收起（话题提出了新问题）", "set_aside": "原题已暂不处理"}[status]
+        _flush_lead_ledger(state, path, saved)
+        return read_object(path) or saved
+    if is_closed(record):
+        status = record.get("status")
+        how = {"cancelled": "原题已取消", "superseded": "原题已收起（话题提出了新问题）",
+               "set_aside": "原题已暂不处理"}.get(status, "原题已取消")
         return update_question(
             path,
             lambda row: triage.moved(row, triage.ESCALATED, why=how, by="system", at=at, answering=0)
-            if triage.state(row) == triage.HELD and row.get("status") in CLOSED_STATUSES else None,
-            expected=set(CLOSED_STATUSES),
+            if triage.state(row) == triage.HELD and is_closed(row) else None,
         )
     return None
 
 
 def settled_review(state, record, *, now=None):
-    """只在原题确认收到回答或关闭后记账/发回执。原生题交给进程、等待确认时都不是已答。"""
+    """只在原题确认收到回答或关闭后记账/发回执。原生题交给进程、等待确认或撤回取消时都不是已答。
+    由 Bridge 侧调用（任务进程遵守规则 8 不写专项记录）。"""
     if not isinstance(record, dict):
         return
     owner = record.get("steward")
     if not isinstance(owner, dict):
         _settle_lead(state, record, now=now)
         return
-    status = record.get("status")
     token = str(record.get("token") or "")
     if not token:
         return
+    path = question_path(state, token)
+    if triage.of(record).get("ledger_pending"):
+        _flush_lead_ledger(state, path, record)
     if delivery_confirmed(record):
         if record.get("response_kind") == "feedback":
             detail = f"{summary(record)} → 补充说明：{cut(str(record.get('feedback') or ''), ROW)}"
@@ -1015,23 +1152,32 @@ def settled_review(state, record, *, now=None):
             detail = summary(record, record.get("answers"))
         line = f"「{owner.get('project_name') or '原专项'}」 · {detail}"
         if triage.state(record) == triage.HELD and triage.of(record).get("answering"):
-            saved = update_question(question_path(state, token), lambda row:
-                                    triage.moved(row, triage.ANSWERED, by="steward", at=time.time() if now is None else now, answering=0)
-                                    if triage.state(row) == triage.HELD and delivery_confirmed(row) else None, expected={"answered"})
+            at = time.time() if now is None else float(now)
+            saved = update_question(path, lambda row:
+                                    triage.moved(row, triage.ANSWERED, by="steward", at=at, answering=0,
+                                                 ledger_pending=True, ledger_at=at)
+                                    if triage.state(row) == triage.HELD and delivery_confirmed(row) else None,
+                                    expected={"answered"})
             if saved:
-                log_row(state, owner["id"], "代答：" + line, token=token, topic=record["topic_id"], kind="answered",
-                        evidence=triage.of(saved).get("evidence") or (), source=owner)
-        elif triage.state(record) == triage.ESCALATED:
+                _flush_lead_ledger(state, path, saved)
+        elif triage.state(record) == triage.ESCALATED and actual_submitter(record) == "owner":
             reviewer = projects.read_record(state, owner["id"])
             if (reviewer.get("state") == projects.ACTIVE and not reviewer.get("expired")
                     and owner.get("project_key") in reviewer.get("coordinating", ())):
                 project_lead.add_receipt(state, owner["id"], "owner_said", "主人已在原题回复：" + line,
                                          thread=record["topic_id"], receipt_id="answer-" + token)
-    elif status in CLOSED_STATUSES and triage.state(record) == triage.ESCALATED:
+    elif is_closed(record) and triage.state(record) == triage.HELD:
+        at = time.time() if now is None else float(now)
+        how = {"cancelled": "原题已取消", "superseded": "原题已收起（话题提出了新问题）",
+               "set_aside": "原题已暂不处理"}.get(record.get("status"), "原题已取消")
+        update_question(path, lambda row: triage.moved(row, triage.ESCALATED, why=how, by="system", at=at, answering=0)
+                        if triage.state(row) == triage.HELD and is_closed(row) else None)
+    elif is_closed(record) and triage.state(record) == triage.ESCALATED:
         reviewer = projects.read_record(state, owner["id"])
         if (reviewer.get("state") == projects.ACTIVE and not reviewer.get("expired")
                 and owner.get("project_key") in reviewer.get("coordinating", ())):
-            how = {"cancelled": "已取消", "superseded": "已收起（话题提出了新问题）", "set_aside": "主人暂不处理"}[status]
+            how = {"cancelled": "已取消", "superseded": "已收起（话题提出了新问题）",
+                   "set_aside": "主人暂不处理"}.get(record.get("status"), "已取消")
             line = f"「{owner.get('project_name') or '原专项'}」 · {summary(record)}（{how}）"
             project_lead.add_receipt(state, owner["id"], "owner_said", "原题状态更新：" + line,
                                      thread=record["topic_id"], receipt_id="closed-" + token)
@@ -1062,7 +1208,7 @@ def answer(env, app, ctx, chat, project, answers, event_id, found=(), *, token="
                 raise ValueError("幕僚长不能按可逆原则代答，只能凭来源专项有效的主人依据代答。")
             record = reviewed_question(state, project, token)
             if (record["topic_id"] != ctx.topic_id or project_gates.tradeoff(record["questions"])
-                    or project_gates.goal_habit_risk(record["questions"])):
+                    or project_gates.answer_risk(record["questions"])):
                 raise ValueError("不能代答方向、承诺、核心目标、日常习惯或优先级取舍，请按原题转给主人。")
             path = question_path(state, token)
             source = projects.read_record(state, record["steward"]["project_key"])
@@ -1103,9 +1249,10 @@ def answer(env, app, ctx, chat, project, answers, event_id, found=(), *, token="
             if row.get("steward"):
                 if not token or row["questions"] != record["questions"] or review_failure(state, row, now):
                     return None
-                return {**row, "triage": {**triage.of(row), "answering": now, "event": event_id, "evidence": found}}
+                return {**row, "triage": {**triage.of(row), "answering": now, "event": event_id, "actor": "steward", "evidence": found}}
             extra = {
                 "action": "answer",
+                "actor": "lead",
                 "mode": mode,
                 **({"reason": reason_clean} if mode == triage.MODE_REVERSIBLE else {}),
                 **({"evidence": ev} if ev else {}),
@@ -1157,7 +1304,7 @@ def answer(env, app, ctx, chat, project, answers, event_id, found=(), *, token="
     settled_review(state, saved)
     saved = read_object(path) or saved
     label = topic_label(state, ctx.topic_id) or ctx.topic_id[:8]
-    if saved.get("status") in CLOSED_STATUSES:
+    if is_closed(saved):
         raise ValueError("原题已关闭，没有代答。")
     if saved.get("status") == "uncertain":
         _settle_uncertain_steward(env, path, saved)
@@ -1191,6 +1338,8 @@ def bounce(env, app, ctx, chat, project, reason, event_id, *, require="") -> dic
         if not rows:
             raise ValueError("这个话题现在没有交给你的问题（可能已经转给主人，或超过 3 分钟了）。")
         path, record = rows[-1]
+        for pend_path, pend_row in pending_ledger_questions(state, {ctx.topic_id}):
+            _flush_lead_ledger(state, pend_path, pend_row)
         fresh_project = projects.read_record(state, project["id"]) or project
         prev = consecutive_bounces(state, fresh_project, ctx.topic_id)
         if prev >= triage.BOUNCE_MAX:
@@ -1213,7 +1362,7 @@ def bounce(env, app, ctx, chat, project, reason, event_id, *, require="") -> dic
             if _answering_active(row, now):
                 return None
             return {**row, "display_pending": False,
-                    "triage": {**triage.of(row), "answering": now, "event": event_id, "action": "bounce",
+                    "triage": {**triage.of(row), "answering": now, "event": event_id, "actor": "lead", "action": "bounce",
                                "why": cut(reason_clean, 120), "reason": reason_clean}}
 
         taken = update_question(path, claim)
@@ -1237,7 +1386,7 @@ def bounce(env, app, ctx, chat, project, reason, event_id, *, require="") -> dic
     saved = read_object(path) or saved
     label = topic_label(state, ctx.topic_id) or ctx.topic_id[:8]
     line = f"{label} · {summary(record)}"
-    if saved.get("status") in CLOSED_STATUSES:
+    if is_closed(saved):
         raise ValueError("原题已关闭，没有打回。")
     if saved.get("status") == "uncertain":
         _settle_uncertain_steward(env, path, saved)

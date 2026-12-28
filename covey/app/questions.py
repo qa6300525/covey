@@ -150,8 +150,6 @@ class Questions:
                                                                        status="submitting"))
 
     def paint_question_state(self, ctx, record):
-        if isinstance(record, dict) and (record.get("steward") or record.get("triage")) and record.get("status", "pending") != "pending":
-            settled_review(ctx.state_dir, record)
         return self.display.paint(ctx, record)
 
     def paint_later(self, ctx, path) -> bool:
@@ -252,7 +250,8 @@ class Questions:
                                                    continuation_job_id=queued.get('job_id'))
                     if answered:
                         self.paint_question_state(ctx, answered)
-                        settled_review(ctx.state_dir, answered)
+                        if not getattr(self.runtime, "in_runner", False):
+                            settled_review(ctx.state_dir, answered)
                         notes = self.notes
                         taken = [n for n in notes.held_notes(ctx, chat, 'attached')
                                  if n.get('answer_token') == token and not n.get('job_id')]
@@ -543,7 +542,8 @@ class Questions:
         )
         if committed:
             self.answering.discard(token)
-            settled_review(ctx.state_dir, committed)
+            if not getattr(self.runtime, "in_runner", False):
+                settled_review(ctx.state_dir, committed)
             self.reconcile_checkpoint_questions(ctx, chat)
         if committed and paint:
             with question_card_lock(path):

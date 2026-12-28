@@ -22,7 +22,7 @@ from covey.app.questions import (QuestionFolded, fold_older_questions, question_
                                           scoped_question)
 from covey.cards.held_note import NOTE_KIND
 from covey.app.steering import STEER_KINDS
-from covey.core.store import directory_store, transition_question, update_question
+from covey.core.store import directory_store, update_question
 from covey.core.statuses import ENDED
 from covey.app.card_actions import CardNotice, action_value, form_fields
 from covey.cards.trace_updates import panel_json
@@ -85,11 +85,27 @@ def _show_answer_snapshot(cards, ctx, job, data):
 
 
 def _cancel_live_question(questions, ctx, job, data):
-    """The backend withdrew a live native question: cancel its record; with none pending, the
-    checkpoint no longer waits for the user."""
+    """The backend withdrew a live native question: cancel its record; if already committed as answered
+    while awaiting_ack, persist an irreversible cancellation mark without violating QUESTION_TRANSITIONS.
+    With none pending, the checkpoint no longer waits for the user."""
+    req_id = data.get("requestId")
+
+    def cancel(current):
+        if current.get("request_id") != req_id or current.get("native_live_question") is not True:
+            return None
+        st = current.get("status", "pending")
+        if st in {"pending", "submitting", "uncertain"}:
+            return {**current, "status": "cancelled", "delivery_cancelled": True, "delivery_state": "cancelled"}
+        if st == "answered" and current.get("delivery_state") == "awaiting_ack":
+            out = {**current, "delivery_cancelled": True, "delivery_state": "cancelled"}
+            if not out.get("cancelled_at"):
+                out["cancelled_at"] = time.time()
+            return out
+        return None
+
     for path, record in directory_store(ctx.state_dir / "questions").query(job_id=job.job_id, topic_id=job.topic_id):
-        if record.get("request_id") == data.get("requestId") and record.get("native_live_question") is True:
-            updated = transition_question(path, {"pending", "submitting", "uncertain"}, status="cancelled")
+        if record.get("request_id") == req_id and record.get("native_live_question") is True:
+            updated = update_question(path, cancel)
             if updated:
                 questions.paint_question_state(ctx, updated)
     remaining = directory_store(ctx.state_dir / "questions").query(
@@ -99,20 +115,25 @@ def _cancel_live_question(questions, ctx, job, data):
 
 
 def _resolve_live_question(cards, questions, ctx, job, data):
-    """The backend took a live question's answer: the answer is delivered, and its card says so."""
+    """The backend took a live question's answer: the answer is delivered, and its card says so.
+    Never overwrites a delivery_cancelled withdrawal, and never writes project records from a task runner
+    (AGENTS.md rule 8: runner writes only its own question record; Bridge settles project state)."""
     def delivered(record):
         if (record.get("job_id") != job.job_id or record.get("request_id") != data.get("requestId")
+                or record.get("delivery_cancelled") is True
                 or record.get("delivery_state") != "awaiting_ack"):
             return None
         changes = {"delivery_state": "delivered"}
         if record.get("status") == "uncertain":
             changes["status"] = "answered"
         return {**record, **changes}
+    in_runner = bool(getattr(getattr(questions, "runtime", None), "in_runner", False))
     for path, _ in directory_store(ctx.state_dir / "questions").query(job_id=job.job_id):
         record = update_question(path, delivered)
         if record:
-            from covey.app.triage import settled_review
-            settled_review(ctx.state_dir, record)
+            if not in_runner:
+                from covey.app.triage import settled_review
+                settled_review(ctx.state_dir, record)
             cards.trace_updates(job).submit("question-" + record["token"],
                 lambda saved=record: questions.paint_question_state(ctx, saved), urgent=True)
 

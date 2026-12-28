@@ -10,7 +10,7 @@ from pathlib import Path
 
 from covey.app import project_lead, web_images, web_said
 from covey.app.web_said import NOT_ANSWERED  # turn.data answers' choice of a question the owner chose not to answer (data contract v4).
-from covey.app.answers import SKIPPED, is_lead_bounce, question_must_owner
+from covey.app.answers import SKIPPED, actual_submitter, is_lead_bounce, question_must_owner
 from covey.cards.question_cards import SET_ASIDE, aside_offered, question_context
 from covey.core import board_read, projects, triage, web_sync
 from covey.core.jobs import find_job_record, job_key, topic_job_records
@@ -449,10 +449,11 @@ def question_body(row, topic, count, project="", number=0, records=(), rows=(), 
     answers = row.get("answers") if isinstance(row.get("answers"), dict) else {}
     said = web_images.scrub("；".join("、".join(str(a) for a in (value.get("answers") if isinstance(value, dict) else [value]) or ())
                                       for value in answers.values()))
-    state_word = QUESTION_STATES.get(status, "answered")
-    if (state_word == "open" and triage.held(row)) or (
+    cancelled_delivery = row.get("delivery_cancelled") is True or row.get("delivery_state") == "cancelled"
+    state_word = "cancelled" if cancelled_delivery else QUESTION_STATES.get(status, "answered")
+    if not cancelled_delivery and ((state_word == "open" and triage.held(row)) or (
         triage.state(row) == triage.HELD and (status == "submitting" or row.get("delivery_state") == "awaiting_ack")
-    ):
+    )):
         state_word = "held"  # The lead has it first (COVEY_PROJECT_TRIAGE): not the owner's to answer, so not 等你 on the page.
     closed_at, closed_by = closed(row, state_word, records, rows)
     review = {}
@@ -486,29 +487,41 @@ def closed(row, state, records=(), rows=()) -> tuple:
     "" while it is open or held. The time is the record's own (core/store.py SETTLED_STAMPS); a record from before it has none,
     so: an answer's follow-up task (``answer-<token>``) was created then, the lead's triage move, the newer question that folded
     it, the asking task's last write when it was cancelled with it."""
+    if state == "held":
+        return None, "lead_bounce_pending" if is_lead_bounce(row) else ""
     if state not in ("answered", "cancelled"):
         return None, ""
     if row.get("status") == SET_ASIDE:  # 不处理, not taken by the topic's next turn yet: 撤销 can still open it (v20).
         return moment(row.get("set_aside_at")) or None, "set_aside"
     found = triage.of(row)
     if state == "answered":
-        if found.get("state") == triage.ANSWERED:
+        submitter = actual_submitter(row)
+        unconfirmed = (
+            row.get("status") == "uncertain"
+            or found.get("delivery_outcome") == "unconfirmed"
+            or (found.get("state") == triage.ESCALATED and found.get("by") == "error" and submitter != "owner")
+        )
+        if unconfirmed and submitter in ("lead_bounce", "lead", "steward"):
+            how = f"{submitter}_unconfirmed"
+        elif found.get("state") == triage.ANSWERED:
             how = "steward" if isinstance(row.get("steward"), dict) else "lead"
-        elif is_lead_bounce(row):
+        elif submitter == "lead_bounce":
             how = "lead_bounce"
+        elif submitter in ("lead", "steward"):
+            how = submitter
         elif row.get("response_kind") == "feedback":
             how = "feedback"
         else:
             how = "skipped" if all(each["choice"] == NOT_ANSWERED for each in answer_rows(row) or [{"choice": ""}]) else "owner"
         follow = next((record for record in records if record.get("message_id") == "answer-" + str(row.get("token") or "")), None)
         at = (moment(row.get("answered_at")) or moment((follow or {}).get("created_at"))
-              or (moment(found.get("at")) if how in ("lead", "steward", "lead_bounce") else 0.0))
+              or (moment(found.get("at")) if how in ("lead", "steward", "lead_bounce", "lead_unconfirmed", "steward_unconfirmed", "lead_bounce_unconfirmed") else 0.0))
         return at or None, how
     if row.get("status") == "superseded":
         newer = next((other for other in rows if other.get("token") and other.get("token") == row.get("superseded_by")), None)
         return (moment(row.get("cancelled_at")) or moment((newer or {}).get("created_at"))) or None, "superseded"
     asked = next((record for record in records if record.get("job_id") == row.get("job_id")), None)
-    at = moment(row.get("cancelled_at")) or (moment((asked or {}).get("updated_at")) if asked else 0.0)
+    at = moment(row.get("cancelled_at")) or moment(row.get("answered_at")) or (moment((asked or {}).get("updated_at")) if asked else 0.0)
     reason = str(row.get("cancel_reason") or "")
     return at or None, reason if reason in CANCEL_REASONS else "cancelled"
 
@@ -538,7 +551,11 @@ SETTLED_WORDS = {
     "set_aside": "这组题你已经{where}点了先不管（{at}），每题记为不回答。要回答，先点撤销再答；或在这个话题里直接说一句。",
     "lead": "专项负责人已经替你答了（{at}）：{answer}。不对的话，在专项卡的分流记录里点「不对」，或在这个话题里直接说一句改过来。",
     "lead_bounce": "专项负责人已经把这题打回原话题自查补齐（{at}），不需要你处理。还要补充的话，在这个话题里直接说一句。",
+    "lead_bounce_pending": "专项负责人已发起打回原话题自查补齐，正在等待原任务确认；不需要你处理。",
+    "lead_bounce_unconfirmed": "专项负责人的打回已保存，但送达状态未确认（{at}）；请先核对话题进展。",
+    "lead_unconfirmed": "专项负责人的代答已保存，但送达状态未确认（{at}）；请先核对任务进展，勿重复作答。",
     "steward": "{who}已经按你的既有依据替你答了（{at}）：{answer}。要改主意，在原话题里直接说一句。",
+    "steward_unconfirmed": "{who}的代答已保存，但送达状态未确认（{at}）；请先核对任务进展，勿重复作答。",
     "superseded": "这组问题已经收起：话题后来又问了新的问题（{at}）。请答新的那组。",
     "stale": "这题放了太久，已被每日维护关掉（{at}）。要继续，在这个话题里直接说一句。",
     "switched": "话题换了配置，这题作废了（{at}）。直接在话题里回复新模型就行。",
@@ -557,7 +574,8 @@ def settled_words(row, records=(), rows=()) -> str:
     status = row.get("status", "pending")
     if status in ("submitting", "uncertain"):
         return SAVING_WORDS
-    state = QUESTION_STATES.get(status, "answered")
+    cancelled_delivery = row.get("delivery_cancelled") is True or row.get("delivery_state") == "cancelled"
+    state = "cancelled" if cancelled_delivery else QUESTION_STATES.get(status, "answered")
     at, how = closed(row, state, records, rows)
     when = time.strftime("%m-%d %H:%M", time.localtime(at)) if at else "时间不详"
     answer = "；".join(each["choice"] for each in answer_rows(row) if each["choice"] != NOT_ANSWERED) or "（没有选项）"

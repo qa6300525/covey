@@ -1146,7 +1146,10 @@ def _stamp_settled(before, after, new):
 def transition_question(path, expected=None, **changes):
     """Compare-and-set a durable intent. Never hold this lock while sending it."""
     def change(record):
-        if record.get("delivery_state") == "delivered" and changes.get("delivery_state") == "awaiting_ack":
+        if record.get("delivery_cancelled") is True or record.get("delivery_state") == "cancelled":
+            if changes.get("delivery_state") in {"awaiting_ack", "delivered"}:
+                changes["delivery_state"] = "cancelled"
+        elif record.get("delivery_state") == "delivered" and changes.get("delivery_state") == "awaiting_ack":
             changes["delivery_state"] = "delivered"
         record.update(changes)
         record['schema_version'] = 1
