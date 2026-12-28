@@ -323,7 +323,7 @@ def reported(state_dir, topic_id, key, *, record=None) -> bool:
         record = projects.read_record(state_dir, project_id) if project_id is not None else {}
     else:
         project_id = record.get("id") if isinstance(record, dict) else None
-    if any(isinstance(row, dict) and row.get("job") == key and row.get("what") not in ("ask", "close_ask")
+    if any(isinstance(row, dict) and row.get("job") == key and row.get("what") not in ("ask", "close_ask", "answer_reversible", "bounce")
            for row in record.get("acted") or ()):
         return True
     rows = [row for row in record.get("notes") or ()

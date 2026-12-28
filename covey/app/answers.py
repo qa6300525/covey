@@ -50,6 +50,19 @@ def question_must_owner(question, *, steward: bool = False) -> bool:
     )
 
 
+def question_bounce_fields(questions, text):
+    """Bounce a held question back to its member topic without escalating to the owner or inventing answers."""
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("请先说明打回理由与补齐要求")
+    text = text.strip()
+    notice = "专项负责人打回了本题（未转给用户，未回答本题，不表示同意或授权）。"
+    fields = {f"answer_{i}": notice for i in range(len(questions))}
+    fields[f"answer_{len(questions) - 1}"] += "\n负责人打回要求：\n" + text
+    fields["_question_feedback"] = text
+    fields["_lead_bounce"] = True
+    return fields
+
+
 def question_feedback_fields(questions, text):
     """Explicit feedback can release a native question without inventing its answers.
 
@@ -162,7 +175,7 @@ def submitted_answer(record, fields):
     feedback = fields.get("_question_feedback")
     attachments = str(fields.get(ATTACHMENTS) or "").strip()
     if feedback is not None:
-        fields = question_feedback_fields(record["questions"], feedback)
+        fields = (question_bounce_fields if fields.get("_lead_bounce") else question_feedback_fields)(record["questions"], feedback)
     answers = form_answers(record["questions"], fields)
     supplement = str(fields.get(SUPPLEMENT) or "").strip()
     if record.get("reconcile_saved"):
@@ -192,7 +205,8 @@ def answer_title(record, answers, feedback=""):
     "<key> → 不回答" over and over said nothing); with some answered, it follows them when there is room.
     The whole answer is in 本轮请求 and in the prompt."""
     if feedback:
-        return compact_text("问题反馈：" + feedback, TITLE_CHARS)
+        head = "负责人打回：" if is_lead_bounce(record) else "问题反馈："
+        return compact_text(head + feedback, TITLE_CHARS)
     supplement = compact_text(record.get("supplement") or "", TITLE_CHARS)
     parts, labelled, answered = [], False, False
     for q in record["questions"]:
@@ -232,6 +246,7 @@ def shown_answer_title(shown):
 
 
 FEEDBACK_START = "用户对当前提问的反馈（未回答原问题，不表示同意或授权，请重新评估问题和需求）：\n"  # ``answer_message``'s for feedback.
+BOUNCE_START = "专项负责人打回了你刚才的提问（未转给用户，未回答原问题，不表示同意或授权；请先按下方要求自查、修复或补齐背景后再推进）：\n"
 ANSWER_START = "用户补充回答："  # ``answer_message``'s ``shown`` for answered questions begins so;
 # its 补充说明 (UNANSWERED_NOTE's heading too) and 另外补充 sections each follow a blank line so.
 NOTE_SECTION = re.compile(r"\n\n用户(补充说明|另外补充)[^\n]*?：\n")
@@ -290,10 +305,19 @@ def _answer_pairs(block, questions):
     return [(lines[i], lines[i + 1]) for i in range(0, len(lines), 2)]
 
 
+def is_lead_bounce(record) -> bool:
+    """Whether ``record`` was bounced back to its member topic by a project lead (project_bounce)."""
+    if not isinstance(record, Mapping) or record.get("steward"):
+        return False
+    if triage.state(record) == triage.BOUNCED or triage.of(record).get("action") == "bounce":
+        return True
+    return str(record.get("answer_event") or "").startswith("lead-bounce-")
+
+
 def is_lead_answer(record) -> bool:
     """Whether ``record`` is an answer given by a project's lead in the owner's place (project_answer, not a steward review
     answer): steward review answers keep their own steward label (app/triage.py) and never get triage.LEAD_ANSWERED."""
-    if not isinstance(record, Mapping) or record.get("steward"):
+    if not isinstance(record, Mapping) or record.get("steward") or is_lead_bounce(record):
         return False
     by = record.get("answer_by")
     if isinstance(by, Mapping) and by.get("party") == turn_source.PARTY_LEAD:
@@ -310,15 +334,17 @@ def answer_message(record, answers, feedback, notes):
     attachments = record.get("attachments", "")
     riders = [attachments] if attachments else []
     if feedback:
-        shown = FEEDBACK_START + feedback
+        shown = (BOUNCE_START if is_lead_bounce(record) else FEEDBACK_START) + feedback
     else:
         shown = "用户补充回答：\n" + "\n".join(
             q["question"] + "\n" + "；".join(answers[q["id"]]["answers"]) for q in record["questions"])
     text = shown + ("\n" + attachments if attachments else "")
     if is_lead_answer(record) and not feedback:
         # A lead's answer in the owner's place (project_answer): the model's words alone; ``shown`` stays as the card has it.
-        text = triage.LEAD_ANSWERED + "\n\n" + text
-        riders.insert(0, triage.LEAD_ANSWERED)
+        lead_notice = (triage.LEAD_REVERSIBLE_ANSWERED if triage.of(record).get("mode") == triage.MODE_REVERSIBLE
+                       else triage.LEAD_ANSWERED)
+        text = lead_notice + "\n\n" + text
+        riders.insert(0, lead_notice)
     if record.get("supplement") and not feedback:
         # Every question skipped (only a 补充说明 submitted): the note may say the questions do not fit or ask about them,
         # as 问题不合适 / 修改要求 and 先问一句 did in older releases, so the model is told to reconsider them with it.

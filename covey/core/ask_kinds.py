@@ -69,22 +69,31 @@ class AskKind:
     # (rm), and the Chinese wordings with a gap or a word they must not be part of.
 
 
+_DESIGN_NOUN = (
+    r"(?:\s{0,2}(?:的|用|类)?\s{0,2}(?:文档|说明|指南|手册|规范|模板|检查清单|自检清单|清单|架构图|流程图|"
+    r"文案|提示|图标|按钮|弹窗|确认框|样式|字段|枚举|常量|类型|注释|命名|单测|单元测试|测试用例|样例|示例|"
+    r"日志格式|日志解析|配置模板|配置样例|配置字段|mock|fixture))"
+)
+
 KINDS = (
     AskKind("deploy", "部署", "部署上线和发布",
-            ("部署", "上线", "下线", "发版", "出包", "发包", "现网", "生产环境", "线上环境", "线上服务", "到线上",
+            ("出包", "发包", "现网", "到线上",
              "正式环境", "正式服", "热升", "推上去", "推上线", "灰度放量", "全量放量", "切流量", "切换流量"),
-            (r"发布(?!说明|日志|文档|文案|规范|模板|检查清单)",
+            (rf"(?:部署|上线|下线|发版|生产环境|线上环境|线上服务)(?!{_DESIGN_NOUN})",
+             r"发布(?!说明|日志|文档|文案|规范|模板|检查清单)",
              r"放量(?!说明|日志|文档|文案|规范|模板)",
              rf"stable\s*(?:通道|分支|channel|branch){_E}", rf"(?:推(?!荐)|合|发|升|切|上){_GAP}{{0,6}}?stable",
-             rf"(?:改|动|写|更新|重启|停){_GAP}{{0,4}}?(?:现网|线上)",
+             rf"(?:改|动|写|更新|重启|停){_GAP}{{0,4}}?(?:现网|线上)(?!{_DESIGN_NOUN}|日志(?:解析|格式|字段|样例|单测|测试))",
              rf"(?:到|推(?!荐)|上|发|改|动|切){_GAP}{{0,6}}?生产(?!代码|者)",
              rf"重启{_GAP}{{0,12}}?(?:bridge|manager|服务|进程|网关|集群|节点|机器|生产)",
              # How this project's own releases are said: ./install upgrade, 切出正式版, land 到 main, 合入 main.
              rf"{_W}install\s+upgrade{_E}", rf"(?:切|发|出|推(?!荐)|上|升){_GAP}{{0,6}}?正式版",
              rf"{_W}land(?:s|ed|ing)?{_E}{_GAP}{{0,12}}?{_W}(?:main|master|trunk){_E}", rf"{_W}land\.py\s+submit{_E}",
              rf"(?:合入|合进|合并到|合到|并入)\s{{0,2}}(?:main|master|trunk){_E}",
-             r"deploy", rf"{_W}releas(?:e|ed|es|ing){_E}", rf"{_W}publish", rf"{_W}roll[\s-]?out{_E}",
-             rf"{_W}ship(?:s|ped|ping)?{_E}", rf"{_W}go[\s-]live{_E}", rf"{_W}prod(?:uction)?{_E}",
+             rf"{_W}(?:re)?deploy(?:s|ed|ing|ment|ments)?{_E}(?!\s*(?:doc|docs|guide|manual|template|checklist|diagram|field|enum|naming|style|test|tests|unit\s+test|mock|fixture){_E})",
+             rf"{_W}releas(?:e|ed|es|ing){_E}", rf"{_W}publish", rf"{_W}roll[\s-]?out{_E}",
+             rf"{_W}ship(?:s|ped|ping)?{_E}", rf"{_W}go[\s-]live{_E}",
+             rf"{_W}prod(?:uction)?{_E}(?!\s*(?:doc|docs|template|example|sample|mock|fixture|test|tests|log\s+format|log\s+parser){_E})",
              rf"{_W}restart(?:s|ed|ing)?{_E}{_GAP}{{0,20}}?(?:bridge|manager|service|server|prod)",
              rf"{_W}kubectl\s+(?:apply|rollout|patch|replace){_E}",
              rf"{_W}helm\s+(?:install|upgrade){_E}", rf"{_W}terraform\s+apply{_E}",
@@ -95,7 +104,7 @@ KINDS = (
              "销毁", "吊销", "重置数据库", "清库", "删库", "覆写", "强杀",
              "覆盖原", "覆盖掉", "覆盖现有", "覆盖别人", "覆盖他人", "覆盖同事", "覆盖远端", "覆盖线上", "覆盖画板", "覆盖文档",
              "线上数据", "生产数据", "不可逆", "无法恢复", "不能恢复", "撤不回"),
-            (r"(?<!软)(?<!逻辑)删除(?!字段|标记|列|标志|状态|逻辑|策略|接口|方法|函数|单测|测试|用例)",
+            (r"(?<!软)(?<!逻辑)删除(?!字段|标记|列|标志|状态|逻辑|策略|接口|方法|函数|单测|测试|用例|按钮|文案|弹窗|确认框|图标|样式|提示|文档|说明|规范|命名)",
              rf"删掉(?!{_GAP}{{0,6}}?(?:注释|空行))",
              rf"卸载(?!{_GAP}{{0,4}}?(?:子命令|命令|功能|入口|脚本))",
              rf"重装{_GAP}{{0,6}}?(?:系统|服务|集群|环境|数据库|节点|机器|bridge|covey)",
@@ -103,7 +112,8 @@ KINDS = (
              rf"擦除{_GAP}{{0,6}}?(?:数据|记录|历史|库|表|磁盘|文件|配置|状态)",
              rf"格式化{_GAP}{{0,6}}?(?:磁盘|硬盘|分区|数据盘|系统盘|存储|卷|设备|U盘|盘)",
              rf"{_W}forc(?:e|ed|es|ing){_E}", rf"{_W}drop(?:s|ped|ping)?{_E}", rf"{_W}rm{_E}",
-             rf"{_W}delet(?:e|ed|es|ing|ion|ions){_E}", rf"{_W}truncat(?:e|ed|es|ing){_E}", rf"{_W}purg(?:e|ed|es|ing){_E}",
+             rf"{_W}delet(?:e|ed|es|ing|ion|ions){_E}(?!\s*(?:button|icon|modal|dialog|copy|text|field|flag|column|marker|status|logic|method|function|api|endpoint|test|tests|case|doc|docs){_E})",
+             rf"{_W}truncat(?:e|ed|es|ing){_E}", rf"{_W}purg(?:e|ed|es|ing){_E}",
              rf"{_W}wip(?:e|ed|es|ing){_E}", rf"{_W}destroy(?:s|ed|ing)?{_E}", rf"{_W}irreversibl[ey]{_E}",
              rf"{_W}roll[\s-]?back{_E}", r"reset\s+(?:--)?hard", rf"branch\s+-D{_E}", rf"push\s+-f{_E}",
              rf"{_W}kill\s+(?:-(?:9|KILL|TERM|15|INT|HUP){_E}|\d{{2,}}{_E})",
@@ -123,7 +133,7 @@ KINDS = (
              rf"(?<![澄肃冷])清(?![晰楚单爽洁新淡醒算点明])(?:一下|一清|除|走)?{_GAP}{{0,16}}?(?:缓存|{_W}cache{_E}|目录|worktree|检出)",
              rf"(?:收掉|收了|收一下|回收){_GAP}{{0,12}}?(?:worktree|分支|branch|检出|目录)",
              rf"(?:worktree|检出){_GAP}{{0,16}}?(?:收掉|收了|收一下|回收)",
-             rf"(?<!软)(?<!逻辑)删(?!减)(?!除(?:字段|标记|列|标志|状态|逻辑|策略|接口|方法|函数|单测|测试|用例))(?!{_GAP}{{0,8}}?(?:注释|空行))")),
+             rf"(?<!软)(?<!逻辑)删(?!减)(?!除(?:字段|标记|列|标志|状态|逻辑|策略|接口|方法|函数|单测|测试|用例|按钮|文案|弹窗|确认框|图标|样式|提示|文档|说明|规范|命名))(?!{_GAP}{{0,8}}?(?:注释|空行))")),
     AskKind("spend", "花钱", "花钱",
             ("花钱", "充钱"),
             (# The other words of paying also name a part of the product being built (充值页面, 计费开关): not when they do.
@@ -163,9 +173,10 @@ KINDS = (
              rf"{_W}paid\s+(?:plan|tier|version){_E}",
              rf"{_W}(?:pay|settle|issue|send|create|charge)\s+(?:an?\s+|the\s+)?invoices?{_E}")),
     AskKind("send", "对外发送", "对外发送（以用户本人的身份发消息、发到别人看得到的地方）",
-            ("对外", "发消息", "发邮件", "写信", "代发", "群里", "发到群", "发群里", "群公告", "抄送", "@所有人",
+            ("发消息", "发邮件", "写信", "代发", "群里", "发到群", "发群里", "群公告", "抄送", "@所有人",
              "发飞书", "发私信", "发短信", "发评论", "回评论", "发公告", "公开回复", "对外同步"),
-            (r"发(?:送)?给(?!你|我|本人|用户本人)",
+            (r"对外(?!\s{0,2}(?:API|接口|字段|类型|枚举|错误码|文档|规范|说明|注释|命名|schema|契约))",
+             r"发(?:送)?给(?!你|我|本人|用户本人)",
              # 把报告转给同事看看: a hand-over for review inside the team (转给同事 review) and a request passed on in code are not.
              rf"转(?:发)?给(?!你|我|本人|用户本人|下游|上游|后端|前端|服务|模块|函数|接口|调用方|进程|队列|脚本|模型|插件)"
              rf"(?!{_GAP}{{0,8}}?(?:{_W}review{_E}|评审))",

@@ -106,7 +106,7 @@ def owner_started(state_dir, job) -> bool:
     if not token or "/" in token or token.startswith("."):
         return False
     question = read_object(Path(state_dir) / "questions" / (token + ".json"))
-    return bool(question) and triage.state(question) != triage.ANSWERED
+    return bool(question) and triage.state(question) not in {triage.ANSWERED, triage.BOUNCED}
 
 
 def question_card_lock(path):

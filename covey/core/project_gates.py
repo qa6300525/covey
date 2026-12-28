@@ -38,16 +38,41 @@ def texts(questions) -> list:
 
 
 def hits(questions) -> list:
-    """The gate words in ``questions``, once each, in the order they come."""
+    """Context-aware gate hits in ``questions``, once each, in order. Reuses ``ask_kinds`` action/context rules plus
+    credential/ops/personal guards so pure design discussions mentioning 部署/删除/线上/密码 do not false-trigger."""
+    from covey.core import ask_kinds
+
     found = []
-    for text in texts(questions):
-        for word in WORDS:
-            if word in text and word not in found:
-                found.append(word)
-        for match in _ASCII.finditer(text):
-            word = match.group(1).lower()
-            if word not in found:
-                found.append(word)
+
+    def add(word: str) -> None:
+        item = word.lower() if word.isascii() else word
+        if item and item not in found:
+            found.append(item)
+
+    for question in questions if isinstance(questions, (list, tuple)) else ():
+        if not isinstance(question, dict):
+            continue
+        if question.get("isSecret"):
+            add("密钥")
+        if ask_kinds.has_approval_metadata(question):
+            add("审批")
+        decl = ask_kinds.declared(question)
+        if decl in ask_kinds.MUST_OWNER:
+            add("主人点名亲定" if decl == "owner_asked" else ask_kinds.BY_KEY[decl].short)
+        parts = texts([question])
+        ctx = question.get("context")
+        if isinstance(ctx, str) and ctx.strip():
+            parts.append(ctx)
+        for text in parts:
+            for key in ask_kinds.ORDER:
+                for match in ask_kinds.PATTERNS[key].finditer(text):
+                    add(match.group(0).strip())
+            for match in _CREDENTIALS.finditer(text):
+                add(match.group(0).strip())
+            for match in _OPS_EXTRA.finditer(text):
+                add(match.group(0).strip())
+            for match in _PERSONAL.finditer(text):
+                add(match.group(0).strip())
     return found
 
 
@@ -93,17 +118,24 @@ _OPS_EXTRA = re.compile(
 )
 
 
-def owner_risk(questions) -> str:
-    """委托只增加限制，不改变未交办专项的分流规则。整张卡按风险最高的一题处理。"""
+_GOAL_HABIT = re.compile(
+    r"核心目标|专项目标|日常习惯|工作习惯|交互习惯|使用习惯|验收习惯|长期约定|"
+    r"技术路线|路线选择|大方向|整体架构|架构选型|立项|砍需求|缩水|扩大范围|范围变更|排期|延期|截止时间"
+)
+
+
+def _question_risk(questions, *, include_blocked: bool) -> str:
     from covey.core import ask_kinds
 
     if not choice_only(questions):
         return "自由回答"
     for q in questions:
+        if q.get("isSecret"):
+            return "涉凭据安全"
         kind = ask_kinds.question_kind(q)
         if kind in ask_kinds.MUST_OWNER:
             return "主人点名亲定" if kind == "owner_asked" else ask_kinds.BY_KEY[kind].short
-        if kind == ask_kinds.BLOCKED or ask_kinds.has_approval_metadata(q):
+        if (include_blocked and kind == ask_kinds.BLOCKED) or ask_kinds.has_approval_metadata(q):
             return "需本人确认"
         combined = "\n".join([*texts([q]), str(q.get("context") or "")])
         if _CREDENTIALS.search(combined):
@@ -115,6 +147,32 @@ def owner_risk(questions) -> str:
     return ""
 
 
+def owner_risk(questions) -> str:
+    """委托只增加限制，不改变未交办专项的分流规则。整张卡按风险最高的一题处理。"""
+    return _question_risk(questions, include_blocked=True)
+
+
+def lead_risk(questions) -> str:
+    """专项负责人红线层检查：高危动作、凭据、本人操作/审批、自由题直弹主人；不因普通 blocked 误拦。"""
+    return _question_risk(questions, include_blocked=False)
+
+
 def tradeoff(questions) -> bool:
     return any(re.search("方向|承诺|优先级|取舍|优先做|先做哪|优先哪|先保|改期", text)
                for text in [*texts(questions), *(str(q.get("context") or "") for q in questions)])
+
+
+def reversible_risk(questions) -> str:
+    """低风险可逆代拍板的阻断检查：命中红线层，或涉及方向/核心目标/日常习惯/优先级取舍时返回阻断原因，空串代表可按可逆原则代答。"""
+    red = lead_risk(questions)
+    if red:
+        return red
+    if tradeoff(questions):
+        return "方向或优先级取舍"
+    for q in questions if isinstance(questions, (list, tuple)) else ():
+        if not isinstance(q, dict):
+            continue
+        combined = "\n".join([*texts([q]), str(q.get("context") or "")])
+        if _GOAL_HABIT.search(combined):
+            return "核心目标、日常习惯或高代价方向选择"
+    return ""
