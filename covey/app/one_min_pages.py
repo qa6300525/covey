@@ -363,13 +363,23 @@ def upload_decision_page(ctx, artifacts, questions, token: str, expected_digest:
         if cur_status == "uncertain" and (not cur_page.get("upload_digest") or cur_page.get("upload_digest") == digest):
             claim.update(action="uncertain", digest=digest)
             return current
-        if (
-            cur_status == "uploading"
-            and cur_page.get("upload_digest") == digest
-            and now - float(cur_page.get("upload_started_at") or 0) < UPLOAD_CLAIM_TTL
-        ):
-            claim.update(action="in_flight", digest=digest)
-            return current
+        if cur_status == "uploading" and (not cur_page.get("upload_digest") or cur_page.get("upload_digest") == digest):
+            if now - float(cur_page.get("upload_started_at") or 0) < UPLOAD_CLAIM_TTL:
+                claim.update(action="in_flight", digest=digest)
+                return current
+            # Rule 1: an expired in-flight upload (e.g., process crashed or shut down mid-upload)
+            # may already have landed on Drive — never auto-resend the same digest; settle to uncertain.
+            claim.update(action="uncertain", digest=digest)
+            return {
+                **current,
+                "decision_page": {
+                    **cur_page,
+                    "uploading": False,
+                    "status": "uncertain",
+                    "upload_state": "uncertain",
+                    "upload_digest": digest,
+                },
+            }
         claim.update(
             action="upload",
             digest=digest,
@@ -432,7 +442,9 @@ def upload_decision_page(ctx, artifacts, questions, token: str, expected_digest:
                 outcome = "failed" if _upload_exception_is_definite_reject(exc, last_failure()) else "uncertain"
 
     succeeded = outcome == "ready"
-    if not succeeded and shutdown is not None and shutdown.is_set():
+    # Rule 1: never drop an already-sent uncertain or ready outcome during shutdown; only definite
+    # pre-send/server rejections (outcome == "failed") may skip disk write when shutting down.
+    if outcome == "failed" and shutdown is not None and shutdown.is_set():
         return ""
     settled = False
 
@@ -499,11 +511,40 @@ def schedule_decision_page_upload(ctx, artifacts, questions, record: dict) -> bo
         return False
     if status in ("ready", "uncertain") and (not page.get("upload_digest") or page.get("upload_digest") == digest):
         return False
-    if (
-        status == "uploading"
-        and page.get("upload_digest") == digest
-        and time.time() - float(page.get("upload_started_at") or 0) < UPLOAD_CLAIM_TTL
-    ):
+    if status == "uploading" and (not page.get("upload_digest") or page.get("upload_digest") == digest):
+        if time.time() - float(page.get("upload_started_at") or 0) < UPLOAD_CLAIM_TTL:
+            return False
+        # Rule 1: expired uploading claim may already have landed on Drive — settle to uncertain, never re-upload.
+        qpath = ctx.state_dir / "questions" / f"{token}.json"
+        if qpath.exists():
+            now = time.time()
+
+            def _expire_to_uncertain(current):
+                cur_page = current.get("decision_page")
+                if not isinstance(cur_page, dict) or cur_page.get("digest") != digest:
+                    return current
+                if _page_status(cur_page) != "uploading":
+                    return current
+                if cur_page.get("upload_digest") and cur_page.get("upload_digest") != digest:
+                    return current
+                if now - float(cur_page.get("upload_started_at") or 0) < UPLOAD_CLAIM_TTL:
+                    return current
+                return {
+                    **current,
+                    "decision_page": {
+                        **cur_page,
+                        "uploading": False,
+                        "status": "uncertain",
+                        "upload_state": "uncertain",
+                        "upload_digest": digest,
+                    },
+                }
+
+            try:
+                update_question(qpath, _expire_to_uncertain)
+            except (OSError, ValueError):
+                pass
+            sync_decision_page_display(ctx, questions, token)
         return False
     try:
         starter = getattr(artifacts, "in_background", None)
