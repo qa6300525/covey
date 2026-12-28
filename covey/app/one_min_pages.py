@@ -242,6 +242,9 @@ def sync_decision_page_display(ctx, questions, token: str) -> list[str]:
     """
     if questions is None or not token:
         return []
+    shutdown = getattr(getattr(questions, "runtime", None), "shutdown", None)
+    if shutdown is not None and shutdown.is_set():
+        return []
     display = getattr(questions, "display", None)
     patcher = getattr(display, "paint_decision_page", None)
     if not callable(patcher):
@@ -333,6 +336,9 @@ def upload_decision_page(ctx, artifacts, questions, token: str, expected_digest:
     ``uncertain`` or ``ready``, and deduplicates in-flight uploads across processes by digest.
     """
     if not artifacts or not artifact_upload() or not token:
+        return ""
+    shutdown = getattr(getattr(artifacts, "runtime", None), "shutdown", None)
+    if shutdown is not None and shutdown.is_set():
         return ""
     qpath = ctx.state_dir / "questions" / f"{token}.json"
     if not qpath.exists():
@@ -426,7 +432,6 @@ def upload_decision_page(ctx, artifacts, questions, token: str, expected_digest:
                 outcome = "failed" if _upload_exception_is_definite_reject(exc, last_failure()) else "uncertain"
 
     succeeded = outcome == "ready"
-    shutdown = getattr(getattr(artifacts, "runtime", None), "shutdown", None)
     if not succeeded and shutdown is not None and shutdown.is_set():
         return ""
     settled = False
@@ -468,7 +473,7 @@ def upload_decision_page(ctx, artifacts, questions, token: str, expected_digest:
     except (OSError, ValueError):
         return url if succeeded else ""
 
-    if settled:
+    if settled and not (shutdown is not None and shutdown.is_set()):
         sync_decision_page_display(ctx, questions, token)
     return url if succeeded else ""
 

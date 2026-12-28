@@ -107,9 +107,14 @@ class Leftovers:
     def threads(self, timeout: float = 0) -> list[threading.Thread]:
         """Those threads still running after waiting up to ``timeout`` seconds for them to end."""
         deadline = time.monotonic() + timeout
-        for thread in self._started():
-            thread.join(max(0.0, deadline - time.monotonic()))
-        return [thread for thread in self._started() if thread.is_alive()]
+        while True:
+            # Re-scan after joining so a short-lived thread spawned just before a worker exits
+            # (e.g. ``store-journal`` from a final ``update_question``) is also joined within ``timeout``.
+            alive = [thread for thread in self._started() if thread.is_alive()]
+            if not alive or time.monotonic() >= deadline:
+                return alive
+            for thread in alive:
+                thread.join(max(0.0, deadline - time.monotonic()))
 
     def _started(self):
         # A dummy thread stands for one threading did not start (it cannot be joined and never leaves the list).
