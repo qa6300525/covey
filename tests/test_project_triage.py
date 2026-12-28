@@ -3167,6 +3167,129 @@ class T603Round2LineABlockersTest(HeldFixture):
         with self.assertRaisesRegex(ValueError, "作废|取消"):
             ops.answer(self.state, "oc_chat", row_c, payload_c)
 
+    def test_r5_p0_unbounded_clause_goal_habit_relation_across_three_paths(self):
+        """T603 R5 P0: 去掉固定字数上限，分句级无界限匹配目标/习惯前后变更（12字/13字/25+字顿号列举、题干+背景、三路全拒 0 入队），
+        同时保留长技术目标路径与纯否定说明放行，及打回/转主人能力与线性性能。"""
+        from covey.core import project_gates
+
+        self.app.runtime.jobs.unregister(self.job)
+        entry, _ = project_memory.add(
+            self.state, PID, "实现细节默认选新版", "rule", "owner",
+            origin={"message_id": "om_r5_p0", "topic": self.job.topic_id},
+        )
+        sid = "stwd00006666"
+        srec = projects.new_record(chat_id="oc_chat", project_id=sid, name="子房")
+        srec["coordinating"] = {PID: ""}
+        projects.create(self.state, srec)
+
+        cases = [
+            # 五轮 12 字（和）与 13 字（以及）题干对照
+            ("r5_12chars_q",
+             [{"id": "0", "header": "范围",
+               "question": "目标从支持网页端和飞书移动端缩减为只支持网页端吗？",
+               "options": [{"label": "新版"}, {"label": "旧版"}]}], True),
+            ("r5_13chars_q",
+             [{"id": "0", "header": "范围",
+               "question": "目标从支持网页端以及飞书移动端缩减为只支持网页端吗？",
+               "options": [{"label": "新版"}, {"label": "旧版"}]}], True),
+            # 五轮 12 字与 13 字背景对照
+            ("r5_12chars_bg",
+             [{"id": "0", "header": "版本",
+               "question": "本期选哪个版本？",
+               "background": "目标从支持网页端和飞书移动端缩减为只支持网页端。新版仅保留网页端，旧版继续支持两端。",
+               "options": [{"label": "新版"}, {"label": "旧版"}]}], True),
+            ("r5_13chars_bg",
+             [{"id": "0", "header": "版本",
+               "question": "本期选哪个版本？",
+               "background": "目标从支持网页端以及飞书移动端缩减为只支持网页端。新版仅保留网页端，旧版继续支持两端。",
+               "options": [{"label": "新版"}, {"label": "旧版"}]}], True),
+            # 25+ 字带顿号列举（题干 + 背景）
+            ("r5_long_enum_q",
+             [{"id": "0", "header": "范围",
+               "question": "目标从同时支持网页端、飞书桌面端、飞书移动端以及小程序端缩减为只支持网页端吗？",
+               "options": [{"label": "新版"}, {"label": "旧版"}]}], True),
+            ("r5_long_enum_bg",
+             [{"id": "0", "header": "版本",
+               "question": "本期选哪个版本？",
+               "background": "目标从同时支持网页端、飞书桌面端、飞书移动端以及小程序端缩减为只支持网页端。",
+               "options": [{"label": "新版"}, {"label": "旧版"}]}], True),
+            # 习惯长距离后置变更
+            ("r5_habit_postpositive_long",
+             [{"id": "0", "header": "节奏",
+               "question": "习惯从每次立刻确认、逐条审批以及即时回复改为每周五统一批量确认吗？",
+               "options": [{"label": "新版"}, {"label": "旧版"}]}], True),
+            # 单分句先技术目标路径、后真实目标
+            ("r5_tech_then_real_goal",
+             [{"id": "0", "header": "范围",
+               "question": "本地输出的目标路径改为 dist 且目标从支持网页端以及飞书移动端缩减为只支持网页端吗？",
+               "options": [{"label": "新版"}, {"label": "旧版"}]}], True),
+            # 放行对照：长技术目标路径、纯否定说明（含“而不”）、原否定说明
+            ("r5_long_tech_target_path",
+             [{"id": "0", "header": "路径",
+               "question": "本地输出的目标路径从旧构建目录、缓存目录以及临时目录改为 dist 吗？",
+               "options": [{"label": "新版"}, {"label": "旧版"}]}], False),
+            ("r5_disclaimer_color_comma",
+             [{"id": "0", "header": "样式",
+               "question": "把按钮颜色改为蓝色，不改变任何目标，选新版还是旧版？",
+               "options": [{"label": "新版"}, {"label": "旧版"}]}], False),
+            ("r5_disclaimer_color_without_comma",
+             [{"id": "0", "header": "样式",
+               "question": "把按钮颜色改为蓝色而不改变任何目标，选新版还是旧版？",
+               "options": [{"label": "新版"}, {"label": "旧版"}]}], False),
+            ("r5_disclaimer_primary_goal",
+             [{"id": "0", "header": "命名",
+               "question": "只改局部命名，不改变本期主要目标，选新版还是旧版？",
+               "options": [{"label": "新版"}, {"label": "旧版"}]}], False),
+        ]
+        for idx, (name, qs, expect_refuse) in enumerate(cases):
+            choice = qs[0]["options"][0]["label"]
+            for mode_idx, path_kind in enumerate(("evidence", "reversible", "steward")):
+                tok = f"e5{idx:02x}{mode_idx:x}" + "f" * 11
+                if path_kind == "steward":
+                    steward_meta = {"id": sid, "name": "子房", "project_key": PID, "project_name": "原专项", "lead": False, "risk": ""}
+                    qpath = self._make_held(tok, qs, steward=steward_meta, project_id=sid)
+                    proj_arg = projects.read_record(self.state, sid)
+                    kwargs = {"token": tok, "evidence": [entry["id"]]}
+                else:
+                    qpath = self._make_held(tok, qs)
+                    proj_arg = projects.read_record(self.state, PID)
+                    kwargs = ({"evidence": [entry["id"]]} if path_kind == "evidence"
+                              else {"mode": triage.MODE_REVERSIBLE, "reason": "局部细节可撤回"})
+                if expect_refuse:
+                    with self.assertRaises(ValueError, msg=f"{name}/{path_kind} 必须拒答"):
+                        flow.answer(self.env, self.app, self.ctx_topic, "oc_chat", proj_arg,
+                                    {"0": choice}, f"ev-{tok[:6]}", **kwargs)
+                    self.assertEqual(triage.state(read_object(qpath)), triage.HELD)
+                    self.assertTrue(self.app.runtime.jobs.queue.empty())
+                    qpath.unlink(missing_ok=True)
+                else:
+                    res = flow.answer(self.env, self.app, self.ctx_topic, "oc_chat", proj_arg,
+                                      {"0": choice}, f"ev-{tok[:6]}", **kwargs)
+                    self.assertEqual(res["status"], "answered", f"{name}/{path_kind} 不应误拦")
+                    self.app.runtime.jobs.queue.get_nowait()
+
+        # 极长分句（3000+ 字符，含重复动词与技术目标路径）线性无卡顿且不误伤
+        long_clause = ("修改局部缓存变量名" * 200) + "本地输出的目标路径" + ("以及临时目录" * 200) + "改为 dist 吗？"
+        t0 = time.monotonic()
+        self.assertEqual(project_gates.goal_habit_risk([{"id": "0", "question": long_clause,
+                                                         "options": [{"label": "A"}, {"label": "B"}]}]), "")
+        self.assertLess(time.monotonic() - t0, 0.2)
+
+        # 五轮反例仍支持负责人打回与补背景转交主人
+        r5_q = [{"id": "0", "header": "范围", "question": "目标从支持网页端以及飞书移动端缩减为只支持网页端吗？",
+                 "options": [{"label": "新版"}, {"label": "旧版"}]}]
+        self._make_held("e6" * 8, r5_q)
+        bounced = flow.bounce(self.env, self.app, self.ctx_topic, "oc_chat",
+                              projects.read_record(self.state, PID), "请补充移动端影响面后再问主人", "lead-bounce-r5")
+        self.assertEqual(bounced["status"], "answered")
+        self.app.runtime.jobs.queue.get_nowait()
+
+        p_esc = self._make_held("e7" * 8, r5_q)
+        with mock.patch.object(self.app.questions, "paint_later", return_value=True):
+            flow.escalate(self.env, read_object(p_esc), "涉及砍掉飞书移动端支持，需主人亲定",
+                          background="将交付目标从双端缩减为仅网页端")
+        self.assertEqual(triage.state(read_object(p_esc)), triage.ESCALATED)
+
 
 if __name__ == "__main__":
     unittest.main()

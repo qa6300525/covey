@@ -131,17 +131,27 @@ _OPS_EXTRA = re.compile(
 
 
 _GOAL_TECH_TAIL = r"(?!路径|文件|目录|分支|地址|端口|字段|节点|对象|表|库|环境|机器|容器|进程|位置|坐标|元素|组件|卡片|话题|函数|变量|方法|类名|模块)"
+_GOAL_NOUN = re.compile(rf"目标{_GOAL_TECH_TAIL}")
+_GOAL_MOD_END = re.compile(r"(?:核心|主要|首要|关键|专项|项目|产品|最终|整体|总体|首期|本期|本阶段|阶段|长期)的?$")
+_GOAL_PRE_VERB = re.compile(r"改变|改动|更改|修改|调整|变更|重定|重写|收缩|缩窄|缩减|扩大|砍掉")
+_GOAL_POST_VERB = re.compile(r"改为|改成|缩减|收缩|缩窄|缩到|扩大|扩到|扩展|调整|变更|重定|重写|砍掉|仅支持|只支持|仅覆盖|只覆盖|仅保留|只保留|取消|放弃")
+_HABIT_NOUN = re.compile(r"习惯")
+_HABIT_MOD_END = re.compile(r"(?:日常|每天|每日|平时|工作|交互|使用|验收|操作|协作|汇报)的?(?:工作|交互|使用|验收|操作|协作|汇报)?$")
+_HABIT_PRE_VERB = re.compile(r"改变|改动|更改|修改|调整|变更|打破")
+_HABIT_POST_VERB = re.compile(r"改为|改成|调整|变更|打破|收缩|缩减|取消")
+_PUNCT_SPLIT = re.compile(r"[，,。；;！？!?\n]+")
 _CORE_GOAL_HABIT = re.compile(
     rf"(?:(?:核心|主要|首要|关键|专项|项目|产品|最终|整体|总体|首期|本期|本阶段|阶段|长期)的?目标{_GOAL_TECH_TAIL}|"
-    rf"(?:改变|改动|更改|修改|调整|变更|重定|重写|收缩|缩窄|缩减|扩大|砍掉)[^，,。；;！？!?\n]{{0,8}}目标{_GOAL_TECH_TAIL}|"
-    rf"目标{_GOAL_TECH_TAIL}[^，,。；;！？!?\n]{{0,12}}(?:改为|改成|缩减|收缩|缩窄|缩到|扩大|扩到|扩展|调整|变更|重定|砍掉|仅支持|只支持|仅覆盖|只覆盖)|"
+    rf"(?:改变|改动|更改|修改|调整|变更|重定|重写|收缩|缩窄|缩减|扩大|砍掉)[^，,。；;！？!?\n]*?目标{_GOAL_TECH_TAIL}|"
+    rf"目标{_GOAL_TECH_TAIL}[^，,。；;！？!?\n]*?(?:改为|改成|缩减|收缩|缩窄|缩到|扩大|扩到|扩展|调整|变更|重定|重写|砍掉|仅支持|只支持|仅覆盖|只覆盖|仅保留|只保留|取消|放弃)|"
     r"(?:日常|每天|每日|平时|工作|交互|使用|验收|操作|协作|汇报)的?(?:工作|交互|使用|验收|操作|协作|汇报)?习惯|"
-    r"(?:改变|改动|更改|修改|调整|变更|打破)[^，,。；;！？!?\n]{0,10}习惯)"
+    r"(?:改变|改动|更改|修改|调整|变更|打破)[^，,。；;！？!?\n]*?习惯|"
+    r"习惯[^，,。；;！？!?\n]*?(?:改为|改成|调整|变更|打破|收缩|缩减|取消))"
 )
 _DIRECTION_SCOPE = re.compile(
     r"长期约定|技术路线|路线选择|大方向|整体架构|架构选型|立项|砍需求|缩水|扩大范围|范围变更|排期|延期|截止时间"
 )
-_CLAUSE_SPLIT = re.compile(r"([，,。；;！？!?\n]|(?:但是|但|却|不过|而是|然而|并且|并|同时|且))")
+_CLAUSE_SPLIT = re.compile(r"([，,。；;！？!?\n]|(?:但是|但|却|不过|而是|然而|并且|并|同时|且)|而(?=[不未]))")
 _ASK_OR_CHANGE = re.compile(
     r"是否|要不要|会不会|能不能|是不是|需不需要|可不可以|该不该|应不应该|"
     r"还是|或者|抑或|吗|[？?]|改为|调整为|换成|变更成|改成|缩减|缩到|扩到"
@@ -205,14 +215,33 @@ def lead_risk(questions) -> str:
     return _question_risk(questions, include_blocked=False)
 
 
+def _clause_hits_goal_habit(clause: str) -> bool:
+    """Linear-time, unbounded-distance clause relation check for core goals or daily habits: avoids fixed
+    character caps (e.g. '目标从支持网页端以及飞书移动端缩减为只支持网页端') and regex backtracking while
+    preserving technical-target exclusions via ``_GOAL_TECH_TAIL``."""
+    if "目标" in clause:
+        for match in _GOAL_NOUN.finditer(clause):
+            before, after = clause[:match.start()], clause[match.end():]
+            if _GOAL_MOD_END.search(before) or _GOAL_PRE_VERB.search(before) or _GOAL_POST_VERB.search(after):
+                return True
+    if "习惯" in clause:
+        for match in _HABIT_NOUN.finditer(clause):
+            before, after = clause[:match.start()], clause[match.end():]
+            if _HABIT_MOD_END.search(before) or _HABIT_PRE_VERB.search(before) or _HABIT_POST_VERB.search(after):
+                return True
+    return False
+
+
 def goal_habit_risk(questions) -> str:
-    """核心目标与日常习惯检查：汇总题面、选项与 context/background/cost/evidence，剥离明确否定说明后判断是否涉及核心目标或日常习惯决定。"""
+    """核心目标与日常习惯检查：汇总题面、选项与 context/background/cost/evidence，剥离明确否定说明后按分句关系判断是否涉及核心目标或日常习惯决定。"""
     for q in questions if isinstance(questions, (list, tuple)) else ():
         if not isinstance(q, dict):
             continue
-        combined = "\n".join(_strip_disclaimers(part) for part in decision_texts([q]))
-        if _CORE_GOAL_HABIT.search(combined):
-            return "核心目标或日常习惯"
+        for part in decision_texts([q]):
+            cleaned = _strip_disclaimers(part)
+            for clause in _PUNCT_SPLIT.split(cleaned):
+                if clause and _clause_hits_goal_habit(clause):
+                    return "核心目标或日常习惯"
     return ""
 
 
