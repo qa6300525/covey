@@ -12,10 +12,13 @@ from unittest import mock
 
 from covey.app import answer_cards, artifact_policy, one_min_pages, web_pairing, web_turns
 from covey.app.artifacts import Artifacts
+from covey.app.question_display import QuestionDisplay
 from covey.cards import answer_card, question_cards
 from covey.core import checkpoint, one_min_page
 from covey.core.jobs import job_key, upsert_job_record
 from covey.core.state import write_json, write_private_text
+from covey.core.trace import ToolTrace
+from covey.core.trace_store import load_trace, save_trace
 
 # Valid 1x1 transparent PNG bytes.
 _TINY_PNG = base64.b64decode(
@@ -277,6 +280,8 @@ class AppAndWebIntegrationTests(unittest.TestCase):
                 "revision": 1,
                 "blocking": True,
                 "origin": "project_ask",
+                "question_message_id": "om_q_9",
+                "card_id": "card_q_9",
                 "summary": "需要决定 1 期线 B 的静态页入口位置。",
                 "questions": [
                     {
@@ -315,7 +320,11 @@ class AppAndWebIntegrationTests(unittest.TestCase):
                     space_links=lambda _ctx: ["https://tenant.feishu.cn/drive/folder/fld_root"],
                 )
                 painted = []
-                fake_questions = SimpleNamespace(paint_question_state=lambda _ctx, rec: painted.append(rec))
+                fake_questions = SimpleNamespace(
+                    display=SimpleNamespace(
+                        paint_decision_page=lambda _ctx, rec, targets=None: (painted.append((rec, targets)), list(targets or ["standalone"]))[1]
+                    )
+                )
 
                 with mock.patch(
                     "covey.app.one_min_pages.drive_upload",
@@ -328,6 +337,8 @@ class AppAndWebIntegrationTests(unittest.TestCase):
                 saved = json.loads(qpath.read_text())
                 self.assertEqual(saved["decision_page"]["url"], "https://tenant.feishu.cn/file/boxcn999")
                 self.assertFalse(saved["decision_page"]["uploading"])
+                self.assertEqual(saved["decision_page"]["upload_state"], "done")
+                self.assertIn("standalone", saved["decision_page"]["synced_targets"])
 
                 web_q_after = web_pairing.question_body(saved, "topic_9", 1)
                 self.assertEqual(web_q_after["decision_page"]["link"], "https://tenant.feishu.cn/file/boxcn999")
@@ -459,6 +470,8 @@ class AppAndWebIntegrationTests(unittest.TestCase):
                     "revision": 1,
                     "blocking": True,
                     "origin": "project_ask",
+                    "question_message_id": f"om_{token}",
+                    "card_id": f"card_{token}",
                     "summary": "上传失败清理测试",
                     "questions": [{
                         "id": "q1",
@@ -476,12 +489,17 @@ class AppAndWebIntegrationTests(unittest.TestCase):
                 page1 = one_min_pages.ensure_decision_page(ctx, rec1)
                 self.assertTrue(page1["uploading"])
                 painted1 = []
-                fake_q1 = SimpleNamespace(paint_question_state=lambda _ctx, rec: painted1.append(rec))
+                fake_q1 = SimpleNamespace(
+                    display=SimpleNamespace(
+                        paint_decision_page=lambda _ctx, rec, targets=None: (painted1.append((rec, targets)), list(targets or ["standalone"]))[1]
+                    )
+                )
                 with mock.patch("covey.app.one_min_pages.drive_upload", side_effect=RuntimeError("drive boom")):
                     url1 = one_min_pages.upload_decision_page(ctx, fake_artifacts, fake_q1, "fail0001aaaa1111")
                 self.assertEqual(url1, "")
                 saved1 = json.loads(qpath1.read_text(encoding="utf-8"))
                 self.assertFalse(saved1["decision_page"]["uploading"])
+                self.assertEqual(saved1["decision_page"]["upload_state"], "failed")
                 self.assertEqual(saved1["decision_page"]["url"], "")
                 self.assertTrue(Path(saved1["decision_page"]["path"]).is_file())
                 self.assertEqual(len(painted1), 1)
@@ -491,7 +509,11 @@ class AppAndWebIntegrationTests(unittest.TestCase):
                 page2 = one_min_pages.ensure_decision_page(ctx, rec2)
                 self.assertTrue(page2["uploading"])
                 painted2 = []
-                fake_q2 = SimpleNamespace(paint_question_state=lambda _ctx, rec: painted2.append(rec))
+                fake_q2 = SimpleNamespace(
+                    display=SimpleNamespace(
+                        paint_decision_page=lambda _ctx, rec, targets=None: (painted2.append((rec, targets)), list(targets or ["standalone"]))[1]
+                    )
+                )
                 with mock.patch(
                     "covey.app.one_min_pages.drive_upload",
                     return_value={"file_token": "tok_bad", "url": "http://insecure.example/x"},
@@ -500,9 +522,522 @@ class AppAndWebIntegrationTests(unittest.TestCase):
                 self.assertEqual(url2, "")
                 saved2 = json.loads(qpath2.read_text(encoding="utf-8"))
                 self.assertFalse(saved2["decision_page"]["uploading"])
+                self.assertEqual(saved2["decision_page"]["upload_state"], "failed")
                 self.assertEqual(saved2["decision_page"]["url"], "")
                 self.assertTrue(Path(saved2["decision_page"]["path"]).is_file())
                 self.assertEqual(len(painted2), 1)
+
+
+class ReviewFixRegressionTests(unittest.TestCase):
+    @staticmethod
+    def _make_display_env(state: Path):
+        write_calls: list[dict] = []
+        put_calls: list[dict] = []
+        full_repaints: list[dict] = []
+
+        class _FakeMessenger:
+            def write_card(self, profile, method, card_id, resource, body, *, sequence, key):
+                write_calls.append({
+                    "profile": profile,
+                    "method": method,
+                    "card_id": card_id,
+                    "resource": resource,
+                    "body": body,
+                    "sequence": sequence,
+                    "key": key,
+                })
+                return {"ok": True}
+
+            def put_card(self, profile, card_id, card, *, sequence, key):
+                put_calls.append({"card_id": card_id, "card": card, "sequence": sequence, "key": key})
+                return {"ok": True}
+
+        voice = SimpleNamespace(safe_key=lambda value: str(value).replace("/", "_"))
+        harness = SimpleNamespace(voice=voice, topic_record=lambda _ctx, _chat, _jid: None)
+        runtime = SimpleNamespace(log=lambda _msg: None, jobs=SimpleNamespace(lock=mock.MagicMock(), by_id={}))
+        questions = SimpleNamespace(paint_question_state=lambda _ctx, rec: full_repaints.append(rec))
+        display = QuestionDisplay(harness, runtime=runtime, messenger=_FakeMessenger(), cards=SimpleNamespace(), questions=questions)
+        questions.display = display
+        artifacts = SimpleNamespace(
+            runtime=SimpleNamespace(log=lambda _msg: None),
+            in_day_folder=lambda _ctx, put: put("fld_day_race"),
+            space_links=lambda _ctx: ["https://tenant.feishu.cn/drive/folder/fld_root"],
+        )
+        return display, questions, artifacts, write_calls, put_calls, full_repaints
+
+    @staticmethod
+    def _seed_question(state: Path, token: str, *, display_pending: bool = True, status: str = "pending") -> tuple[Path, dict]:
+        mid = f"om_{token}"
+        cid = f"card_{token}"
+        qpath = state / "questions" / f"{token}.json"
+        rec = {
+            "token": token,
+            "topic_id": "topic_race",
+            "chat_id": "oc_race",
+            "job_id": 77,
+            "status": status,
+            "revision": 1,
+            "blocking": True,
+            "display_pending": display_pending,
+            "origin": "project_ask",
+            "question_message_id": mid,
+            "card_id": cid,
+            "summary": "竞态与草稿保留回归测试",
+            "questions": [
+                {
+                    "id": "choice",
+                    "header": "路线",
+                    "question": "确认最终方案？",
+                    "background": "完整决策背景超过一百二十字，用来验证元素级局部更新不覆盖正在填写的表单。" * 4,
+                    "options": [
+                        {"label": "方案 A（推荐）", "description": "独立元素局部更新"},
+                        {"label": "方案 B", "description": "整卡替换"},
+                    ],
+                }
+            ],
+        }
+        write_private_text(qpath, json.dumps(rec, ensure_ascii=False))
+        browse_path = state / "browse-cards" / f"{mid}.json"
+        write_private_text(
+            browse_path,
+            json.dumps({
+                "card_id": cid,
+                "topic_id": "topic_race",
+                "chat_id": "oc_race",
+                "question_token": token,
+                "sequence": 1,
+            }, ensure_ascii=False),
+        )
+        return qpath, rec
+
+    def test_p1_4_three_upload_display_orders_converge_without_replacing_form(self):
+        with tempfile.TemporaryDirectory(prefix="covey-p1-4-orders-", dir="/tmp") as tmp:
+            state = Path(tmp)
+            ctx = SimpleNamespace(state_dir=state, profile="test", topic_id="topic_race")
+            expected_url = "https://tenant.feishu.cn/file/boxcn_race_ok"
+
+            rendered_contents = []
+            with mock.patch.dict(os.environ, {"COVEY_ARTIFACT_UPLOAD": "1"}, clear=False):
+                # Order 1: upload finishes BEFORE commit_display
+                display, questions, artifacts, writes, puts, repaints = self._make_display_env(state)
+                qpath, rec = self._seed_question(state, "order1aaaa000001", display_pending=True)
+                one_min_pages.ensure_decision_page(ctx, rec)
+                with mock.patch("covey.app.one_min_pages.drive_upload", return_value={"file_token": "f1", "url": expected_url}):
+                    self.assertEqual(one_min_pages.upload_decision_page(ctx, artifacts, questions, "order1aaaa000001"), expected_url)
+                self.assertEqual(len(writes), 0)  # display_pending=True -> no write yet
+                display.commit_display(ctx, qpath, True)
+                self.assertEqual(len(writes), 1)
+                self.assertEqual(len(puts), 0)
+                self.assertEqual(len(repaints), 0)
+                self.assertEqual(writes[0]["method"], "PUT")
+                self.assertEqual(writes[0]["resource"], f"elements/{question_cards.decision_page_element_id('order1aaaa000001')}")
+                self.assertIn(expected_url, json.dumps(writes[0]["body"], ensure_ascii=False))
+                rendered_contents.append(json.loads(writes[0]["body"]["element"])["content"])
+                # Idempotent on repeated sync / commit_display
+                self.assertEqual(one_min_pages.sync_decision_page_display(ctx, questions, "order1aaaa000001"), [])
+                self.assertEqual(len(writes), 1)
+
+                # Order 2: commit_display runs DURING upload
+                display, questions, artifacts, writes, puts, repaints = self._make_display_env(state)
+                qpath, rec = self._seed_question(state, "order2bbbb000002", display_pending=True)
+                one_min_pages.ensure_decision_page(ctx, rec)
+
+                def _upload_while_committing(*_args, **_kwargs):
+                    mid_disk = json.loads(qpath.read_text(encoding="utf-8"))
+                    self.assertEqual(mid_disk["decision_page"]["upload_state"], "uploading")
+                    display.commit_display(ctx, qpath, True)
+                    self.assertEqual(len(writes), 0)  # still uploading -> not settled yet
+                    return {"file_token": "f2", "url": expected_url}
+
+                with mock.patch("covey.app.one_min_pages.drive_upload", side_effect=_upload_while_committing):
+                    self.assertEqual(one_min_pages.upload_decision_page(ctx, artifacts, questions, "order2bbbb000002"), expected_url)
+                self.assertEqual(len(writes), 1)
+                self.assertEqual(len(puts), 0)
+                self.assertEqual(len(repaints), 0)
+                rendered_contents.append(json.loads(writes[0]["body"]["element"])["content"])
+
+                # Order 3: commit_display finishes BEFORE upload starts
+                display, questions, artifacts, writes, puts, repaints = self._make_display_env(state)
+                qpath, rec = self._seed_question(state, "order3cccc000003", display_pending=True)
+                one_min_pages.ensure_decision_page(ctx, rec)
+                display.commit_display(ctx, qpath, True)
+                self.assertEqual(len(writes), 0)
+                with mock.patch("covey.app.one_min_pages.drive_upload", return_value={"file_token": "f3", "url": expected_url}):
+                    self.assertEqual(one_min_pages.upload_decision_page(ctx, artifacts, questions, "order3cccc000003"), expected_url)
+                self.assertEqual(len(writes), 1)
+                self.assertEqual(len(puts), 0)
+                self.assertEqual(len(repaints), 0)
+                rendered_contents.append(json.loads(writes[0]["body"]["element"])["content"])
+
+            # All 3 orders converge to identical card element content
+            self.assertEqual(rendered_contents[0], rendered_contents[1])
+            self.assertEqual(rendered_contents[1], rendered_contents[2])
+
+    def test_p1_4_element_outside_form_draft_preserved_submitted_stale_and_cross_process_dedup(self):
+        with tempfile.TemporaryDirectory(prefix="covey-p1-4-edge-", dir="/tmp") as tmp:
+            state = Path(tmp)
+            ctx = SimpleNamespace(state_dir=state, profile="test", topic_id="topic_race")
+
+            # 1. Decision page element sits OUTSIDE form container and preserves draft inputs.
+            qpath_form, rec_form = self._seed_question(state, "form1111aaaa0001", display_pending=False)
+            with mock.patch.dict(os.environ, {"COVEY_ARTIFACT_UPLOAD": "1"}, clear=False):
+                one_min_pages.ensure_decision_page(ctx, rec_form)
+            saved_form = json.loads(qpath_form.read_text(encoding="utf-8"))
+            draft_rec = {**saved_form, question_cards.DRAFT: {"answer_0": "自定义草稿", "supplement": "正在输入草稿"}}
+            fit = question_cards.question_fit(draft_rec, "T601", "标题")
+            body_elements = fit.card["body"]["elements"]
+            dp_id = question_cards.decision_page_element_id("form1111aaaa0001")
+            top_ids = [el.get("element_id") for el in body_elements if isinstance(el, dict)]
+            self.assertIn(dp_id, top_ids)
+            forms = [el for el in body_elements if isinstance(el, dict) and el.get("tag") == "form"]
+            self.assertEqual(len(forms), 1)
+            self.assertNotIn(dp_id, json.dumps(forms[0], ensure_ascii=False))
+            self.assertIn("正在输入草稿", json.dumps(forms[0], ensure_ascii=False))
+
+            with mock.patch.dict(os.environ, {"COVEY_ARTIFACT_UPLOAD": "1"}, clear=False):
+                # 2. Failure clears uploading state via element PUT (no full card replace).
+                display, questions, artifacts, writes, puts, _ = self._make_display_env(state)
+                with mock.patch("covey.app.one_min_pages.drive_upload", side_effect=RuntimeError("network down")):
+                    self.assertEqual(one_min_pages.upload_decision_page(ctx, artifacts, questions, "form1111aaaa0001"), "")
+                self.assertEqual(len(writes), 1)
+                self.assertEqual(len(puts), 0)
+                self.assertNotIn("正在上传云空间", json.dumps(writes[0]["body"], ensure_ascii=False))
+
+                # 3. Cross-process dedup: active in-flight claim skips duplicate drive_upload.
+                display, questions, artifacts, writes, puts, _ = self._make_display_env(state)
+                qpath_dup, rec_dup = self._seed_question(state, "dedup222bbbb0002", display_pending=False)
+                page_dup = one_min_pages.ensure_decision_page(ctx, rec_dup)
+                cur = json.loads(qpath_dup.read_text(encoding="utf-8"))
+                cur["decision_page"]["upload_state"] = "uploading"
+                cur["decision_page"]["upload_digest"] = page_dup["digest"]
+                cur["decision_page"]["upload_started_at"] = 9e12  # fresh in-flight claim
+                write_private_text(qpath_dup, json.dumps(cur, ensure_ascii=False))
+                with mock.patch("covey.app.one_min_pages.drive_upload") as mock_upload:
+                    self.assertEqual(one_min_pages.upload_decision_page(ctx, artifacts, questions, "dedup222bbbb0002"), "")
+                    mock_upload.assert_not_called()
+
+                # 4. Already submitted question (both before upload and mid-upload) never updates card.
+                display, questions, artifacts, writes, puts, _ = self._make_display_env(state)
+                qpath_ans, rec_ans = self._seed_question(state, "answ3333cccc0003", display_pending=False, status="pending")
+                one_min_pages.ensure_decision_page(ctx, rec_ans)
+
+                def _answer_mid_upload(*_args, **_kwargs):
+                    cur_ans = json.loads(qpath_ans.read_text(encoding="utf-8"))
+                    cur_ans["status"] = "answered"
+                    write_private_text(qpath_ans, json.dumps(cur_ans, ensure_ascii=False))
+                    return {"file_token": "fans", "url": "https://tenant.feishu.cn/file/boxcn_ans"}
+
+                with mock.patch("covey.app.one_min_pages.drive_upload", side_effect=_answer_mid_upload):
+                    one_min_pages.upload_decision_page(ctx, artifacts, questions, "answ3333cccc0003")
+                self.assertEqual(len(writes), 0)
+                self.assertEqual(len(puts), 0)
+
+                # 5. Stale upload result for superseded digest is discarded without updating disk or card.
+                display, questions, artifacts, writes, puts, _ = self._make_display_env(state)
+                qpath_stale, rec_stale = self._seed_question(state, "stal4444dddd0004", display_pending=False)
+                page_v1 = one_min_pages.ensure_decision_page(ctx, rec_stale)
+                digest_v1 = page_v1["digest"]
+
+                def _supersede_mid_upload(*_args, **_kwargs):
+                    cur_s = json.loads(qpath_stale.read_text(encoding="utf-8"))
+                    cur_s["triage"] = {"state": "escalated", "why": "更新后的升级理由", "recommend": "方案 A（推荐）"}
+                    write_private_text(qpath_stale, json.dumps(cur_s, ensure_ascii=False))
+                    one_min_pages.ensure_decision_page(ctx, cur_s)
+                    return {"file_token": "fold", "url": "https://tenant.feishu.cn/file/boxcn_stale_old"}
+
+                with mock.patch("covey.app.one_min_pages.drive_upload", side_effect=_supersede_mid_upload):
+                    one_min_pages.upload_decision_page(ctx, artifacts, questions, "stal4444dddd0004", digest_v1)
+                after_stale = json.loads(qpath_stale.read_text(encoding="utf-8"))
+                self.assertNotEqual(after_stale["decision_page"]["digest"], digest_v1)
+                self.assertEqual(after_stale["decision_page"]["url"], "")
+                self.assertEqual(len(writes), 0)
+
+    def test_p1_5_answer_card_memory_and_review_page_preserve_each_other_in_both_orders(self):
+        with tempfile.TemporaryDirectory(prefix="covey-p1-5-merge-", dir="/tmp") as tmp:
+            state = Path(tmp)
+
+            def _seed_single_card(jkey: str):
+                write_json(
+                    answer_cards.record_path(state, jkey),
+                    {
+                        "schema_version": 1,
+                        "job_key": jkey,
+                        "cards": [],
+                        "outgoing": {
+                            "answer": {
+                                "schema": "2.0",
+                                "body": {"elements": [{"tag": "markdown", "content": "已完成改动。"}]},
+                            }
+                        },
+                    },
+                )
+
+            mem_el = answer_card.memory_element(
+                [{"kind": "remembered", "entry_id": "M1", "text": "记住先跑门禁", "scope": "管这个专项"}],
+                "topic_1",
+                "10",
+            )
+            mem_el_updated = answer_card.memory_element(
+                [{"kind": "undone", "entry_id": "M1", "text": "记住先跑门禁", "scope": "管这个专项"}],
+                "topic_1",
+                "10",
+            )
+            review_el = answer_card.review_page_element({"url": "https://tenant.feishu.cn/file/boxcn_rev1", "name": "核对页"})
+            review_el_updated = answer_card.review_page_element({"url": "https://tenant.feishu.cn/file/boxcn_rev2", "name": "核对页"})
+
+            # Order A: memory first -> review page second -> memory updated again
+            key_a = job_key("om_mem_first", 31)
+            _seed_single_card(key_a)
+            patched_a = []
+            messenger_a = SimpleNamespace(patch_card=lambda _p, mid, card: (patched_a.append((mid, card)), True)[1])
+            self.assertEqual(
+                answer_cards.put_memory(state, "test", messenger_a, key_a, mem_el, lambda _m: None, answer_message_id="om_ans_a"),
+                1,
+            )
+            self.assertFalse(answer_cards.holds_files(state, key_a))
+            self.assertFalse(answer_cards.clicked(state, key_a, "om_ans_a"))
+            self.assertEqual(
+                answer_cards.put_review_page(state, "test", messenger_a, key_a, review_el, lambda _m: None, answer_message_id="om_ans_a"),
+                1,
+            )
+            ids_after_both = [e.get("element_id") for e in patched_a[-1][1]["body"]["elements"] if isinstance(e, dict)]
+            self.assertIn(answer_card.MEMORY_ID, ids_after_both)
+            self.assertIn(answer_card.REVIEW_PAGE_ID, ids_after_both)
+            self.assertLess(ids_after_both.index(answer_card.REVIEW_PAGE_ID), ids_after_both.index(answer_card.MEMORY_ID))
+            self.assertFalse(answer_cards.holds_files(state, key_a))
+            # Updating memory again keeps review page intact
+            self.assertEqual(
+                answer_cards.put_memory(state, "test", messenger_a, key_a, mem_el_updated, lambda _m: None, answer_message_id="om_ans_a"),
+                1,
+            )
+            ids_after_mem2 = [e.get("element_id") for e in patched_a[-1][1]["body"]["elements"] if isinstance(e, dict)]
+            self.assertIn(answer_card.REVIEW_PAGE_ID, ids_after_mem2)
+            self.assertIn(answer_card.MEMORY_ID, ids_after_mem2)
+
+            # Order B: review page first -> memory second -> review page updated again
+            key_b = job_key("om_rev_first", 32)
+            _seed_single_card(key_b)
+            patched_b = []
+            messenger_b = SimpleNamespace(patch_card=lambda _p, mid, card: (patched_b.append((mid, card)), True)[1])
+            self.assertEqual(
+                answer_cards.put_review_page(state, "test", messenger_b, key_b, review_el, lambda _m: None, answer_message_id="om_ans_b"),
+                1,
+            )
+            self.assertFalse(answer_cards.holds_files(state, key_b))
+            self.assertEqual(
+                answer_cards.put_memory(state, "test", messenger_b, key_b, mem_el, lambda _m: None, answer_message_id="om_ans_b"),
+                1,
+            )
+            ids_b = [e.get("element_id") for e in patched_b[-1][1]["body"]["elements"] if isinstance(e, dict)]
+            self.assertIn(answer_card.REVIEW_PAGE_ID, ids_b)
+            self.assertIn(answer_card.MEMORY_ID, ids_b)
+            self.assertFalse(answer_cards.holds_files(state, key_b))
+            # Updating review page link keeps memory intact
+            self.assertEqual(
+                answer_cards.put_review_page(state, "test", messenger_b, key_b, review_el_updated, lambda _m: None, answer_message_id="om_ans_b"),
+                1,
+            )
+            dumped_b = json.dumps(patched_b[-1][1], ensure_ascii=False)
+            self.assertIn("boxcn_rev2", dumped_b)
+            self.assertIn(answer_card.MEMORY_ID, dumped_b)
+
+    def test_p1_6_delivery_trace_extraction_real_tooltrace_underscores_failures_notes_unfinished_and_children(self):
+        with tempfile.TemporaryDirectory(prefix="covey-p1-6-trace-", dir="/tmp") as tmp:
+            state = Path(tmp)
+            jkey = job_key("om_trace_99", 99)
+            trace = ToolTrace()
+            # 1. Underscored verification command with secret token (passed, exit_code=0)
+            trace.apply_normalized({
+                "id": "cmd_gate", "name": "bash", "status": "running", "started_at": 100.0,
+                "detail": "API_TOKEN=fake_test_secret_123 python3 -B scripts/refinement_gate.py check --diff origin/cmy/main --skip-map-run",
+            })
+            trace.apply_normalized({
+                "id": "cmd_gate", "name": "bash", "status": "done", "started_at": 100.0, "ended_at": 102.4,
+                "detail": "API_TOKEN=fake_test_secret_123 python3 -B scripts/refinement_gate.py check --diff origin/cmy/main --skip-map-run",
+                "exit_code": 0,
+            })
+            # 2. Failed verification command (exit_code=1) must NOT be dropped
+            trace.apply_normalized({
+                "id": "cmd_fail", "name": "bash", "status": "failed", "started_at": 103.0, "ended_at": 105.0,
+                "detail": "python3 -B scripts/test_map.py run --why check_one_min",
+                "exit_code": 1,
+            })
+            # 3. Progress note mentioning test commands must NOT be extracted as executed command
+            trace.note("note_1", "准备执行 python3 -B scripts/refinement_gate.py 和 pytest -q")
+            # 4. Non-command tool mentioning pytest must NOT be extracted
+            trace.apply_normalized({
+                "id": "edit_1", "name": "edit", "status": "done", "started_at": 105.5, "ended_at": 106.0,
+                "detail": "tests/pytest_helper.py",
+                "exit_code": 0,
+            })
+            # 5. Unfinished command (still running, no ended) -> must be 未确认（未结束）
+            trace.apply_normalized({
+                "id": "cmd_running", "name": "bash", "status": "running", "started_at": 106.0,
+                "detail": "python3 -B -m unittest tests/test_one_min_pages.py",
+            })
+            # 6. Ended command with missing exit_code -> must be 未确认（缺退出码）
+            trace.apply_normalized({
+                "id": "cmd_no_code", "name": "bash", "status": "done", "started_at": 107.0, "ended_at": 108.0,
+                "detail": "node --test web/client/test.mjs",
+            })
+            # 7. Subtask verification command under children
+            sub_trace = ToolTrace()
+            sub_trace.apply_normalized({
+                "id": "sub_cmd_1", "name": "bash", "status": "done", "started_at": 109.0, "ended_at": 110.0,
+                "detail": "python3 -B scripts/code_map.py --check",
+                "exit_code": 0,
+            })
+            trace.children["sub_worker_1"] = sub_trace
+
+            save_trace(state, jkey, trace.snapshot())
+            loaded = load_trace(state, {"key": jkey})
+            self.assertIsNotNone(loaded)
+            cmds = one_min_page.extract_trace_verifications(loaded)
+            by_sub = {c["command"]: c for c in cmds}
+
+            # Underscored commands unescaped, secret still redacted
+            gate_cmd = next((c for c in cmds if "refinement_gate.py" in c["command"]), None)
+            self.assertIsNotNone(gate_cmd)
+            self.assertNotIn("\\_", gate_cmd["command"])
+            self.assertNotIn("fake_test_secret_123", gate_cmd["command"])
+            self.assertIn("[已隐藏]", gate_cmd["command"])
+            self.assertEqual(gate_cmd["verdict"], "passed")
+            self.assertEqual(gate_cmd["status_label"], "通过（退出码 0）")
+
+            # Failed command retained and marked 未通过
+            fail_cmd = next((c for c in cmds if "test_map.py" in c["command"]), None)
+            self.assertIsNotNone(fail_cmd)
+            self.assertEqual(fail_cmd["exit_code"], 1)
+            self.assertEqual(fail_cmd["verdict"], "failed")
+            self.assertEqual(fail_cmd["status_label"], "未通过（退出码 1）")
+
+            # Progress note excluded
+            self.assertFalse(any("准备执行" in c["command"] for c in cmds))
+
+            # Unfinished command marked 未确认（未结束）
+            run_cmd = next((c for c in cmds if "test_one_min_pages.py" in c["command"]), None)
+            self.assertIsNotNone(run_cmd)
+            self.assertEqual(run_cmd["verdict"], "unconfirmed")
+            self.assertEqual(run_cmd["status_label"], "未确认（未结束）")
+
+            # Missing exit_code marked 未确认（缺退出码）
+            nocode_cmd = by_sub.get("node --test web/client/test.mjs")
+            self.assertIsNotNone(nocode_cmd)
+            self.assertEqual(nocode_cmd["verdict"], "unconfirmed")
+            self.assertEqual(nocode_cmd["status_label"], "未确认（缺退出码）")
+
+            # Subtask child command extracted
+            sub_cmd = by_sub.get("python3 -B scripts/code_map.py --check")
+            self.assertIsNotNone(sub_cmd)
+            self.assertEqual(sub_cmd["verdict"], "passed")
+
+            # Rendered delivery HTML reflects failed/unconfirmed pills and never says "已执行"
+            brief = one_min_page.build_delivery_brief(
+                {"key": "m#99", "job_id": 99, "status": "done"},
+                {"delivery": {"commit": "cd38c65ce8b15677419e100e28edda172b7811bf"}},
+                trace_data=loaded,
+            )
+            html_out = one_min_page.render_delivery_page(brief)
+            self.assertIn("通过（退出码 0）", html_out)
+            self.assertIn("未通过（退出码 1）", html_out)
+            self.assertIn("未确认（未结束）", html_out)
+            self.assertIn("未确认（缺退出码）", html_out)
+            self.assertIn("pill-err", html_out)
+            self.assertNotIn(">已执行<", html_out)
+
+    def test_p1_7_multi_question_duplicate_options_do_not_cross_bind_recommendations(self):
+        # Case 1: ambiguous card-wide triage.recommend matches option name in both Q1 and Q2
+        record = {
+            "token": "multi00112233445",
+            "status": "pending",
+            "origin": "project_ask",
+            "triage": {
+                "state": "escalated",
+                "by": "lead",
+                "why": "两项界面改动待确认",
+                "recommend": "保留",
+                "if_not": "全改需补客户端实测",
+            },
+            "questions": [
+                {
+                    "id": "q_color",
+                    "header": "配色",
+                    "question": "卡片配色怎么定？",
+                    "options": [
+                        {"label": "保留", "description": "维持现有浅灰底色"},
+                        {"label": "高对比", "description": "加深分隔线"},
+                    ],
+                },
+                {
+                    "id": "q_layout",
+                    "header": "布局",
+                    "question": "问题区布局怎么定？",
+                    "options": [
+                        {"label": "保留", "description": "维持原单栏"},
+                        {"label": "紧凑卡片（推荐）", "description": "首屏信息更集中"},
+                    ],
+                },
+            ],
+        }
+        brief = one_min_page.build_decision_brief(record)
+        q_color, q_layout = brief["questions"]
+        self.assertFalse(q_color["options"][0]["recommended"])
+        self.assertFalse(q_color["options"][1]["recommended"])
+        self.assertFalse(q_layout["options"][0]["recommended"])
+        self.assertTrue(q_layout["options"][1]["recommended"])
+        rec_labels = [(r["question_id"], r["label"]) for r in brief["recommendations"]]
+        self.assertIn(("", "保留"), rec_labels)
+        self.assertIn(("q_layout", "紧凑卡片（推荐）"), rec_labels)
+
+        # Case 2: both questions independently mark same-named option as （推荐） -> keep both
+        record_both = {
+            "token": "multi00223344556",
+            "status": "pending",
+            "origin": "project_ask",
+            "questions": [
+                {
+                    "id": "q1",
+                    "header": "配色",
+                    "question": "配色是否保留？",
+                    "cost": "改配色需重测暗黑模式",
+                    "options": [
+                        {"label": "保留（推荐）", "description": "配色稳定"},
+                        {"label": "重做", "description": "工作量大"},
+                    ],
+                },
+                {
+                    "id": "q2",
+                    "header": "间距",
+                    "question": "间距是否保留？",
+                    "cost": "改间距会影响窄屏折行",
+                    "options": [
+                        {"label": "保留（推荐）", "description": "间距合适"},
+                        {"label": "收紧", "description": "信息偏密"},
+                    ],
+                },
+            ],
+        }
+        brief_both = one_min_page.build_decision_brief(record_both)
+        self.assertTrue(brief_both["questions"][0]["options"][0]["recommended"])
+        self.assertTrue(brief_both["questions"][1]["options"][0]["recommended"])
+        self.assertEqual(len(brief_both["recommendations"]), 2)
+        self.assertEqual({r["question_id"] for r in brief_both["recommendations"]}, {"q1", "q2"})
+
+        # Case 3: unique triage.recommend still binds to that single question's option
+        record_unique = {**record, "triage": {**record["triage"], "recommend": "高对比"}}
+        brief_unique = one_min_page.build_decision_brief(record_unique)
+        self.assertTrue(brief_unique["questions"][0]["options"][1]["recommended"])
+        self.assertFalse(brief_unique["questions"][1]["options"][0]["recommended"])
+
+    def test_delivery_page_narrow_viewport_css_wraps_long_commit_hashes(self):
+        long_commit = "cd38c65ce8b15677419e100e28edda172b7811bf"
+        brief = one_min_page.build_delivery_brief(
+            {"key": "m#101", "job_id": 101, "status": "done"},
+            {"delivery": {"commit": long_commit, "verified": "ok"}},
+        )
+        html_out = one_min_page.render_delivery_page(brief)
+        self.assertIn(long_commit, html_out)
+        self.assertIn(".lead { margin: 0; font-size: 14px; color: var(--read); overflow-wrap: anywhere; word-break: break-word; }", html_out)
 
 
 if __name__ == "__main__":

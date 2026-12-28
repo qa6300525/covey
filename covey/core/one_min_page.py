@@ -12,6 +12,7 @@ from typing import Any
 
 from covey.core import look, triage
 from covey.core.checkpoint import checkpoint_acceptance, checkpoint_delivery, shows_change
+from covey.core.text import COMMAND_TITLES, redact
 
 DECISION_KIND = "decision"
 DELIVERY_KIND = "delivery"
@@ -106,16 +107,16 @@ pre { margin: 8px 0 0; padding: 12px 14px; background: var(--raised); border: 1p
 .pill-ok { background: var(--ok-soft); color: var(--ok); border-color: transparent; }
 .pill-err { background: var(--err-soft); color: var(--err); border-color: transparent; }
 .pill-info { background: var(--info-soft); color: var(--info); border-color: transparent; }
-.title { margin: 0 0 6px; font-size: 20px; line-height: 1.35; font-weight: 600; color: var(--ink); }
-.lead { margin: 0; font-size: 14px; color: var(--read); }
-.meta { display: flex; flex-wrap: wrap; gap: 8px 16px; margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line); font-size: 12px; color: var(--muted); }
+.title { margin: 0 0 6px; font-size: 20px; line-height: 1.35; font-weight: 600; color: var(--ink); overflow-wrap: anywhere; }
+.lead { margin: 0; font-size: 14px; color: var(--read); overflow-wrap: anywhere; word-break: break-word; }
+.meta { display: flex; flex-wrap: wrap; gap: 8px 16px; margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line); font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
 .meta strong { color: var(--read); font-weight: 500; }
 .sec { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 16px 18px; margin-bottom: 14px; }
 .sec-h { display: flex; align-items: center; gap: 9px; margin: 0 0 12px; font-size: 15px; font-weight: 600; color: var(--ink); }
 .sec-num { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; border-radius: 6px; background: var(--brand-soft); color: var(--brand); font-family: var(--mono); font-size: 12px; font-weight: 600; flex-shrink: 0; }
 .kv { display: grid; grid-template-columns: 112px 1fr; gap: 8px 12px; margin: 0; }
 .kv dt { color: var(--muted); font-size: 12.5px; padding-top: 1px; }
-.kv dd { margin: 0; color: var(--read); min-width: 0; }
+.kv dd { margin: 0; color: var(--read); min-width: 0; overflow-wrap: anywhere; }
 .sub-card { border: 1px solid var(--line); background: var(--raised); border-radius: 10px; padding: 12px 14px; margin-top: 10px; }
 .sub-card:first-of-type { margin-top: 0; }
 .sub-title { font-size: 13.5px; font-weight: 600; color: var(--ink); margin: 0 0 6px; display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
@@ -351,9 +352,28 @@ def build_decision_brief(record: dict, *, topic_label: str = "", topic_title: st
 
     question_blocks = []
     recommendations = []
-    if triage_recommend:
+
+    # Map normalized option labels across questions so a card-wide triage.recommend never leaks across duplicate names.
+    norm_to_qids: dict[str, set[str]] = {}
+    for idx, q in enumerate(questions, 1):
+        qid = str(q.get("id") or f"q{idx}")
+        for opt in q.get("options") or ():
+            if not isinstance(opt, dict):
+                continue
+            norm = _strip_recommend_suffix(_clean_text(opt.get("label"), 200))
+            if norm:
+                norm_to_qids.setdefault(norm, set()).add(qid)
+
+    triage_norm = _strip_recommend_suffix(triage_recommend) if triage_recommend else ""
+    triage_matches = norm_to_qids.get(triage_norm, set()) if triage_norm else set()
+    # Bind card-wide triage.recommend to a specific question only when it uniquely matches exactly one question.
+    triage_bound_qid = next(iter(triage_matches)) if len(triage_matches) == 1 else ""
+    if triage_recommend and not triage_bound_qid:
+        lead_role = str(steward.get("name") or "负责人")
         recommendations.append({
-            "source": str(steward.get("name") or "负责人"),
+            "question_id": "",
+            "question_index": 0,
+            "source": f"{lead_role}总建议",
             "question": "",
             "label": triage_recommend,
             "reason": triage_context,
@@ -361,39 +381,52 @@ def build_decision_brief(record: dict, *, topic_label: str = "", topic_title: st
         })
 
     for idx, q in enumerate(questions, 1):
+        qid = str(q.get("id") or f"q{idx}")
         header = _clean_text(q.get("header"), 80)
         q_text = _clean_text(q.get("question"), 3000)
         bg = _clean_text(q.get("background"), 3000)
         ctx_text = _clean_text(q.get("context"), 3000)
         ev = _clean_text(q.get("evidence"), 3000)
         cost = _clean_text(q.get("cost"), 1500)
+        q_recommend = _clean_text(q.get("recommend"), 400)
+        q_rec_norm = _strip_recommend_suffix(q_recommend) if q_recommend else ""
         multiple = bool(q.get("multiple") or q.get("multiSelect"))
         options_out = []
+        seen_rec_norms: set[str] = set()
         for opt_idx, opt in enumerate(q.get("options") or (), 1):
             if not isinstance(opt, dict):
                 continue
             label = _clean_text(opt.get("label"), 200)
             desc = _clean_text(opt.get("description"), 2000)
-            is_rec = _is_recommended_label(label) or (
-                bool(triage_recommend) and _strip_recommend_suffix(label) == _strip_recommend_suffix(triage_recommend)
-            )
+            opt_norm = _strip_recommend_suffix(label)
+            by_label = _is_recommended_label(label)
+            by_q_rec = bool(q_rec_norm) and opt_norm == q_rec_norm
+            by_triage = bool(triage_bound_qid) and qid == triage_bound_qid and opt_norm == triage_norm
+            is_rec = by_label or by_q_rec or by_triage
             options_out.append({
                 "index": opt_idx,
                 "label": label,
                 "description": desc,
                 "recommended": is_rec,
             })
-            if _is_recommended_label(label) and not any(
-                _strip_recommend_suffix(r["label"]) == _strip_recommend_suffix(label) for r in recommendations
-            ):
+            if is_rec and opt_norm and opt_norm not in seen_rec_norms:
+                seen_rec_norms.add(opt_norm)
+                rec_reason = desc or (triage_context if by_triage else "")
+                rec_cost = cost or (triage_if_not if by_triage else "")
+                rec_source = header or f"第 {idx} 题"
+                if by_triage and not by_label and not by_q_rec:
+                    rec_source = f"{str(steward.get('name') or '负责人')} · {rec_source}"
                 recommendations.append({
-                    "source": header or f"第 {idx} 题",
+                    "question_id": qid,
+                    "question_index": idx,
+                    "source": rec_source,
                     "question": q_text,
                     "label": label,
-                    "reason": desc,
-                    "cost": cost,
+                    "reason": rec_reason,
+                    "cost": rec_cost,
                 })
         question_blocks.append({
+            "id": qid,
             "index": idx,
             "header": header,
             "question": q_text,
@@ -586,12 +619,16 @@ _UI_EXTENSIONS = frozenset({".tsx", ".jsx", ".css", ".scss", ".less", ".html", "
 _UI_PATH_TOKENS = ("/cards/", "/client/", "/components/", "/styles/", "/pages/", "/ui/", "cards/", "client/")
 _DOC_EXTENSIONS = frozenset({".md", ".markdown", ".txt", ".rst", ".adoc"})
 _VERIFY_CMD_RE = re.compile(
-    r"\b(?:pytest|unittest|test_map\.py|refinement_gate\.py|pyflakes|flake8|ruff|mypy|"
-    r"npm\s+(?:run\s+)?(?:test|lint|build|typecheck|check)|pnpm\s+(?:test|lint|build)|"
-    r"yarn\s+(?:test|lint|build)|vitest|jest|tsc|eslint|cargo\s+(?:test|check|clippy)|"
-    r"go\s+test|make\s+(?:test|check|lint)|bash\s+-n|review_preflight\.py|code_map\.py)\b",
+    r"(?:\b(?:pytest|unittest|test_map\.py|refinement_gate\.py|review_preflight\.py|code_map\.py|"
+    r"pyflakes|flake8|ruff|mypy|vitest|jest|tsc|eslint|go\s+test|bash\s+-n)\b|"
+    r"\b(?:npm|pnpm|yarn)\s+(?:(?:--prefix\s+\S+|-[A-Za-z]+\s+\S+)\s+)*(?:run\s+)?(?:test(?::[a-z0-9_:-]+)?|lint|build(?::[a-z0-9_:-]+)?|type:?check(?::[a-z0-9_:-]+)?|check)\b|"
+    r"\b(?:cargo\s+(?:test|check|clippy)|make\s+(?:test|check|lint)|node\s+(?:(?:--[a-z-]+(?:\s+\S+)?)\s+)*--test)\b)",
     re.IGNORECASE,
 )
+_UNESCAPE_TRACE_RE = re.compile(r"\\([`*_\[\]\\])")
+_ENDED_STEP_STATUSES = frozenset({"done", "error", "failed", "stopped", "ok", "completed", "success"})
+_LIVE_STEP_STATUSES = frozenset({"running", "pending", "queued", "in_progress"})
+_FAILED_STEP_STATUSES = frozenset({"error", "failed", "stopped"})
 _BEFORE_HINT_RE = re.compile(r"(?:改前|修改前|修复前|原图|旧版|before|prev|old)", re.IGNORECASE)
 _AFTER_HINT_RE = re.compile(r"(?:改后|修改后|修复后|现图|新版|after|new|fixed)", re.IGNORECASE)
 
@@ -646,54 +683,103 @@ def is_substantive_delivery(record: dict, cp: dict, diff_data: dict | None = Non
     return False, ""
 
 
+def _unescape_trace_detail(raw: Any) -> str:
+    """Undo safe_text display escaping (e.g. ``\\_`` and HTML entities) while preserving redaction."""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    text = _UNESCAPE_TRACE_RE.sub(r"\1", text)
+    text = html.unescape(text)
+    return redact(text).strip()
+
+
+def _parse_exit_code(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    raw = str(value).strip()
+    if raw and (raw.isdigit() or (raw.startswith("-") and raw[1:].isdigit())):
+        return int(raw)
+    return None
+
+
 def extract_trace_verifications(trace_data: dict | None, limit: int = 12) -> list[dict]:
-    """Extract real verification/test/build/gate commands recorded in the turn's trace tree."""
+    """Extract real verification/test/build/gate command events from a ToolTrace tree by exit code and end state.
+
+    Ignores progress notes and non-command tool steps, reverses ``safe_text`` display escaping before matching
+    while keeping redaction intact, and marks unfinished or exit-code-less commands as ``unconfirmed`` instead
+    of claiming execution success.
+    """
     if not isinstance(trace_data, dict):
         return []
     found = []
     seen = set()
+    visited: set[int] = set()
 
     def walk(node: Any) -> None:
-        if not isinstance(node, dict):
+        if not isinstance(node, dict) or id(node) in visited or len(found) >= limit:
             return
+        visited.add(id(node))
         steps = node.get("steps")
         items = steps.values() if isinstance(steps, dict) else (steps if isinstance(steps, list) else ())
         for step in items:
             if not isinstance(step, dict):
                 continue
-            cmd = str(
-                step.get("command")
-                or step.get("cmd")
-                or step.get("detail")
-                or step.get("input")
-                or step.get("summary")
-                or ""
-            ).strip()
-            name = str(step.get("name") or step.get("tool") or step.get("title") or "").strip()
-            candidate = cmd or name
+            status_raw = str(step.get("status") or "").strip().lower()
+            if status_raw == "note":
+                continue
+            title = str(step.get("title") or "").strip()
+            explicit_cmd = str(step.get("command") or step.get("cmd") or "").strip()
+            # In real ToolTrace snapshots, command steps always carry a title in COMMAND_TITLES.
+            # Non-command steps (进展说明 / 读取文件 / 编辑文件 / 子任务 / etc.) are excluded even if text mentions pytest.
+            if title:
+                if title not in COMMAND_TITLES and not explicit_cmd:
+                    continue
+            elif not explicit_cmd:
+                continue
+
+            candidate = redact(explicit_cmd).strip() if explicit_cmd else _unescape_trace_detail(step.get("detail"))
             if not candidate or not _VERIFY_CMD_RE.search(candidate):
                 continue
-            key = (candidate[:200], str(step.get("status") or ""), str(step.get("exit_code") or ""))
+
+            exit_code = _parse_exit_code(step.get("exit_code"))
+            key = (candidate[:200], status_raw, str(exit_code))
             if key in seen:
                 continue
             seen.add(key)
-            status_raw = str(step.get("status") or "").lower()
-            exit_code = step.get("exit_code")
-            if exit_code is not None and str(exit_code).lstrip("-").isdigit():
-                ok = int(exit_code) == 0
-            elif status_raw in {"error", "failed", "stopped"}:
-                ok = False
-            elif status_raw in {"done", "ok", "completed", "success"}:
-                ok = True
+
+            ended = (
+                status_raw not in _LIVE_STEP_STATUSES
+                and (
+                    step.get("ended") is not None
+                    or step.get("ended_at") is not None
+                    or status_raw in _ENDED_STEP_STATUSES
+                )
+            )
+            if not ended:
+                verdict, ok, status_label = "unconfirmed", None, "未确认（未结束）"
+            elif exit_code is not None:
+                if exit_code == 0 and status_raw not in _FAILED_STEP_STATUSES:
+                    verdict, ok, status_label = "passed", True, "通过（退出码 0）"
+                else:
+                    verdict, ok, status_label = "failed", False, f"未通过（退出码 {exit_code}）"
+            elif status_raw in _FAILED_STEP_STATUSES:
+                verdict, ok, status_label = "failed", False, "未通过（出错）"
             else:
-                ok = None
-            duration = step.get("duration") or step.get("seconds") or step.get("elapsed")
+                verdict, ok, status_label = "unconfirmed", None, "未确认（缺退出码）"
+
+            duration = step.get("duration") if step.get("duration") is not None else (
+                step.get("seconds") if step.get("seconds") is not None else step.get("elapsed")
+            )
             dur_text = ""
-            if isinstance(duration, (int, float)) and duration >= 0:
+            if isinstance(duration, (int, float)) and not isinstance(duration, bool) and duration >= 0:
                 dur_text = f"{duration:.1f}s" if duration < 60 else f"{int(duration // 60)}m{int(duration % 60)}s"
-            output = _clean_text(step.get("output") or step.get("result") or step.get("error") or "", 400)
+            output = _clean_text(redact(step.get("output") or step.get("result") or step.get("error") or ""), 400)
             found.append({
                 "command": _clean_text(candidate, 240),
+                "verdict": verdict,
+                "status_label": status_label,
                 "ok": ok,
                 "exit_code": exit_code,
                 "duration": dur_text,
@@ -701,12 +787,14 @@ def extract_trace_verifications(trace_data: dict | None, limit: int = 12) -> lis
             })
             if len(found) >= limit:
                 return
-        agents = node.get("agents")
-        sub_nodes = agents.values() if isinstance(agents, dict) else (agents if isinstance(agents, list) else ())
-        for sub in sub_nodes:
-            if len(found) >= limit:
-                return
-            walk(sub)
+
+        for child_key in ("children", "agents"):
+            branch = node.get(child_key)
+            sub_nodes = branch.values() if isinstance(branch, dict) else (branch if isinstance(branch, list) else ())
+            for sub in sub_nodes:
+                if len(found) >= limit:
+                    return
+                walk(sub)
 
     walk(trace_data)
     return found
@@ -990,12 +1078,16 @@ def render_delivery_page(brief: dict) -> str:
     if verifications:
         cmd_cards = []
         for v in verifications:
-            if v["ok"] is True:
-                st_pill = '<span class="pill pill-ok">通过</span>'
-            elif v["ok"] is False:
-                st_pill = '<span class="pill pill-err">出错</span>'
+            verdict = v.get("verdict")
+            label = v.get("status_label") or (
+                "通过" if v.get("ok") is True else ("未通过" if v.get("ok") is False else "未确认")
+            )
+            if verdict == "passed" or (verdict is None and v.get("ok") is True):
+                st_pill = f'<span class="pill pill-ok">{esc(label)}</span>'
+            elif verdict == "failed" or (verdict is None and v.get("ok") is False):
+                st_pill = f'<span class="pill pill-err">{esc(label)}</span>'
             else:
-                st_pill = '<span class="pill">已执行</span>'
+                st_pill = f'<span class="pill pill-warn">{esc(label)}</span>'
             dur_html = f'<span class="muted">{esc(v["duration"])}</span>' if v.get("duration") else ""
             out_html = f'<pre>{esc(v["output"])}</pre>' if v.get("output") else ""
             cmd_cards.append(

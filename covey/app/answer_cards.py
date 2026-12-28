@@ -444,8 +444,93 @@ def copies(state_dir, key, status, *, force=False) -> list:
 
 
 def holds_files(state_dir, key) -> bool:
-    """Whether an answer card of the job ``key`` shows its 产物 (the task card then does not)."""
-    return any(entry.get("where") in ("answer", "tail") for entry in read_object(record_path(state_dir, key)).get("cards") or ())
+    """Whether an answer card of the job ``key`` shows its 产物 panel (the task card then does not).
+
+    Distinct from tracked cards that only carry async footer elements (memory / review page, ``has_files=False``).
+    """
+    return any(
+        entry.get("where") in ("answer", "tail") and entry.get("has_files", True) is not False
+        for entry in read_object(record_path(state_dir, key)).get("cards") or ()
+    )
+
+
+def _card_targets(saved: dict, answer_message_id: str = "") -> list[tuple[str, str, bool]]:
+    """Non-COPY answer card targets ``(where, message_id, has_files)`` including a standalone saved snapshot."""
+    targets: list[tuple[str, str, bool]] = []
+    seen: set[str] = set()
+    for entry in saved.get("cards") or ():
+        if not isinstance(entry, dict) or entry.get("where") == COPY:
+            continue
+        mid = str(entry.get("message_id") or "")
+        if not mid or mid in seen:
+            continue
+        seen.add(mid)
+        targets.append((str(entry.get("where") or "answer"), mid, entry.get("has_files", True) is not False))
+    sent = saved.get("outgoing") if isinstance(saved.get("outgoing"), dict) else {}
+    if (
+        answer_message_id
+        and answer_message_id not in seen
+        and isinstance(sent.get("answer"), dict)
+        and not sent.get("pages")
+        and not sent.get("tail")
+    ):
+        targets.append(("answer", answer_message_id, False))
+    return targets
+
+
+def _load_latest_card(saved: dict, mid: str, answer_message_id: str = "") -> dict | None:
+    """Latest persisted card JSON for ``mid``, falling back to ``outgoing.answer`` for an untracked single card."""
+    for entry in saved.get("cards") or ():
+        if isinstance(entry, dict) and entry.get("message_id") == mid and isinstance(entry.get("card"), dict):
+            return copy.deepcopy(entry["card"])
+    sent = saved.get("outgoing") if isinstance(saved.get("outgoing"), dict) else {}
+    if answer_message_id and mid == answer_message_id and isinstance(sent.get("answer"), dict):
+        return copy.deepcopy(sent["answer"])
+    return None
+
+
+def _upsert_card_element(state_dir, profile, messenger, key, element_id, element, insert_fn, log, *,
+                         answer_message_id="", label="card element") -> int:
+    """Serialize per-message card element updates, merging into the latest card snapshot with network I/O outside record locks."""
+    if not isinstance(element, dict):
+        return 0
+    path = record_path(state_dir, key)
+    written = 0
+    try:
+        with resource_lock("answer-cards", str(path)):
+            targets = _card_targets(read_object(path), answer_message_id)
+        for where, mid, has_files in targets:
+            with resource_lock("answer-card-msg", f"{path}:{mid}"):
+                with resource_lock("answer-cards", str(path)):
+                    saved = read_object(path)
+                    built = _load_latest_card(saved, mid, answer_message_id)
+                if not isinstance(built, dict):
+                    continue
+                if not replace_element(built, element_id, element):
+                    insert_fn(built, element)
+                if messenger.patch_card(profile, mid, built):
+                    written += 1
+                    with resource_lock("answer-cards", str(path)):
+                        saved = read_object(path)
+                        cards_list = saved.setdefault("cards", [])
+                        updated_any = False
+                        for kept in cards_list:
+                            if isinstance(kept, dict) and kept.get("message_id") == mid:
+                                kept.update(card=built)
+                                updated_any = True
+                        if not updated_any:
+                            cards_list.append({
+                                "where": where,
+                                "message_id": mid,
+                                "card": built,
+                                "has_files": has_files,
+                            })
+                        write_json(path, saved, ensure_ascii=False)
+                else:
+                    log(f"answer card {label} not written job={key[-10:]} where={where}")
+    except Exception as exc:  # noqa: BLE001 - best-effort async footer patch
+        log(f"answer card {label} failed: {type(exc).__name__}")
+    return written
 
 
 def refresh(state_dir, profile, messenger, key, panel, status, log, *, force=False):
@@ -458,121 +543,76 @@ def refresh(state_dir, profile, messenger, key, panel, status, log, *, force=Fal
         entries = [dict(entry) for entry in read_object(path).get("cards") or []]
     written = 0
     for entry in entries:
-        if entry.get("where") == COPY or (not force and entry.get("status") == status):
-            continue  # A question's copy is repainted by its question (``copies``).
-        built = entry.get("card")
-        if not isinstance(built, dict) or not replace_element(built, ARTIFACTS_ID, panel):
+        if entry.get("where") == COPY or entry.get("has_files", True) is False:
+            continue  # A question's copy is repainted by its question (``copies``); non-file snapshots have no 产物 panel.
+        if not force and entry.get("status") == status:
             continue
-        if messenger.patch_card(profile, entry["message_id"], built):
-            written += 1
+        mid = str(entry.get("message_id") or "")
+        if not mid:
+            continue
+        with resource_lock("answer-card-msg", f"{path}:{mid}"):
             with resource_lock("answer-cards", str(path)):
                 saved = read_object(path)
-                for kept in saved.get("cards") or []:
-                    if kept.get("message_id") == entry["message_id"]:
-                        kept.update(card=built, status=status)
-                write_json(path, saved, ensure_ascii=False)
-        else:
-            log(f"answer card 产物 not updated job={key[-10:]} where={entry.get('where')}")
+                latest_entry = next((k for k in saved.get("cards") or [] if isinstance(k, dict) and k.get("message_id") == mid), None)
+                if latest_entry is not None and not force and latest_entry.get("status") == status:
+                    continue
+                built = copy.deepcopy(latest_entry["card"]) if isinstance((latest_entry or {}).get("card"), dict) else copy.deepcopy(entry.get("card"))
+            if not isinstance(built, dict) or not replace_element(built, ARTIFACTS_ID, panel):
+                continue
+            if messenger.patch_card(profile, mid, built):
+                written += 1
+                with resource_lock("answer-cards", str(path)):
+                    saved = read_object(path)
+                    for kept in saved.get("cards") or []:
+                        if isinstance(kept, dict) and kept.get("message_id") == mid:
+                            kept.update(card=built, status=status)
+                    write_json(path, saved, ensure_ascii=False)
+            else:
+                log(f"answer card 产物 not updated job={key[-10:]} where={entry.get('where')}")
     return written
 
 
 def put_memory(state_dir, profile, messenger, key, element, log, answer_message_id="") -> int:
     """The memory lines ``element`` (cards/answer_card.py memory_element, COVEY_MEMORY=1) put at the bottom of each of the job
-    ``key``'s answer cards, or in place of the ones there from before; the cards written. Never raises.
+    ``key``'s answer cards, or in place of the ones there from before; the cards written. Never raises."""
+    def _insert_memory(built, el):
+        elements = built.setdefault("body", {}).setdefault("elements", [])
+        hinted = bool(elements) and isinstance(elements[-1], dict) and elements[-1].get("element_id") == HINT_ID
+        elements.insert(len(elements) - 1 if hinted else len(elements), el)
 
-    An answer card that shows no 产物 is not listed (see above): ``answer_message_id`` (the job record's) is then written
-    from the card as it went out (the record's ``outgoing``, app/saved_send.py keep), each time from that card, so a
-    redraw (不对) gives the same card with the new lines. An answer that went on several cards, or whose 产物 and
-    输入/输出 followed it on a small card (the outgoing's ``pages``, ``tail``), has the card carrying them listed
-    (app/saved_send.py send_saved): the lines go there alone."""
-    path = record_path(state_dir, key)
-    written = 0
-    try:
-        with resource_lock("answer-cards", str(path)):
-            saved = read_object(path)
-            entries = [dict(entry) for entry in saved.get("cards") or []]
-            sent = saved.get("outgoing") if isinstance(saved.get("outgoing"), dict) else {}
-            if (answer_message_id and isinstance(sent.get("answer"), dict) and not sent.get("pages") and not sent.get("tail")
-                    and not any(entry.get("message_id") == answer_message_id for entry in entries)):
-                entries.append({"where": "answer", "message_id": answer_message_id, "card": copy.deepcopy(sent["answer"])})
-        for entry in entries:
-            built = entry.get("card")
-            if entry.get("where") == COPY or not isinstance(built, dict):
-                continue
-            if not replace_element(built, MEMORY_ID, element):
-                # At the bottom, over a relay's last line saying where a reply goes (cards/relay_card.py HINT_ID).
-                elements = built.setdefault("body", {}).setdefault("elements", [])
-                hinted = bool(elements) and isinstance(elements[-1], dict) and elements[-1].get("element_id") == HINT_ID
-                elements.insert(len(elements) - 1 if hinted else len(elements), element)
-            if messenger.patch_card(profile, entry["message_id"], built):
-                written += 1
-                with resource_lock("answer-cards", str(path)):
-                    saved = read_object(path)
-                    for kept in saved.get("cards") or []:
-                        if kept.get("message_id") == entry["message_id"]:
-                            kept.update(card=built)
-                    write_json(path, saved, ensure_ascii=False)
-            else:
-                log(f"answer card memory lines not written job={key[-10:]} where={entry.get('where')}")
-    except Exception as exc:  # noqa: BLE001 - the memory is noted whether or not the card says so
-        log(f"answer card memory lines failed: {type(exc).__name__}")
-    return written
+    return _upsert_card_element(
+        state_dir, profile, messenger, key, MEMORY_ID, element, _insert_memory, log,
+        answer_message_id=answer_message_id, label="memory lines",
+    )
 
 
 def put_review_page(state_dir, profile, messenger, key, element, log, answer_message_id="") -> int:
     """Attach or replace the 1-minute delivery review link ``element`` (REVIEW_PAGE_ID) on job ``key``'s answer cards.
 
-    Used asynchronously after delivery when the answer card did not already carry an 产物 panel; never raises.
+    Shares the latest card snapshot and per-message ordering with ``put_memory`` so neither overwrites the other.
     """
-    path = record_path(state_dir, key)
-    written = 0
-    try:
-        with resource_lock("answer-cards", str(path)):
-            saved = read_object(path)
-            entries = [dict(entry) for entry in saved.get("cards") or []]
-            sent = saved.get("outgoing") if isinstance(saved.get("outgoing"), dict) else {}
-            if (answer_message_id and isinstance(sent.get("answer"), dict) and not sent.get("pages") and not sent.get("tail")
-                    and not any(entry.get("message_id") == answer_message_id for entry in entries)):
-                entries.append({"where": "answer", "message_id": answer_message_id, "card": copy.deepcopy(sent["answer"])})
-        for entry in entries:
-            built = entry.get("card")
-            if entry.get("where") == COPY or not isinstance(built, dict):
-                continue
-            if not replace_element(built, REVIEW_PAGE_ID, element):
-                elements = built.setdefault("body", {}).setdefault("elements", [])
-                insert_at = len(elements)
-                for idx, existing in enumerate(elements):
-                    if isinstance(existing, dict) and existing.get("element_id") in (MEMORY_ID, HINT_ID):
-                        insert_at = idx
-                        break
-                elements.insert(insert_at, element)
-            if messenger.patch_card(profile, entry["message_id"], built):
-                written += 1
-                with resource_lock("answer-cards", str(path)):
-                    saved = read_object(path)
-                    updated_any = False
-                    for kept in saved.get("cards") or []:
-                        if kept.get("message_id") == entry["message_id"]:
-                            kept.update(card=built)
-                            updated_any = True
-                    if not updated_any and entry.get("message_id"):
-                        saved.setdefault("cards", []).append({
-                            "where": entry.get("where") or "answer",
-                            "message_id": entry["message_id"],
-                            "card": built,
-                        })
-                    write_json(path, saved, ensure_ascii=False)
-            else:
-                log(f"answer card review page not written job={key[-10:]} where={entry.get('where')}")
-    except Exception as exc:  # noqa: BLE001 - the delivery page stays on disk and in web_sync
-        log(f"answer card review page failed: {type(exc).__name__}")
-    return written
+    def _insert_review(built, el):
+        elements = built.setdefault("body", {}).setdefault("elements", [])
+        insert_at = len(elements)
+        for idx, existing in enumerate(elements):
+            if isinstance(existing, dict) and existing.get("element_id") in (MEMORY_ID, HINT_ID):
+                insert_at = idx
+                break
+        elements.insert(insert_at, el)
+
+    return _upsert_card_element(
+        state_dir, profile, messenger, key, REVIEW_PAGE_ID, element, _insert_review, log,
+        answer_message_id=answer_message_id, label="review page",
+    )
 
 
 def clicked(state_dir, key, message_id) -> bool:
     """Whether ``message_id`` is one of the job ``key``'s answer cards or a question's top-level copy showing its
     产物 (a 重新上传 there redraws them, not the task card)."""
-    return any(entry.get("message_id") == message_id for entry in read_object(record_path(state_dir, key)).get("cards") or ())
+    return any(
+        entry.get("message_id") == message_id and entry.get("has_files", True) is not False
+        for entry in read_object(record_path(state_dir, key)).get("cards") or ()
+    )
 
 
 def saved_answer_pages(ctx, job_id, status, reply, text, tail=(), head=(), bare=False, *, link=None, finish=None):
