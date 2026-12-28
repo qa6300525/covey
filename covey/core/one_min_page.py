@@ -165,7 +165,9 @@ summary { cursor: pointer; font-size: 13px; font-weight: 500; color: var(--ink);
   .title { font-size: 17px; }
   .kv { grid-template-columns: 1fr; gap: 3px; }
   .kv dt { margin-top: 6px; }
-  .opt-row { grid-template-columns: 20px 1fr; }
+  .opt-row { grid-template-columns: 20px minmax(0, 1fr); }
+  .opt-badge { grid-column: 2; justify-self: start; }
+  .opt-badge:empty { display: none; }
   .shots-pair { grid-template-columns: 1fr; }
 }
 """.strip()
@@ -707,7 +709,7 @@ def render_decision_page(brief: dict) -> str:
                     f'<div class="{cls}">'
                     f'<div class="opt-idx">{o["index"]}.</div>'
                     f'<div><div class="opt-label">{esc(o["label"])}</div>{desc_html}{alt_html}</div>'
-                    f'<div>{rec_badge}</div>'
+                    f'<div class="opt-badge">{rec_badge}</div>'
                     "</div>"
                 )
             inner = '<div class="opt-list">' + "".join(rows) + "</div>"

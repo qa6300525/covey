@@ -1559,6 +1559,11 @@ class ReviewFixRegressionTests(unittest.TestCase):
         self.assertIn('<span class="pill pill-brand rec-src">负责人一致推荐</span>', html_out)
         self.assertIn(f'<span class="rec-q">{long_header}</span>', html_out)
         self.assertNotIn(f'<span class="pill pill-brand">{long_header}（负责人一致推荐）</span>', html_out)
+        # Section 3 puts the option badge in column 2 on <=640px screens and collapses empty badge cells.
+        self.assertIn(".opt-badge { grid-column: 2; justify-self: start; }", html_out)
+        self.assertIn(".opt-badge:empty { display: none; }", html_out)
+        self.assertIn('<div class="opt-badge"><span class="pill pill-brand">推荐</span></div>', html_out)
+        self.assertIn('<div class="opt-badge"></div>', html_out)
 
 
 if __name__ == "__main__":
