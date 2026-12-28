@@ -101,7 +101,7 @@ pre { margin: 8px 0 0; padding: 12px 14px; background: var(--raised); border: 1p
 .wrap { max-width: 820px; margin: 0 auto; padding: 20px 16px 40px; }
 .band { background: linear-gradient(180deg, var(--brand-soft), transparent 140%), var(--panel); border: 1px solid var(--brand-line); border-radius: 14px; padding: 18px 20px; margin-bottom: 18px; }
 .band-top { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 8px; }
-.pill { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 600; padding: 2px 9px; border-radius: 999px; white-space: nowrap; flex-shrink: 0; background: var(--raised); color: var(--body); border: 1px solid var(--line); }
+.pill { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 600; padding: 2px 9px; border-radius: 999px; max-width: 100%; white-space: normal; overflow-wrap: anywhere; word-break: break-word; flex-shrink: 1; line-height: 1.4; background: var(--raised); color: var(--body); border: 1px solid var(--line); }
 .pill-brand { background: var(--brand-soft); color: var(--brand); border-color: var(--brand-line); }
 .pill-warn { background: var(--warn-soft); color: var(--warn); border-color: transparent; }
 .pill-ok { background: var(--ok-soft); color: var(--ok); border-color: transparent; }
@@ -125,14 +125,18 @@ pre { margin: 8px 0 0; padding: 12px 14px; background: var(--raised); border: 1p
 .muted { color: var(--muted); font-size: 12.5px; }
 .rec-box { border: 1px solid var(--brand-line); background: var(--brand-soft); border-radius: 10px; padding: 12px 14px; margin-bottom: 10px; }
 .rec-box:last-child { margin-bottom: 0; }
-.rec-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-weight: 600; color: var(--ink); margin-bottom: 4px; }
-.cost-box { margin-top: 8px; padding: 8px 11px; border-left: 3px solid var(--warn); background: var(--warn-soft); border-radius: 6px; font-size: 13px; color: var(--read); }
+.rec-head { display: flex; align-items: center; gap: 6px 8px; flex-wrap: wrap; font-weight: 600; color: var(--ink); margin-bottom: 4px; min-width: 0; }
+.rec-head > * { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+.rec-src { flex-shrink: 1; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.rec-q { font-size: 12.5px; font-weight: 500; color: var(--muted); overflow-wrap: anywhere; }
+.cost-box { margin-top: 8px; padding: 8px 11px; border-left: 3px solid var(--warn); background: var(--warn-soft); border-radius: 6px; font-size: 13px; color: var(--read); overflow-wrap: anywhere; }
 .opt-list { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
-.opt-row { display: grid; grid-template-columns: 24px 1fr auto; gap: 6px 10px; align-items: start; padding: 10px 12px; border: 1px solid var(--line); border-radius: 9px; background: var(--panel); }
+.opt-row { display: grid; grid-template-columns: 24px minmax(0, 1fr) auto; gap: 6px 10px; align-items: start; padding: 10px 12px; border: 1px solid var(--line); border-radius: 9px; background: var(--panel); }
+.opt-row > div { min-width: 0; }
 .opt-row.is-rec { border-color: var(--brand-line); background: var(--brand-soft); }
 .opt-idx { font-family: var(--mono); font-size: 12px; font-weight: 600; color: var(--muted); padding-top: 2px; }
-.opt-label { font-weight: 600; color: var(--ink); }
-.opt-desc { margin-top: 3px; font-size: 13px; color: var(--body); }
+.opt-label { font-weight: 600; color: var(--ink); overflow-wrap: anywhere; }
+.opt-desc { margin-top: 3px; font-size: 13px; color: var(--body); overflow-wrap: anywhere; }
 .tbl-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 10px; margin-top: 8px; }
 table { width: 100%; border-collapse: collapse; font-size: 13px; }
 th, td { padding: 7px 10px; text-align: left; border-bottom: 1px solid var(--line); vertical-align: top; }
@@ -374,6 +378,8 @@ def build_decision_brief(record: dict, *, topic_label: str = "", topic_title: st
             "question_id": "",
             "question_index": 0,
             "source": f"{lead_role}总建议",
+            "source_badge": f"{lead_role}总建议",
+            "question_header": "",
             "source_kind": "lead_overall",
             "question": "",
             "label": triage_recommend,
@@ -486,6 +492,8 @@ def build_decision_brief(record: dict, *, topic_label: str = "", topic_title: st
                         "question_id": qid,
                         "question_index": idx,
                         "source": f"{q_label_short}（{lead_role}一致推荐）",
+                        "source_badge": f"{lead_role}一致推荐",
+                        "question_header": q_label_short,
                         "source_kind": "aligned",
                         "question": q_text,
                         "label": item["label"],
@@ -501,6 +509,8 @@ def build_decision_brief(record: dict, *, topic_label: str = "", topic_title: st
                         "question_id": qid,
                         "question_index": idx,
                         "source": f"{q_label_short} · 原题推荐" if lead_conflicts_origin else q_label_short,
+                        "source_badge": "原题推荐" if lead_conflicts_origin else "推荐",
+                        "question_header": q_label_short,
                         "source_kind": "origin",
                         "question": q_text,
                         "label": item["label"],
@@ -516,6 +526,8 @@ def build_decision_brief(record: dict, *, topic_label: str = "", topic_title: st
                         "question_id": qid,
                         "question_index": idx,
                         "source": f"{lead_role} · {q_label_short}",
+                        "source_badge": f"{lead_role}推荐",
+                        "question_header": q_label_short,
                         "source_kind": "lead",
                         "question": q_text,
                         "label": item["label"],
@@ -531,6 +543,8 @@ def build_decision_brief(record: dict, *, topic_label: str = "", topic_title: st
                         "question_id": qid,
                         "question_index": idx,
                         "source": f"{lead_role}转交意见 · {q_label_short}",
+                        "source_badge": f"{lead_role}转交意见",
+                        "question_header": q_label_short,
                         "source_kind": "lead",
                         "question": q_text,
                         "label": item["label"],
@@ -722,8 +736,10 @@ def render_decision_page(brief: dict) -> str:
     if recs:
         for rec in recs:
             is_conflict_lead = rec.get("source_kind") == "lead" and bool(rec.get("conflicts_with"))
-            pill_cls = "pill pill-info" if is_conflict_lead else "pill pill-brand"
-            src_pill = f'<span class="{pill_cls}">{esc(rec["source"])}</span>' if rec.get("source") else ""
+            pill_cls = "pill pill-info rec-src" if is_conflict_lead else "pill pill-brand rec-src"
+            badge_text = rec.get("source_badge") or rec.get("source") or ""
+            src_pill = f'<span class="{pill_cls}">{esc(badge_text)}</span>' if badge_text else ""
+            q_head_span = f'<span class="rec-q">{esc(rec["question_header"])}</span>' if rec.get("question_header") else ""
             conflict_note = (
                 f'<span class="muted">（与原题默认推荐「{esc(rec["conflicts_with"])}」不同）</span>'
                 if is_conflict_lead else ""
@@ -736,7 +752,7 @@ def render_decision_page(brief: dict) -> str:
             )
             s4_parts.append(
                 '<div class="rec-box">'
-                f'<div class="rec-head">{src_pill}<span>{esc(rec["label"])}</span>{conflict_note}</div>'
+                f'<div class="rec-head">{src_pill}{q_head_span}<span>{esc(rec["label"])}</span>{conflict_note}</div>'
                 f"{reason_html}{cost_html}"
                 "</div>"
             )

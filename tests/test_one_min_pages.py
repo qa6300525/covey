@@ -1402,6 +1402,164 @@ class ReviewFixRegressionTests(unittest.TestCase):
         self.assertEqual(multi_lead["cost"], "小字仍难辨认")
         self.assertNotIn("不保留原色要更新图例", multi_lead["cost"])
 
+    def test_p1_4_r3_shutdown_timeout_persists_uncertain_and_expired_uploading_never_resends(self):
+        with tempfile.TemporaryDirectory(prefix="covey-p1-4-r3-shutdown-", dir="/tmp") as tmp:
+            state = Path(tmp)
+            ctx = SimpleNamespace(state_dir=state, profile="test", topic_id="topic_race")
+
+            with mock.patch.dict(os.environ, {"COVEY_ARTIFACT_UPLOAD": "1"}, clear=False):
+                # A. Shutdown signal set mid-upload + ambiguous timeout -> MUST persist status='uncertain',
+                #    and after 301s a fresh process / mirror scheduling MUST NOT re-upload same digest.
+                token_a = "shut0001aaaa0001"
+                display_a, questions_a, artifacts_a, writes_a, _, _ = self._make_display_env(state)
+                shutdown_a = threading.Event()
+                artifacts_a.runtime.shutdown = shutdown_a
+                questions_a.runtime = SimpleNamespace(shutdown=shutdown_a)
+                qpath_a, rec_a = self._seed_question(state, token_a, display_pending=False)
+                page_a = one_min_pages.ensure_decision_page(ctx, rec_a)
+                digest_a = page_a["digest"]
+
+                def _timeout_during_shutdown(*_args, **_kwargs):
+                    shutdown_a.set()
+                    raise DriveError("云空间接口调用失败（timeout）", ambiguous=True, category="timeout")
+
+                with mock.patch("covey.app.one_min_pages.drive_upload", side_effect=_timeout_during_shutdown) as mock_up_a:
+                    self.assertEqual(one_min_pages.upload_decision_page(ctx, artifacts_a, questions_a, token_a, digest_a), "")
+                    self.assertEqual(mock_up_a.call_count, 1)
+
+                saved_a = json.loads(qpath_a.read_text(encoding="utf-8"))
+                self.assertEqual(saved_a["decision_page"]["status"], "uncertain")
+                self.assertEqual(saved_a["decision_page"]["upload_state"], "uncertain")
+                self.assertFalse(saved_a["decision_page"]["uploading"])
+                self.assertEqual(saved_a["decision_page"]["upload_digest"], digest_a)
+                self.assertEqual(len(writes_a), 0)  # no card HTTP while shutting down
+
+                # Fresh process 301s later: schedule & direct upload both refuse to resend (total uploads == 1).
+                display_fresh, questions_fresh, artifacts_fresh, writes_fresh, _, _ = self._make_display_env(state)
+                t_future = float(saved_a["decision_page"].get("upload_started_at") or 1000.0) + one_min_pages.UPLOAD_CLAIM_TTL + 1.0
+                with mock.patch("covey.app.one_min_pages.time.time", return_value=t_future):
+                    with mock.patch("covey.app.one_min_pages.drive_upload") as mock_up_a2:
+                        self.assertFalse(one_min_pages.schedule_decision_page_upload(ctx, artifacts_fresh, questions_fresh, rec_a))
+                        self.assertEqual(one_min_pages.upload_decision_page(ctx, artifacts_fresh, questions_fresh, token_a, digest_a), "")
+                        mock_up_a2.assert_not_called()
+                self.assertEqual(len(writes_fresh), 1)
+                self.assertIn("上传结果待确认", json.loads(writes_fresh[0]["body"]["element"])["content"])
+
+                # B. Hard crash leaving status='uploading' on disk -> past 300s TTL, schedule_decision_page_upload
+                #    transitions it to 'uncertain' instead of re-uploading.
+                token_b = "crsh0002bbbb0002"
+                _, questions_b, artifacts_b, writes_b, _, _ = self._make_display_env(state)
+                qpath_b, rec_b = self._seed_question(state, token_b, display_pending=False)
+                page_b = one_min_pages.ensure_decision_page(ctx, rec_b)
+                disk_b = json.loads(qpath_b.read_text(encoding="utf-8"))
+                disk_b["decision_page"].update({
+                    "uploading": True,
+                    "status": "uploading",
+                    "upload_state": "uploading",
+                    "upload_digest": page_b["digest"],
+                    "upload_started_at": 1000.0,
+                })
+                write_private_text(qpath_b, json.dumps(disk_b, ensure_ascii=False))
+                with mock.patch("covey.app.one_min_pages.time.time", return_value=1000.0 + one_min_pages.UPLOAD_CLAIM_TTL + 1.0):
+                    with mock.patch("covey.app.one_min_pages.drive_upload") as mock_up_b:
+                        self.assertFalse(one_min_pages.schedule_decision_page_upload(ctx, artifacts_b, questions_b, rec_b))
+                        mock_up_b.assert_not_called()
+                after_b = json.loads(qpath_b.read_text(encoding="utf-8"))
+                self.assertEqual(after_b["decision_page"]["status"], "uncertain")
+                self.assertFalse(after_b["decision_page"]["uploading"])
+                self.assertEqual(len(writes_b), 1)
+                self.assertIn("上传结果待确认", json.loads(writes_b[0]["body"]["element"])["content"])
+
+                # C. Hard crash leaving status='uploading' on disk -> direct upload_decision_page past 300s TTL
+                #    also transitions to 'uncertain' without calling drive_upload.
+                token_c = "crsh0003cccc0003"
+                _, questions_c, artifacts_c, writes_c, _, _ = self._make_display_env(state)
+                qpath_c, rec_c = self._seed_question(state, token_c, display_pending=False)
+                page_c = one_min_pages.ensure_decision_page(ctx, rec_c)
+                disk_c = json.loads(qpath_c.read_text(encoding="utf-8"))
+                disk_c["decision_page"].update({
+                    "uploading": True,
+                    "status": "uploading",
+                    "upload_state": "uploading",
+                    "upload_digest": page_c["digest"],
+                    "upload_started_at": 2000.0,
+                })
+                write_private_text(qpath_c, json.dumps(disk_c, ensure_ascii=False))
+                with mock.patch("covey.app.one_min_pages.time.time", return_value=2000.0 + one_min_pages.UPLOAD_CLAIM_TTL + 1.0):
+                    with mock.patch("covey.app.one_min_pages.drive_upload") as mock_up_c:
+                        self.assertEqual(one_min_pages.upload_decision_page(ctx, artifacts_c, questions_c, token_c, page_c["digest"]), "")
+                        mock_up_c.assert_not_called()
+                after_c = json.loads(qpath_c.read_text(encoding="utf-8"))
+                self.assertEqual(after_c["decision_page"]["status"], "uncertain")
+                self.assertFalse(after_c["decision_page"]["uploading"])
+                self.assertEqual(len(writes_c), 1)
+
+                # D. Definite server rejection ('failed') remains retryable and succeeds on retry.
+                token_d = "fail0004dddd0004"
+                _, questions_d, artifacts_d, writes_d, _, _ = self._make_display_env(state)
+                qpath_d, rec_d = self._seed_question(state, token_d, display_pending=False)
+                page_d = one_min_pages.ensure_decision_page(ctx, rec_d)
+                with mock.patch(
+                    "covey.app.one_min_pages.drive_upload",
+                    side_effect=DriveError("文件夹已满", code=1062507, ambiguous=False, category="api_error"),
+                ):
+                    self.assertEqual(one_min_pages.upload_decision_page(ctx, artifacts_d, questions_d, token_d, page_d["digest"]), "")
+                self.assertEqual(json.loads(qpath_d.read_text(encoding="utf-8"))["decision_page"]["status"], "failed")
+                with mock.patch(
+                    "covey.app.one_min_pages.drive_upload",
+                    return_value={"file_token": "ft_retry", "url": "https://tenant.feishu.cn/file/boxcn_retry_ok"},
+                ) as mock_up_d2:
+                    self.assertEqual(
+                        one_min_pages.upload_decision_page(ctx, artifacts_d, questions_d, token_d, page_d["digest"]),
+                        "https://tenant.feishu.cn/file/boxcn_retry_ok",
+                    )
+                    self.assertEqual(mock_up_d2.call_count, 1)
+                self.assertEqual(json.loads(qpath_d.read_text(encoding="utf-8"))["decision_page"]["status"], "ready")
+
+    def test_p1_7_r3_decision_page_narrow_viewport_rec_source_splits_header_and_allows_wrap(self):
+        long_header = "炼化专项1期双端发布链路与飞书云空间及网页工作台同步方案"
+        record = {
+            "token": "narrow0011223344",
+            "status": "pending",
+            "origin": "project_ask",
+            "triage": {
+                "state": "escalated",
+                "by": "lead",
+                "why": "涉及双端发布与卡片交互变更，需主人确认",
+                "context": "实测两端复用同一份离线静态页快照零新增线程。",
+                "recommend": "方案 A：复用现有异步上传链路（推荐）",
+                "if_not": "另起服务会触发反熵增门禁拦截",
+            },
+            "questions": [
+                {
+                    "id": "q_long",
+                    "header": long_header,
+                    "question": "静态页发布方案选哪一条？",
+                    "cost": "选 B 需维护额外常驻端口",
+                    "options": [
+                        {"label": "方案 A：复用现有异步上传链路（推荐）", "description": "零新增常驻线程"},
+                        {"label": "方案 B：新增本地 HTTP 静态服务", "description": "需额外常驻进程"},
+                    ],
+                }
+            ],
+        }
+        brief = one_min_page.build_decision_brief(
+            record,
+            source_topics=({"label": "T601", "title": "炼化专项1期线B两用1分钟静态页与云空间异步链路联调"},),
+        )
+        self.assertEqual(len(brief["recommendations"]), 1)
+        rec = brief["recommendations"][0]
+        self.assertEqual(rec["source_badge"], "负责人一致推荐")
+        self.assertEqual(rec["question_header"], long_header)
+
+        html_out = one_min_page.render_decision_page(brief)
+        # .pill allows safe wrapping & shrinking on 320/360px narrow viewports.
+        self.assertIn("max-width: 100%; white-space: normal; overflow-wrap: anywhere; word-break: break-word; flex-shrink: 1;", html_out)
+        # Section 4 splits the short source badge pill from the long question header text.
+        self.assertIn('<span class="pill pill-brand rec-src">负责人一致推荐</span>', html_out)
+        self.assertIn(f'<span class="rec-q">{long_header}</span>', html_out)
+        self.assertNotIn(f'<span class="pill pill-brand">{long_header}（负责人一致推荐）</span>', html_out)
+
 
 if __name__ == "__main__":
     unittest.main()
