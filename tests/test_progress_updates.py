@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 from pathlib import Path
 import sys
+import tempfile
 import threading
 from types import SimpleNamespace
 import json
@@ -24,7 +25,10 @@ class PublicProgressUpdatesTest(unittest.TestCase):
     def setUp(self):
         self.app = build_claude_app()
         self.app.cards.queue_trace = mock.Mock()
-        self.ctx = SimpleNamespace(topic_id="topic", state_dir=Path("unused-test-state"))
+        # Independent turns reuse synthetic child IDs. Keep their persisted terminal facts isolated.
+        state = tempfile.TemporaryDirectory()
+        self.addCleanup(state.cleanup)
+        self.ctx = SimpleNamespace(topic_id="topic", state_dir=Path(state.name))
         self.job = make_job(progress=SimpleNamespace(card_id="card_test"))
 
     def emit(self, kind, data):

@@ -57,7 +57,7 @@ import threading
 import time
 import traceback
 
-from covey.backends.agy import accounts, trajectory
+from covey.backends.agy import accounts, child_evidence, trajectory
 from covey.backends.agy.custom_agents import BUILTIN_SUBAGENTS, custom_subagent
 from covey.backends.agy.home import (STORES, PrivateHome, attachments_out_of_reach, home_config, store,
                                      write_consult_hooks, write_scratch_rules)
@@ -356,9 +356,6 @@ def tool_summary(home, conversation, index, parameters):
     return None
 
 
-SENDER_UUID_RE = re.compile(r"sender=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})", re.I)
-
-
 def _scan_json_objects(payload: bytes, *, max_bytes: int = SUMMARY_BYTES, max_tries: int = SUMMARY_TRIES) -> list[dict]:
     if not isinstance(payload, (bytes, bytearray)):
         return []
@@ -420,22 +417,23 @@ def subagent_message_info(home, conversation, index) -> dict | None:
     if not row or not isinstance(row[0], (bytes, bytearray)):
         return None
     payload = row[0]
-    text = bytes(payload[:SUMMARY_BYTES]).decode("utf-8", "replace")
-    m = SENDER_UUID_RE.search(text)
-    if not m:
+    sender, content = child_evidence.envelope(payload)
+    if not sender:
         return None
-    sender = m.group(1)
+    command = child_evidence.COMMAND.match(content)
+    if command:
+        return {"command_id": command[1]}
     message = ""
+    status = ""
     for obj in _scan_json_objects(payload):
         msg = obj.get("Message") or obj.get("message")
         if isinstance(msg, str) and msg.strip():
             message = msg.strip()
+            status = str(obj.get("Status") or obj.get("status") or "").lower()
             break
     if not message:
-        marker = text.find("content=")
-        if marker >= 0:
-            message = text[marker + len("content="):].split("\x00", 1)[0].strip()
-    return {"conversation_id": sender, "message": message}
+        message = content
+    return {"conversation_id": sender, "message": message, "status": status}
 
 
 SERVERS_OPEN, SERVERS_CLOSE = b"<mcp_servers>", b"</mcp_servers>"
@@ -881,8 +879,10 @@ class AntigravityEventAdapter:
         self.top = None  # Highest root step_index printed by the running agy process; None until the first step_update.
         self.early = set()  # Step keys whose progress note NoteWatch already published before stream-json caught up.
         self.subagents = {}  # confirmed subagent conversation_id -> agent_state dict
-        self.pending_subagent_steps = {}  # unconfirmed conversation_id -> [(step, now)] until invoke/system_message confirms it
-        self.subagent_texts = {}  # subagent conversation_id -> {step_key: accumulated text}
+        self.pending_subagent_steps = {}  # Unverified steps and messages, bounded per process.
+        self.child_indices = {}
+        self.root_ids = set()
+        self.command_receipts = set()
         self.subagent_counted = set()  # (conversation, segment, step) terminal events may repeat.
         self.subagent_usage = {}  # subagent conversation_id -> {"input_tokens", "output_tokens", "cache_read_tokens"}
 
@@ -917,58 +917,118 @@ class AntigravityEventAdapter:
         except OSError:
             return str(candidate)
 
-    def _upsert_subagent(self, sub_id, now, *, name="", role="", description="", status="running", summary="", ended_at=None):
+    def directory(self):
+        return Path(self.home) / CONVERSATIONS if self.home else None
+
+    def root(self, sid):
+        return not sid or sid.lower() == str(self.conversation or "").lower() or sid.lower() in self.root_ids
+
+    def defer_child(self, sid, kind, data, now):
+        # Cap the whole backlog as well as each sender. Never replay across process segments.
+        for key, queue in list(self.pending_subagent_steps.items()):
+            if now - queue[-1][2] > 60:
+                del self.pending_subagent_steps[key]
+        if len(self.pending_subagent_steps) >= 32 and sid not in self.pending_subagent_steps:
+            return
+        queue = self.pending_subagent_steps.setdefault(sid, [])
+        if len(queue) >= 32:
+            if kind != "message":
+                return
+            queue.pop(0)
+        queue.append((kind, data, now))
+
+    def _upsert_subagent(self, sub_id, now, *, name="", role="", description="", status="running",
+                         summary="", ended_at=None, reason="", returned=False, parent=""):
         sub_id = str(sub_id or "").strip()
-        if not sub_id:
+        if self.root(sub_id):
             return None
         cur = self.subagents.get(sub_id)
-        if cur is None:
-            cur = {"id": sub_id, "name": str(name or role or sub_id[:8])[:80], "started_at": now, "status": status}
-            if role:
-                cur["role"] = str(role)[:80]
-            if description:
-                cur["description"] = str(description).strip()
+        new = cur is None
+        if new:
+            cur = {"id": sub_id, "name": str(name or role or sub_id[:8])[:80], "started_at": now,
+                   "status": "running", "run_epoch": self.segment, "usage_status": "unreported"}
+            if parent:
+                cur["parent_id"] = parent
             if self.model:
                 cur["model"] = self.model
             db_path = self._subagent_db_path(sub_id)
             if db_path:
                 cur["rollout_path"] = db_path
-            if summary:
-                cur["summary"] = str(summary).strip()
-            if ended_at is not None:
-                cur["ended_at"] = ended_at
-            cur["usage_status"] = "unreported"
             self.subagents[sub_id] = cur
+        previous = cur.copy()
+        if name and cur["name"] in ("", "子任务", sub_id, sub_id[:8]):
+            cur["name"] = str(name)[:80]
+        if role:
+            cur.setdefault("role", str(role)[:80])
+        if description and len(str(description).strip()) > len(cur.get("description", "")):
+            cur["description"] = str(description).strip()
+        if returned and not cur.get("returned_at"):
+            cur["returned_at"] = now
+            cur["summary"] = str(summary).strip()
+        elif summary and not cur.get("returned_at") and len(summary) > len(cur.get("summary", "")):
+            cur["summary"] = str(summary).strip()
+        if cur["status"] == "running" and status != "running":
+            cur.update(status=status, ended_at=ended_at or now, end_reason=reason or status)
+        if new or previous != cur:
+            # A synthetic interruption is not a child heartbeat.
+            if status != "interrupted" or returned or new:
+                cur["last_activity_at"] = max(now, cur.get("last_activity_at", 0))
+            if self.control and new and cur["status"] == "running":
+                self.control.child_started(sub_id)
             self.emit("agent_state", cur.copy())
-            pending = self.pending_subagent_steps.pop(sub_id, None) or []
-            for p_step, p_now in pending:
-                self._apply_subagent_step(sub_id, p_step, p_now)
+            if self.control and cur["status"] != "running":
+                self.control.child_ended(sub_id)
+        if new:
+            for kind, data, at in self.pending_subagent_steps.pop(sub_id, []):
+                if now - at <= 60:
+                    if kind == "step":
+                        self._apply_subagent_step(sub_id, data, at)
+                    else:
+                        self.child_message(data, at)
             if sub_id not in self.subagent_usage:
                 self._emit_subagent_usage()
-            return cur
-        changed = False
-        if name and cur.get("name") in ("", "子任务", sub_id, sub_id[:8]):
-            cur["name"] = str(name)[:80]
-            changed = True
-        if role and not cur.get("role"):
-            cur["role"] = str(role)[:80]
-            changed = True
-        if description and len(str(description).strip()) > len(str(cur.get("description") or "")):
-            cur["description"] = str(description).strip()
-            changed = True
-        if summary and len(str(summary).strip()) > len(str(cur.get("summary") or "")):
-            cur["summary"] = str(summary).strip()
-            changed = True
-        if status and status != cur.get("status"):
-            if not (cur.get("status") in {"completed", "errored", "interrupted"} and status == "running"):
-                cur["status"] = status
-                changed = True
-        if ended_at is not None and not cur.get("ended_at"):
-            cur["ended_at"] = ended_at
-            changed = True
-        if changed:
-            self.emit("agent_state", cur.copy())
         return cur
+
+    def child_message(self, info, now):
+        sid = str(info.get("conversation_id") or "").lower()
+        if self.root(sid):
+            return
+        message = info.get("message") or ""
+        if not message or child_evidence.COMMAND.match(message):
+            return
+        if sid not in self.subagents:
+            parents = self.root_ids | ({self.conversation} if self.conversation else set())
+            if not child_evidence.linked(self.directory(), sid, parents):
+                self.defer_child(sid, "message", info, now)
+                return
+            self._upsert_subagent(sid, now)
+        if info.get("status") in ("running", "progress", "pending"):
+            return
+        if info.get("status") in ("failed", "error", "cancelled", "stopped"):
+            reason = child_evidence.failure(message.encode())
+            self._upsert_subagent(sid, now, status="errored", reason=reason)
+            return
+        self._upsert_subagent(sid, now, status="completed", summary=message, reason="child_reply", returned=True)
+
+    def reconcile_children(self, now):
+        pending = {sid: self.child_indices.get(sid, 0) for sid, item in self.subagents.items()
+                   if item["status"] == "running"}
+        if not pending:
+            return
+        found = child_evidence.reconcile(self.directory(), self.conversation, pending, min(pending.values()))
+        for sid, (reason, index) in found.items():
+            if reason == "message":
+                info = subagent_message_info(self.home, self.conversation, index)
+                if info and info.get("conversation_id") == sid:
+                    self.child_message(info, now)
+            else:
+                self._upsert_subagent(sid, now, status="errored", reason=reason)
+
+    def settle_children(self, now, reason):
+        self.reconcile_children(now)
+        for sid, item in list(self.subagents.items()):
+            if item["status"] == "running":
+                self._upsert_subagent(sid, now, status="interrupted", reason=reason)
 
     def _emit_subagent_usage(self):
         agents = {}
@@ -985,29 +1045,42 @@ class AntigravityEventAdapter:
         if self.subagents:
             self.emit("subtask_usage", {"agents": agents, "unreported": len(self.subagents) - len(agents), "pending": 0})
 
-    def _record_invoke_subagent(self, step, parameters, info, index, now):
+    def _record_invoke_subagent(self, step, parameters, info, index, now, parent=""):
         sub_info = step.get("subagent_info") if isinstance(step.get("subagent_info"), dict) else {}
         listed = sub_info.get("subagents") if isinstance(sub_info.get("subagents"), list) else []
-        first = listed[0] if listed and isinstance(listed[0], dict) else {}
-        db_info = subagent_invoke_info(self.home, self.conversation, index) if self.home else None
+        db_info = subagent_invoke_info(self.home, parent or self.conversation, index) if self.home else None
         db_info = db_info or {}
-        sub_id = str(db_info.get("conversation_id") or first.get("conversation_id") or first.get("id") or "").strip()
-        if not sub_id:
-            return
-        name = str(first.get("role") or db_info.get("role") or parameters.get("Role") or first.get("type_name")
-                   or db_info.get("type_name") or parameters.get("TypeName") or "").strip()
-        role = str(first.get("type_name") or db_info.get("type_name") or parameters.get("TypeName") or "").strip()
-        desc = str(db_info.get("prompt") or parameters.get("Prompt") or "").strip()
-        state = step.get("state")
-        failed = ended(state) and (state != "DONE" or bool(info.get("error")))
-        if failed:
-            self._upsert_subagent(sub_id, now, name=name, role=role, description=desc, status="errored",
-                                  summary=str(info.get("error") or ""), ended_at=now)
-        else:
-            self._upsert_subagent(sub_id, now, name=name, role=role, description=desc, status="running")
+        for n, entry in enumerate(listed or [{}]):
+            if not isinstance(entry, dict):
+                continue
+            native_id = db_info.get("conversation_id") if n == 0 else ""
+            sid = str(native_id or entry.get("conversation_id") or entry.get("id") or "").strip().lower()
+            if self.root(sid) or sid == parent:
+                continue
+            name = str(entry.get("role") or db_info.get("role") or parameters.get("Role") or "")
+            role = str(entry.get("type_name") or db_info.get("type_name") or parameters.get("TypeName") or "")
+            desc = str(db_info.get("prompt") or parameters.get("Prompt") or "")
+            state = step.get("state")
+            failed = ended(state) and (state != "DONE" or bool(info.get("error")))
+            if type(index) is int:
+                self.child_indices.setdefault(sid, index if not parent else 0)
+            self._upsert_subagent(sid, now, name=name, role=role, description=desc, parent=parent,
+                                  status="errored" if failed else "running", reason="dispatch_failed" if failed else "")
 
     def _apply_subagent_step(self, sub_id, step, now):
         kind, index = step.get("step_type"), step.get("step_index")
+        item = self.subagents[sub_id]
+        if item["status"] != "running":
+            return
+        item["last_activity_at"] = max(item["last_activity_at"], now)
+        if kind == "subagent" or step.get("tool_name") == "invoke_subagent":
+            info = step.get("tool_info") or {}
+            self._record_invoke_subagent(step, info.get("parameters") or {}, info, index, now, parent=sub_id)
+            return
+        if kind == "error" or (kind == "agent_response" and step.get("state") in ("ERROR", "FAILED")):
+            reason = child_evidence.failure(str(step.get("error") or "").encode())
+            self._upsert_subagent(sub_id, now, status="errored", reason=reason)
+            return
         skey = f"sub-{sub_id[:8]}-{self.segment}-{index}"
         if kind == "tool":
             info = step.get("tool_info") if isinstance(step.get("tool_info"), dict) else {}
@@ -1020,10 +1093,6 @@ class AntigravityEventAdapter:
             if ended(state):
                 self.steps.finish(skey, state == "DONE" and not info.get("error"), now)
         elif kind == "agent_response":
-            delta = step.get("text_delta")
-            if isinstance(delta, str) and delta:
-                bucket = self.subagent_texts.setdefault(sub_id, {})
-                bucket[skey] = bucket.get(skey, "") + delta
             if step.get("state") == "DONE":
                 counts = usage_counts(step.get("usage"))
                 if counts is None:
@@ -1050,16 +1119,14 @@ class AntigravityEventAdapter:
 
     def accept_subagent(self, step, now):
         """Handle a subagent's own step_update (conversation_id != root).
-        Only subagents confirmed by invoke_subagent or system_message are published; earlier steps are buffered."""
+        Only confirmed children publish activity."""
         if not isinstance(step, dict):
             return
-        sub_id = str(step.get("conversation_id") or "").strip()
-        if not sub_id:
+        sub_id = str(step.get("conversation_id") or "").strip().lower()
+        if self.root(sub_id):
             return
         if sub_id not in self.subagents:
-            buf = self.pending_subagent_steps.setdefault(sub_id, [])
-            if len(buf) < 200:
-                buf.append((step, now))
+            self.defer_child(sub_id, "step", step, now)
             return
         self._apply_subagent_step(sub_id, step, now)
 
@@ -1069,13 +1136,10 @@ class AntigravityEventAdapter:
             if not self.counted and self.fresh:  # No model request said its usage: the turn's total, untimed.
                 turns = res.get("num_turns")
                 self.add_usage(res.get("usage"), single_request=turns in (None, 1))
-            ok = res.get("status") == "SUCCESS"
-            for sid, info in list(self.subagents.items()):
-                if info.get("status") == "running":
-                    texts = self.subagent_texts.get(sid) or {}
-                    last_txt = "".join(texts.values()).strip() if texts else ""
-                    self._upsert_subagent(sid, now, status="completed" if ok else "errored",
-                                          summary=last_txt, ended_at=now)
+            reason = self.control.settling() if self.control else "parent_finished"
+            if reason == "parent_finished" and res.get("status") != "SUCCESS":
+                reason = "parent_failed"
+            self.settle_children(now, reason)
             return
         step = row.get("step_update")
         if row.get("event") != "step_update" or not isinstance(step, dict):
@@ -1102,9 +1166,16 @@ class AntigravityEventAdapter:
             self.notes.to_notes(now)  # A subagent came back: what the model wrote before it is a progress note.
             if ended(step.get("state")):
                 msg_info = subagent_message_info(self.home, self.conversation, index) if self.home else None
-                if msg_info and msg_info.get("conversation_id"):
-                    self._upsert_subagent(msg_info["conversation_id"], now, status="completed",
-                                          summary=msg_info.get("message") or "", ended_at=now)
+                if msg_info and msg_info.get("command_id"):
+                    # Native output stays in the command transcript. Never publish its body as an agent answer.
+                    command = msg_info["command_id"]
+                    if command not in self.command_receipts:
+                        self.command_receipts.add(command)
+                        self.emit("tool", {"id": "background-" + command, "name": "background",
+                                           "detail": "后台命令已返回 " + command, "status": "done",
+                                           "started_at": now, "ended_at": now})
+                elif msg_info:
+                    self.child_message(msg_info, now)
         elif kind == "checkpoint":
             if key not in self.steps:
                 self.notes.to_notes(now)
@@ -1172,6 +1243,7 @@ class AntigravityEventAdapter:
         for key in self.steps.running():
             self.steps.finish(key, False, now)
         self.open.clear()
+        self.pending_subagent_steps.clear()
         self.notes.to_notes(now)
         self.segment += 1
         self.top = None
@@ -2198,6 +2270,8 @@ class StreamRows:
                 return
             self.sid = value
             self.adapter.conversation = value
+            self.adapter.root_ids.update(child_evidence.aliases(self.adapter.directory(), value))
+            self.adapter.root_ids.add(value.lower())
             if not self.resumed:  # A process after a supplement goes on with the conversation already reported.
                 try:
                     self.request.observers.session(value)
@@ -2225,7 +2299,8 @@ class StreamRows:
             if step.get("conversation_id") not in (None, self.sid):
                 # A subagent's steps carry their own conversation; never the root's answer.
                 try:
-                    self.adapter.accept_subagent(step, time.time())
+                    with self.adapter.lock:
+                        self.adapter.accept_subagent(step, time.time())
                 except Exception:
                     pass
                 return
@@ -2587,6 +2662,16 @@ STALL_SAID = "Antigravity 的模型请求连续 {n} 次{quiet}没有回应"
 STALL_SAID_ONCE = "Antigravity 的模型请求{quiet}没有回应"
 
 
+def child_grace_seconds():
+    if cenv.get("COVEY_AGY_STEER_WAIT", "").strip() != "1":
+        return 0
+    try:
+        seconds = int(cenv.get("COVEY_AGY_STEER_WAIT_SECONDS", "30"))
+    except ValueError:
+        return 30
+    return seconds if 1 <= seconds <= 300 else 30
+
+
 def stall_seconds() -> float:
     """COVEY_AGY_STALL_MINUTES (STALL_MINUTES when unset or not a whole number of 0 to 1440) in seconds; 0: no
     StallWatch."""
@@ -2657,6 +2742,12 @@ class AgyControl:
         self.ready = False
         self.closing = False
         self.pending = []  # (text, event id), until a process takes them
+        self.child_grace = 0 if device else child_grace_seconds()
+        self.children = set()
+        self.timer = None
+        self.child_deadline = None
+        self.draining = False
+        self.adapter = None
         self.reaper = None  # The thread that stops what a stopped process left running, once it has exited.
         self.stopping = False
         self.steps = {}  # The running process's tool and subagent steps still running: step key -> its command ("" none).
@@ -2664,13 +2755,73 @@ class AgyControl:
         self.note = ""  # What stop_command tells the model of why its command ended, ahead of the supplements.
         self.stalled = False  # StallWatch stopped the running process: its model request hung (``take_stall``).
 
+    def child_started(self, sid):
+        with self.lock:
+            self.children.add(sid)
+            # A supplement may already be held for the invoke step, before the
+            # CLI publishes the child ID. Use the original deadline, even then.
+            if self.child_deadline is not None:
+                self.arm(max(0, self.child_deadline - time.monotonic()))
+
+    def arm(self, seconds):
+        if self.timer or self.stopping or self.draining or self.closing or not self.children:
+            return
+        timer = threading.Timer(seconds, lambda: self.expire(timer))
+        timer.daemon = True
+        self.timer = timer
+        timer.start()
+
+    def child_ended(self, sid):
+        with self.lock:
+            self.children.discard(sid)
+            if self.timer and not self.children:
+                self.disarm()
+                if self.pending and not self.steps and not self.closing and not self.draining:
+                    self.interrupt(cut=False)
+
+    def disarm(self):
+        # Caller holds self.lock. A callback already running must also match by identity.
+        if self.timer is not None:
+            self.timer.cancel()
+            self.timer = None
+
+    def expire(self, timer):
+        # Same lock order as the stream reader. No control/record lock during SQLite reads or emits.
+        adapter = self.adapter
+        with adapter.lock if adapter else contextlib.nullcontext():
+            with self.lock:
+                if self.timer is not timer:
+                    return
+            try:
+                if adapter:
+                    adapter.reconcile_children(time.time())
+            finally:
+                with self.lock:
+                    if self.timer is timer:
+                        self.disarm()
+                        if self.pending and not self.steps and not self.closing and not self.draining:
+                            self.interrupt(cut=True)
+
+    def settling(self):
+        with self.lock:
+            self.draining = True
+            self.disarm()
+            if self.closing:
+                return "turn_stopped"
+            if self.stalled:
+                return "stall"
+            return "steer_cut" if self.pending else "parent_finished"
+
     def steer(self, text, event_id):
         if self.device:
             raise SteerRefused("设备上的 Antigravity 不能在执行中补充，请发送下一轮要求")
         with self.lock:
             refuse_steer(text, closing=self.closing, ready=self.ready or self.stopping, label="Antigravity")
             self.pending.append((steer_text(text), event_id))
-            if self.stopping or self.steps:
+            if self.child_grace and len(self.pending) == 1:
+                self.child_deadline = time.monotonic() + self.child_grace
+                self.arm(self.child_grace)
+            if self.stopping or self.steps or self.timer or (self.child_grace and self.draining):
                 # Already stopping for an earlier one: both go on together. A step runs: its end (step_done) stops the
                 # process, so a command such as the whole test run is not cut off by a supplement.
                 return
@@ -2682,6 +2833,7 @@ class AgyControl:
         process = self.process
         if self.stopping or process is None or process.poll() is not None:
             return False
+        self.disarm()
         self.stopping = True
         self.cut = self.cut or cut
         left = descendants(process.pid)
@@ -2702,7 +2854,7 @@ class AgyControl:
         """A step ended. The last one running with a supplement held stops the process, once (``stopping``)."""
         with self.lock:
             self.steps.pop(key, None)
-            if self.steps or not self.pending or self.closing:
+            if self.steps or not self.pending or self.closing or self.timer or (self.child_grace and self.draining):
                 return
             self.interrupt(cut=False)
 
@@ -2750,6 +2902,8 @@ class AgyControl:
     def take(self):
         """The held supplements as the next process's message and their event ids; ('', []) when none."""
         with self.lock:
+            self.disarm()
+            self.draining = True
             reaper, self.reaper = self.reaper, None
         if reaper is not None:
             reaper.join()
@@ -2758,16 +2912,25 @@ class AgyControl:
             cut, note, self.cut, self.note = self.cut, self.note, False, ""
             self.stopping, self.ready = False, False
             self.steps.clear()
+            self.children.clear()
+            self.child_deadline = None
         if not pending:
             return "", []
         words = "\n\n".join(text for text, _ in pending)
+        if self.child_grace and self.adapter:
+            missing = [sid for sid, item in self.adapter.subagents.items()
+                       if item.get("end_reason") == "steer_cut" and not item.get("returned_at")
+                       and item.get("run_epoch") == self.adapter.segment]
+            if missing:
+                words = ("切换前未收到回传的子 Agent（已中断）：" + "、".join(missing)
+                         + "。先核对已有结果和副作用，不要自动重派。\n\n" + words)
         return (RESUMED if cut else BETWEEN_RESUMED) + (note + "\n\n" if note else "") + words, [event_id for _, event_id in pending]
 
     def stall(self, process):
         """StallWatch found ``process``'s request hung: stop it as for a supplement between two steps, once. False when
         it is not the running one (a watch late after its process ended), stopping already, ending or gone."""
         with self.lock:
-            if (process is None or process is not self.process or self.closing or self.stopping
+            if (process is None or process is not self.process or self.closing or self.stopping or self.timer
                     or not self.interrupt(cut=False)):
                 return False
             self.stalled = True
@@ -2782,6 +2945,7 @@ class AgyControl:
     def started(self, process):
         with self.lock:
             self.process, self.ready = process, False
+            self.draining = False
 
     def answer(self, request_id, answers):
         raise SteerRefused("Antigravity 没有原生问题")
@@ -2795,6 +2959,7 @@ class AgyControl:
     def close(self):
         with self.lock:
             self.closing, self.ready = True, False
+            self.disarm()
             process = self.process
         if process is not None and process.poll() is None:
             stop_group(process, STOP_SECONDS)
@@ -3105,6 +3270,7 @@ def run_stream(request, argv, stdin, env, switch=None, *, listed_model="", liste
     adapter = AntigravityEventAdapter(lambda kind, data: request.emit(kind, data, None), model=ctx.model)
     control = AgyControl(lambda kind, data: request.emit(kind, data, control), device=bool(device_of(ctx)))
     adapter.control = control
+    control.adapter = adapter
     cancel_event = request.inputs.cancel_event
     deadline = time.monotonic() + ctx.timeout if ctx.timeout > 0 else None
     rows = StreamRows(request, adapter, expected_session, control)
@@ -3153,6 +3319,12 @@ def run_stream(request, argv, stdin, env, switch=None, *, listed_model="", liste
                 notes.stop()
             if any(k in ("tool", "subagent") for k in rows.kinds.values()) or rows.has_side_effects():
                 saw_tool_steps = True
+            # A killed CLI may close without a result row. Commit the interrupted children
+            # before building the next process input, including when a supplement cut the stream.
+            with adapter.lock:
+                reason = control.settling()
+                if not cancel_event.is_set() and not control.closing:
+                    adapter.settle_children(time.time(), reason)
             message, event_ids = control.take()
             stalled = control.take_stall()
             if cancel_event.is_set() or rows.invalid or control.closing:
@@ -3393,6 +3565,7 @@ def run_stream(request, argv, stdin, env, switch=None, *, listed_model="", liste
         code = "storage_failed" if state.storage_failed else "protocol_error"
     finally:
         with control.lock:
+            control.disarm()
             control.closing, control.ready = True, False
         # Only an exceptional exit leaves the process unreaped; signal its private group.
         process = rows.process

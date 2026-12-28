@@ -1027,7 +1027,7 @@ def apply_event(
 ) -> tuple[dict[str, Any] | None, bool]:
     """Validate and persist a subagent ``agent_state`` event; returns ``(record, accepted)``."""
     tid = str(agent_id or "").strip()
-    if not tid or not topic_id:
+    if not tid or not topic_id or tid.lower() == str(parent_thread_id or "").lower():
         return None, False
     path = _subagents_dir(state_dir) / f"{_safe_id(tid)}.json"
     now_exact = float(time.time())
@@ -1142,6 +1142,15 @@ def apply_event(
             "reported_to_parent_at": int(cur.get("reported_to_parent_at") or 0),
             "source": cur.get("source") or "event",
         }
+        if data.get("last_activity_at"):
+            rec["last_activity_at"] = max(int(data["last_activity_at"]), 0 if reopened else int(cur.get("last_activity_at") or 0))
+        if mapped in TERMINAL_STATUSES:
+            for field in ("end_reason", "returned_at", "settled_at_exact"):
+                value = (None if reopened else cur.get(field)) or data.get(field)
+                if value:
+                    rec[field] = value
+            if data.get("returned_at") and (reopened or not cur.get("returned_at")):
+                rec["reported_to_parent_at"] = 0
         if data.get("usage_status") == "unreported" and not (cur.get("tokens") or {}).get("total"):
             rec["tokens"] = {"unreported": True}
         if inc_turn_id:
@@ -1379,10 +1388,10 @@ def _capture_rollout_settle_snapshots(candidates: list[dict[str, Any]]) -> dict[
         if not tid or tid in snapshots:
             continue
         rpath = str(rec.get("rollout_path") or "").strip()
+        harness = str(rec.get("harness") or "").lower()
+        if harness and harness != "codex" and rec.get("source") != "rollout":
+            continue
         if not rpath:
-            harness = str(rec.get("harness") or "").lower()
-            if harness and harness != "codex" and rec.get("source") != "rollout":
-                continue
             if by_id is None:
                 try:
                     _, by_id = _scan_codex_subagents()
@@ -1553,10 +1562,11 @@ def finish_turn_subagents(
     agent_ids: list[str] | tuple[str, ...] | set[str],
     stopped: bool = False,
     end_reason: str = "",
-) -> None:
-    """Close still-active non-invited subagents of a turn when the turn ends or is stopped."""
+) -> dict[str, dict]:
+    """Close active children, returning the same settlement to the execution trace."""
+    settled = {}
     if not topic_id or not agent_ids:
-        return
+        return settled
     now_exact = float(time.time())
     now = int(now_exact)
     target_status = "interrupted" if stopped else "completed"
@@ -1616,11 +1626,14 @@ def finish_turn_subagents(
                 rec["file_size"] = _sync_event_turns_locked(state_dir, rec)
             try:
                 _write_json_atomic(path, rec)
+                settled[tid] = {k: rec[k] for k in ("status", "end_reason", "ended_at", "last_activity_at", "run_epoch")
+                                if k in rec}
                 touched = True
             except OSError:
                 pass
     if touched:
         invalidate_topic_cache(state_dir, topic_id)
+    return settled
 
 
 def _merge_rollout_record(
@@ -1867,6 +1880,10 @@ def _merge_rollout_record(
         eff_min_runs = max(min_runs, cur_runs, 1) if (eff_epoch > cur_epoch) else min_runs
         if eff_min_runs and (preserve_cur_view or eff_epoch > 0):
             rec["rollout_min_runs"] = eff_min_runs
+        if eff_epoch == cur_epoch and eff_status == cur_status and eff_status in TERMINAL_STATUSES:
+            for field in ("end_reason", "returned_at", "settled_at_exact"):
+                if cur.get(field):
+                    rec[field] = cur[field]
         if keep_cur and cur.get("end_reason"):
             rec["end_reason"] = str(cur["end_reason"])
             rec["settled_rollout_turn_ids"] = list(known)
@@ -1960,7 +1977,7 @@ def _load_persisted_meta(
                 files[name] = prev
                 continue
             rec = _read_json(Path(entry.path))
-            if not rec or not rec.get("thread_id"):
+            if not rec or not rec.get("thread_id") or self_reference(rec):
                 continue
             files[name] = (
                 st.st_ino,
@@ -1987,6 +2004,13 @@ def _load_persisted_meta(
         return files, by_topic, active
 
 
+def self_reference(rec):
+    """A root reported as its own child by older runtimes must not enter any topic index."""
+    sid = str(rec.get("thread_id") or "").lower()
+    return bool(sid and sid in (str(rec.get("parent_thread_id") or "").lower(),
+                                str(rec.get("parent_agent_id") or "").lower()))
+
+
 def list_persisted(state_dir: Path | str, topic_id: str | None = None) -> list[dict[str, Any]]:
     files, by_topic, _ = _load_persisted_meta(state_dir)
     sdir = _subagents_dir(state_dir)
@@ -1997,7 +2021,7 @@ def list_persisted(state_dir: Path | str, topic_id: str | None = None) -> list[d
     out: list[dict[str, Any]] = []
     for name in names:
         rec = _read_persisted_record(sdir / name)
-        if rec:
+        if rec and not self_reference(rec):
             out.append(rec)
     return out
 
@@ -2061,7 +2085,7 @@ def sync_topic_subagents(
         pid, parent_agent = queue.pop(0)
         for meta in by_parent.get(pid, ()):
             tid = meta["thread_id"]
-            if tid in discovered:
+            if tid in discovered or tid == pid or self_reference(meta):
                 continue
             discovered[tid] = (meta, parent_agent)
             if tid not in visited_parents:
@@ -2096,7 +2120,7 @@ def sync_topic_subagents(
             inv_turns = load_invited_turns(state_dir, tid)
             if inv_turns:
                 turns_by_tid[tid] = inv_turns
-            elif rec.get("rollout_path") and Path(str(rec["rollout_path"])).is_file():
+            elif rec.get("harness") in (None, "", "codex") and rec.get("rollout_path") and Path(str(rec["rollout_path"])).is_file():
                 parsed = parse_rollout(rec["rollout_path"])
                 if parsed is not None:
                     turns_by_tid[tid] = parsed.get("turns") or []
@@ -2107,10 +2131,10 @@ def sync_topic_subagents(
     )[:MAX_CARDS_PER_TOPIC]
     cards: list[dict[str, Any]] = []
     for r in ordered:
-        # Data contract v37, an @-model subagent's (app/invited_subagents.py): why a failed one stopped, its time limit.
-        extra: dict[str, Any] = {}
-        if r.get("status") == "failed" and r.get("end_reason"):
-            extra["end_reason"] = str(r["end_reason"])
+        extra = {}
+        for field in ("run_epoch", "end_reason", "returned_at"):
+            if r.get(field) is not None:
+                extra[field] = r[field]
         if int(r.get("time_limit") or 0) > 0:
             extra["time_limit"] = int(r["time_limit"])
         cards.append({
@@ -2217,6 +2241,7 @@ def prompt_block(
                 finished_lines.append(
                     f"- **{c['name']}**（thread_id=`{tid}`，终态：{status_cn.get(st, st)}，"
                     f"结束于：{_fmt_ts(ended_at)}，记录：`{c.get('rollout_path') or '未知'}`）"
+                    + (" 已收到回传" if c.get("returned_at") and st != "completed" else "")
                     + (f"\n  结论：{excerpt}" if excerpt else "")
                     + art
                 )

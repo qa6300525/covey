@@ -236,8 +236,15 @@ class Interaction:
                 sid = str(data.get("id") or "")
                 eff_data = dict(data)
                 harness_name = str(getattr(self.harness, "name", "") or "")
+                if harness_name.lower() in ("agy", "claude", "codex"):
+                    if eff_data.get("explicit_close") or eff_data.get("status") == "shutdown":
+                        eff_data["end_reason"] = "close_agent"
+                    elif eff_data.get("status") in ("completed", "errored", "interrupted", "cancelled"):
+                        eff_data.setdefault("end_reason", "native_" + eff_data["status"])
+                        if eff_data["status"] == "completed" and eff_data.get("ended_at"):
+                            eff_data.setdefault("returned_at", eff_data["ended_at"])
                 epoch_tracked = (
-                    harness_name.lower() == "codex"
+                    harness_name.lower() in ("agy", "claude", "codex")
                     or any(k in eff_data for k in ("run_epoch", "resumed", "turn_id", "explicit_close"))
                 )
                 if not epoch_tracked:
@@ -288,6 +295,9 @@ class Interaction:
                         if raw_epoch is not None:
                             offsets[sid] = rec_epoch - int(raw_epoch)
                         eff_data["run_epoch"] = rec_epoch
+                        for field in ("end_reason", "returned_at", "last_activity_at"):
+                            if field in rec:
+                                eff_data[field] = rec[field]
                 if not trace.accept(kind, eff_data):
                     return True
                 stored = {k: v for k, v in eff_data.items() if k not in {"id", "resumed", "resume_id", "explicit_close", "turn_ids"}}
@@ -335,10 +345,6 @@ class Interaction:
             return
         if kind == "trace_finished":
             trace = job.tool_trace
-            if trace is not None and trace.steps:
-                # Sent as the turn closes, before the worker has its outcome: a stop is already known.
-                trace.finish(stopped=job.cancel_event.is_set())
-                self.cards.queue_trace(ctx, job, True)
             tid = str(getattr(job, "topic_id", "") or getattr(ctx, "topic_id", "") or "")
             harness_name = str(getattr(getattr(self, "harness", None), "name", "") or "").lower()
             stopped_turn = job.cancel_event.is_set()
@@ -346,15 +352,24 @@ class Interaction:
                 try:
                     # Each Codex turn runs in a per-turn app-server that closes on turn end; any subagent still
                     # active at trace_finished will receive no further events and should be settled as interrupted.
-                    core_subagents.finish_turn_subagents(
+                    settled = core_subagents.finish_turn_subagents(
                         ctx.state_dir,
                         topic_id=tid,
                         agent_ids=list(job.agents),
-                        stopped=stopped_turn or harness_name == "codex",
+                        stopped=stopped_turn or harness_name in ("codex", "agy", "claude"),
                         end_reason="turn_stopped" if stopped_turn else "turn_finished",
                     )
+                    if trace is not None and settled:
+                        for node in trace.tree():
+                            for sid in node.agents.keys() & settled.keys():
+                                agent = {**node.agents[sid], **settled[sid]}
+                                node.sync_agents({sid: agent})
+                                job.agents[sid] = agent
                 except (OSError, ValueError):  # observability never interrupts a turn
                     pass
+            if trace is not None and trace.steps:
+                trace.finish(stopped=stopped_turn)
+                self.cards.queue_trace(ctx, job, True)
             if tid:
                 try:
                     is_codex_or_stopped = harness_name == "codex" or stopped_turn

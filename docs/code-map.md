@@ -516,6 +516,7 @@
 | --- | --- |
 | `backends/agy/accounts.py` | Several Google accounts for Antigravity on this machine |
 | `backends/agy/bridge.py` | Antigravity (Google's `agy` CLI): Gemini and the other models of the owner's Google account, headless |
+| `backends/agy/child_evidence.py` | Antigravity 子会话的派发关系、命令回执和终态证据。 |
 | `backends/agy/consult_hook.py` | agy's PreToolUse command for a 协作 ask's turn: only agy's built-in tools that read and search (`READ`) run |
 | `backends/agy/custom_agents.py` | Antigravity's custom agents, which agy bills at four times the quota of its default agent since 1.5.17 … |
 | `backends/agy/handoff.py` | A handoff summary from an Antigravity (`agy`) conversation the topic is leaving or rolling over (🔁 换配置 … |

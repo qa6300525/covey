@@ -1511,5 +1511,298 @@ class UnifiedSubagentsTests(unittest.TestCase):
                 self.assertEqual((saved["status"], saved["run_epoch"], saved.get("active_turn_id")), ("interrupted", 1, None))
 
 
+class ChildLifecycleReplay(unittest.TestCase):
+    """Sanitized event sequences, no live CLI or online topic files."""
+
+    root = "11111111-1111-4111-8111-111111111111"
+    alias = "22222222-2222-4222-8222-222222222222"
+    child = "33333333-3333-4333-8333-333333333333"
+    other = "44444444-4444-4444-8444-444444444444"
+    topic = "replay"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.state = Path(self.tmp.name)
+        self.addCleanup(core_subagents.invalidate_topic_cache, self.state)
+        self.db_dir = self.state / CONVERSATIONS
+        self.db_dir.mkdir(parents=True)
+        self.make_db(self.root)
+        self.bind("agy")
+        self.adapter = AntigravityEventAdapter(self.emit)
+        self.adapter.home = self.state
+        self.adapter.conversation = self.root
+
+    def bind(self, harness):
+        self.inter, self.ctx, self.job = _make_interaction(self.state, harness, self.topic)
+        self.job.session_id = self.root
+
+    def emit(self, kind, data):
+        return self.inter.structured_harness_event(self.ctx, self.job, kind, data, None)
+
+    def make_db(self, sid):
+        db = sqlite3.connect(self.db_dir / (sid + ".db"))
+        db.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB)")
+        db.execute("CREATE TABLE trajectory_meta (trajectory_id TEXT, cascade_id TEXT)")
+        db.execute("INSERT INTO trajectory_meta VALUES (?,?)", (self.alias, sid))
+        db.commit()
+        db.close()
+
+    def row(self, sid, index, kind, payload):
+        db = sqlite3.connect(self.db_dir / (sid + ".db"))
+        db.execute("INSERT INTO steps VALUES (?,?,?)", (index, kind, payload.encode()))
+        db.commit()
+        db.close()
+
+    def step(self, index, kind, **values):
+        self.adapter.accept(dict(event="step_update", step_update=dict(
+            step_type=kind, step_index=index, state="DONE", **values)), time.time())
+
+    def launch(self, *children):
+        self.step(1, "subagent", tool_name="invoke_subagent",
+                  subagent_info={"subagents": [{"conversation_id": s} for s in children]})
+
+    def message(self, index, sid, text, *, emit=True):
+        self.row(self.root, index, 101, f"[Message] sender={sid} priority=HIGH content={text}")
+        if emit:
+            self.step(index, "system_message")
+
+    def result(self, status="SUCCESS"):
+        self.adapter.accept({"event": "result", "result": {"status": status}}, time.time())
+
+    def check(self, sid, status, reason):
+        records = core_subagents.list_persisted(self.state, self.topic)
+        cards, _ = core_subagents.sync_topic_subagents(self.state, self.topic, [])
+        agent = self.job.tool_trace.agents[sid]
+        self.assertEqual({"errored": "failed", "shutdown": "completed"}.get(agent["status"], agent["status"]), status)
+        self.assertEqual(agent.get("end_reason"), reason)
+        for rows in (records, cards):
+            item = next(r for r in rows if r["thread_id"] == sid)
+            self.assertEqual((item["status"], item.get("end_reason")), (status, reason))
+            self.assertEqual(item.get("run_epoch"), agent.get("run_epoch"))
+            self.assertEqual(item.get("returned_at"), agent.get("returned_at"))
+        return agent
+
+    def test_12624_command_receipts_and_aliases_are_not_children(self):
+        from unittest.mock import Mock
+        from covey.backends.agy.bridge import StreamRows
+        rows = StreamRows(Mock(), self.adapter, self.root)
+        rows.on_line(json.dumps({"event": "init", "conversation_id": self.root}))
+        for i in range(7):
+            self.message(10 + i, (self.root, self.alias, self.other)[i % 3],
+                         f'Task id "job-{i}" finished with result: private-output')
+        self.message(20, self.alias, "root echo")
+        self.message(21, self.other, "unknown")
+        self.assertEqual(self.job.agents, {})
+        self.assertEqual(core_subagents.list_persisted(self.state), [])
+        commands = [s for s in self.job.tool_trace.steps if s.startswith("background-")]
+        self.assertEqual(len(commands), 7)
+        self.assertNotIn("private-output", str(self.job.tool_trace.snapshot()))
+
+    def test_12624_legacy_index_excludes_self_without_rewriting(self):
+        folder = self.state / "subagents"
+        folder.mkdir(exist_ok=True)
+        for i in range(725 + 355):
+            sid = f"sample-{i}"
+            (folder / (sid + ".json")).write_text(json.dumps(dict(
+                thread_id=sid, parent_thread_id=sid if i < 725 else self.root, topic_id=self.topic,
+                status="running" if i < 725 else "completed", source="event", harness="agy")))
+        self.assertEqual(len(core_subagents.list_persisted(self.state)), 355)
+        self.assertNotIn(self.topic, core_subagents.active_topic_ids(self.state))
+        self.assertNotIn("sample-0`", core_subagents.prompt_block(self.state, self.topic))
+        self.assertEqual(len(list(folder.glob("sample-*.json"))), 1080)
+
+    def test_out_of_order_dispatch_native_link_and_grandchild(self):
+        self.message(4, self.child, "early")
+        self.assertEqual(self.job.agents, {})
+        self.launch(self.child)
+        self.check(self.child, "completed", "child_reply")
+        self.make_db(self.other)
+        self.row(self.other, 0, 101, f'[Message] sender={self.root} content={{"Prompt":"read","TypeName":"research"}}')
+        self.message(5, self.other, "native reply")
+        self.check(self.other, "completed", "child_reply")
+        self.launch("worker")
+        self.adapter.accept_subagent(dict(conversation_id="worker", step_type="subagent", step_index=3,
+                                            state="DONE", subagent_info={"subagents": [{"id": "grand"}]}), time.time())
+        self.assertEqual(self.job.agents["grand"]["parent_id"], "worker")
+        for i in range(50):
+            self.adapter.accept_subagent(dict(conversation_id=f"unknown-{i}", step_type="tool"), 1)
+        self.assertLessEqual(len(self.adapter.pending_subagent_steps), 32)
+        self.adapter.accept_subagent(dict(conversation_id="later", step_type="tool"), 62)
+        self.assertEqual(set(self.adapter.pending_subagent_steps), {"later"})
+
+    def test_8864_late_return_and_10645_rate_limit(self):
+        self.launch(self.child)
+        self.step(2, "subagent", subagent_info={"subagents": [{"id": self.other}]})
+        self.make_db(self.other)
+        self.row(self.other, 1, 17, "ResourceExhausted HTTP 429")
+        self.result()
+        self.check(self.other, "failed", "rate_limited")
+        first = self.check(self.child, "interrupted", "parent_finished")
+        self.message(6, self.child, "late answer")
+        late = self.check(self.child, "interrupted", "parent_finished")
+        self.assertEqual(first["ended_at"], late["ended_at"])
+        self.assertTrue(late["returned_at"])
+        self.assertEqual(late["summary"], "late answer")
+        self.assertIn("已收到回传", core_subagents.prompt_block(self.state, self.topic))
+        self.assertEqual(self.job.tool_trace.steps["agent-" + self.other]["status"], "failed")
+
+    def test_parent_failure_reconciles_unstreamed_delivery_only(self):
+        self.launch(self.child, self.other)
+        self.message(5, self.child, "already delivered", emit=False)
+        self.result("ERROR")
+        self.check(self.child, "completed", "child_reply")
+        self.check(self.other, "interrupted", "parent_failed")
+
+    def control(self, enabled=True, seconds="30"):
+        import os
+        from unittest.mock import Mock
+        from covey.backends.agy.bridge import AgyControl
+        with patch.dict(os.environ, {"COVEY_AGY_STEER_WAIT": "1" if enabled else "0",
+                                     "COVEY_AGY_STEER_WAIT_SECONDS": seconds}):
+            control = AgyControl(self.emit)
+        self.adapter.control = control
+        control.adapter = self.adapter
+        control.process = Mock()
+        control.process.poll.return_value = None
+        control.ready = True
+        control.interrupt = Mock()
+        return control
+
+    def test_11770_wait_first_deadline_last_child_and_explicit_stop(self):
+        with patch("threading.Timer") as timer:
+            control = self.control(seconds="invalid")
+            self.launch(self.child, self.other)
+            control.steer("one", "first")
+            control.steer("two", "second")
+            control.interrupt.assert_not_called()
+            self.assertEqual(timer.call_count, 1)
+            self.assertEqual(timer.call_args.args[0], 30)
+            self.message(4, self.child, "done")
+            control.interrupt.assert_not_called()
+            self.message(5, self.other, "done too")
+            control.interrupt.assert_called_once()
+            timer.call_args.args[1]()
+            control.interrupt.assert_called_once()
+            self.assertEqual(control.take()[1], ["first", "second"])
+            self.assertEqual(control.take()[1], [])
+            self.launch("last")
+            control.started(control.process)
+            control.ready = True
+            control.steer("cancel me", "third")
+            with patch("covey.backends.agy.bridge.stop_group") as stop:
+                control.close()
+                stop.assert_called_once()
+            timer.call_args.args[1]()
+            control.interrupt.assert_called_once()
+
+    def test_11770_timeout_rechecks_database_and_hands_off_only_missing(self):
+        with patch("threading.Timer") as timer:
+            control = self.control(seconds="7")
+            self.launch(self.child, self.other)
+            control.steer("urgent", "event")
+            control.interrupt.assert_not_called()
+            self.message(5, self.child, "native reply", emit=False)
+            self.assertEqual(timer.call_args.args[0], 7)
+            timer.call_args.args[1]()
+            timer.call_args.args[1]()
+            control.interrupt.assert_called_once()
+            self.result("ERROR")
+            self.check(self.child, "completed", "child_reply")
+            self.check(self.other, "interrupted", "steer_cut")
+            words, events = control.take()
+            self.assertIn(self.other, words)
+            self.assertNotIn(self.child, words)
+            self.assertEqual(events, ["event"])
+            self.assertEqual(control.take(), ("", []))
+
+    def test_11770_disabled_and_no_children_keep_original_steering(self):
+        with patch("threading.Timer") as timer:
+            control = self.control(False)
+            self.launch(self.child)
+            control.steer("one", "event")
+            control.interrupt.assert_called_once_with(cut=True)
+            self.result("ERROR")
+            self.check(self.child, "interrupted", "steer_cut")
+            self.assertNotIn(self.child, control.take()[0])
+            control = self.control()
+            control.steer("two", "event2")
+            control.interrupt.assert_called_once_with(cut=True)
+            timer.assert_not_called()
+
+    def test_6474_explicit_close_then_old_tick_and_claude_background_failure(self):
+        self.bind("codex")
+        self.emit("agent_state", dict(id="worker", status="running", started_at=1, run_epoch=0, turn_id="old"))
+        self.emit("agent_state", dict(id="worker", status="shutdown", started_at=1, ended_at=2,
+                                      run_epoch=0, explicit_close=True))
+        self.emit("agent_state", dict(id="worker", status="running", started_at=1, run_epoch=0, turn_id="old"))
+        self.check("worker", "completed", "close_agent")
+        self.bind("claude")
+        adapter = ClaudeEventAdapter(self.emit)
+        adapter.accept({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "bg", "name": "Agent", "input": {"description": "read"}}]}})
+        adapter.accept({"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "bg", "content": "launched"}]},
+            "tool_use_result": {"status": "async_launched", "isAsync": True, "agentId": "child"}})
+        self.assertEqual(self.job.agents["bg"]["status"], "running")
+        adapter.accept({"type": "system", "subtype": "task_notification", "tool_use_id": "bg",
+                        "task_id": "task", "status": "failed"})
+        self.check("bg", "failed", "native_errored")
+        self.assertEqual(self.job.tool_trace.steps["agent-bg"]["status"], "failed")
+
+    def test_missing_background_notification_cannot_be_success(self):
+        self.bind("claude")
+        self.emit("agent_state", dict(id="bg", status="running", background=True, started_at=1))
+        self.emit("trace_finished", {})
+        self.check("bg", "interrupted", "turn_finished")
+
+    def test_12624_read_old_trace_does_not_mutate_journal_or_count_root(self):
+        from covey.core import trace_store
+        from covey.core.trace import turn_usage
+
+        record = dict(key="replay", harness_id="agy", session_id=self.root)
+        snapshot = {"agents": {self.root: {}, self.child: {}}, "children": {self.root: {}, self.child: {}},
+                    "steps": {"agent-" + self.root: {"status": "done"}, "agent-" + self.child: {"status": "running"}},
+                    "total": 2, "subtask_usage": {"count": 0, "unreported": 2}}
+        trace_store.save_trace(self.state, record["key"], snapshot)
+        for _ in range(2):
+            loaded = trace_store.load_trace(self.state, record)
+            self.assertEqual(turn_usage(loaded)["subtasks"], 1)
+            self.assertEqual(set(loaded["agents"]), {self.child})
+            self.assertEqual(loaded["total"], 1)
+        raw = trace_store.load_trace(self.state, {"key": "replay"})
+        self.assertEqual(len(raw["agents"]), 2)
+        self.assertEqual(raw["subtask_usage"]["unreported"], 2)
+
+    def test_11770_supplement_during_dispatch_uses_remaining_budget(self):
+        with patch("threading.Timer") as timer, patch("time.monotonic", return_value=100) as clock:
+            control = self.control()
+            control.step_started("invoke")
+            control.steer("first", "ev1")
+            clock.return_value = 112
+            control.steer("second", "ev2")
+            self.launch(self.child)
+            control.step_done("invoke")
+            control.interrupt.assert_not_called()
+            self.assertEqual(timer.call_args.args[0], 18)
+            self.message(6, self.child, "ok")
+            control.interrupt.assert_called_once()
+
+    def test_11770_progress_and_timeout_do_not_bypass_running_command(self):
+        with patch("threading.Timer") as timer:
+            control = self.control()
+            self.launch(self.child)
+            control.step_started("test", "run tests")
+            control.steer("next", "ev")
+            self.message(2, self.child, '{"Message":"partial","Status":"running"}')
+            self.assertEqual(self.job.agents[self.child]["status"], "running")
+            timer.call_args.args[1]()
+            control.interrupt.assert_not_called()
+            control.step_done("test")
+            control.interrupt.assert_called_once()
+            self.result("ERROR")
+            self.assertIn(self.child, control.take()[0])
+
+
 if __name__ == "__main__":
     unittest.main()

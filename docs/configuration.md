@@ -622,6 +622,8 @@ python3 -B bin/covey_service.py set --state-dir "$STATE_DIR" \
 | `COVEY_LOCK_ROOT` | `core/file_lock.py`、`core/sqlite_cache.py`、`service/install.py`、`backends/codex/appserver.py` | 不设：不用本机运行锁（见[本机运行锁](runtime-locks.md)） | 否 |
 | `COVEY_STORE_LRU_MAX` | `core/store.py`（`_default_lru_max`） | `16384`（范围 `64`–`262144`）：单目录 `JsonDirectoryStore` 内存中热缓存记录条数上限（Bridge 主进程防 LRU 抖动；任务进程仍由 `RUNNER_RECORDS_MAX` 收口） | 否 |
 | `COVEY_MAX_WORKERS` | `core/scheduler.py`（`worker_limit`） | `32`（上限 `512`；给管家和负责人留 `2` 个槽位，普通话题任务用完其余槽位时排队） | 否 |
+| `COVEY_AGY_STEER_WAIT` | `backends/agy/bridge.py`（`child_grace_seconds`） | 默认关闭。设为 `1` 后，本机 Antigravity 处理普通补充时先等待已派出的子 Agent 回传，全部交回后沿用原有命令保护。到限核对原生记录并在切换时交接未回传项，不自动重派。停止和取消不等待 | 否 |
+| `COVEY_AGY_STEER_WAIT_SECONDS` | `backends/agy/bridge.py`（`child_grace_seconds`） | 仅开启上述保护时生效。从最早一条等待中的补充起算，默认 30 秒，可设 1–300 的整数，非法值回到 30 秒。后续补充不延长等待 | 否 |
 | `COVEY_AGY_STALL_MINUTES` | `backends/agy/bridge.py`（`stall_seconds`） | `10`：Antigravity 模型请求无输出且无工具步骤在跑时的空闲超时分钟数，触发后在同一会话续接最多 2 次；`0` 关闭 | 否 |
 | `COVEY_AGY_FIRST_EVENT_SECONDS` | `backends/agy/bridge.py`（`first_event_seconds`） | `0`（范围 `0`–`1800`）：Antigravity 启动后在收到首条步骤事件前的独立早检超时秒数（如设 `90` 可快速中断挂死的冷启/出口握手）；`0` 关闭 | 否 |
 | `COVEY_EARLY_EXIT_RETRY` | `app/auto_retry.py`（`plan`） | `0`：设为 `1` 且开启长重试阶梯时，运行 `<=20s` 且零工具进展的 `process_exit` 允许做 1 次 5s 快速 `server_fault` 重试 | 否 |

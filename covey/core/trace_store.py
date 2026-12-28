@@ -254,7 +254,22 @@ def load_trace(state_dir: Path, record: dict, *, strict=False) -> dict | None:
     """The task's process snapshot: its own file (gzipped once the task is long finished)."""
     flat = _saved(trace_path(state_dir, str(record["key"])), strict=strict) if record.get("key") else {}
     try:
-        return _unflatten(flat) if flat else None
+        if not flat:
+            return None
+        snapshot = _unflatten(flat)
+        # Old agy command receipts registered the root as an unreported child. Only
+        # change the reconstructed view, never the journal or the incremental cache.
+        sid = record.get("session_id")
+        if (record.get("harness_id") or record.get("backend")) == "agy" and sid and sid in snapshot.get("agents", {}):
+            snapshot["agents"].pop(sid)
+            snapshot.get("children", {}).pop(sid, None)
+            if snapshot["steps"].pop("agent-" + sid, None) is not None:
+                snapshot["step_order"] = list(snapshot["steps"])
+                snapshot["total"] = len(snapshot["steps"])
+            usage = snapshot.get("subtask_usage") or {}
+            if type(usage.get("unreported")) is int and usage["unreported"] > 0:
+                usage["unreported"] -= 1
+        return snapshot
     except (AttributeError, IndexError, TypeError) as exc:
         if strict:
             raise ValueError("invalid trace path") from exc

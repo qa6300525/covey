@@ -414,7 +414,9 @@ class ToolTrace:
             key = "agent-" + sid
             if key not in self.steps:
                 self.note(key, agent.get("description", "" ) or "子任务", "子任务")
-            self.steps[key]["status"] = "running" if agent["status"] in AGENT_LIVE else "done"
+            status = agent["status"]
+            self.steps[key]["status"] = ("running" if status in AGENT_LIVE else
+                                         "failed" if status in ("failed", "errored", "interrupted", "cancelled") else "done")
             self.steps[key]["agent_id"] = sid
             self.steps[key]["started"] = agent["started_at"]
 
