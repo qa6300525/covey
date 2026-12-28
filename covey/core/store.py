@@ -1143,14 +1143,20 @@ def _stamp_settled(before, after, new):
     after[field] = time.time()
 
 
+CONFIRMED_DELIVERY_STATES = frozenset({"delivered", "queued", "running", "done"})
+
+
 def transition_question(path, expected=None, **changes):
     """Compare-and-set a durable intent. Never hold this lock while sending it."""
     def change(record):
         if record.get("delivery_cancelled") is True or record.get("delivery_state") == "cancelled":
             if changes.get("delivery_state") in {"awaiting_ack", "delivered"}:
                 changes["delivery_state"] = "cancelled"
-        elif record.get("delivery_state") == "delivered" and changes.get("delivery_state") == "awaiting_ack":
-            changes["delivery_state"] = "delivered"
+        elif record.get("delivery_state") in CONFIRMED_DELIVERY_STATES:
+            if changes.get("delivery_state") in {"awaiting_ack", "cancelled"}:
+                changes["delivery_state"] = record["delivery_state"]
+            if changes.get("delivery_cancelled") is True:
+                changes.pop("delivery_cancelled", None)
         record.update(changes)
         record['schema_version'] = 1
         record.setdefault('revision', 0)

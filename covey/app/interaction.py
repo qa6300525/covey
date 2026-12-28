@@ -87,11 +87,16 @@ def _show_answer_snapshot(cards, ctx, job, data):
 def _cancel_live_question(questions, ctx, job, data):
     """The backend withdrew a live native question: cancel its record; if already committed as answered
     while awaiting_ack, persist an irreversible cancellation mark without violating QUESTION_TRANSITIONS.
+    Never overwrites a delivery that has already been confirmed (even while status is still submitting).
     With none pending, the checkpoint no longer waits for the user."""
+    from covey.core.store import CONFIRMED_DELIVERY_STATES
+
     req_id = data.get("requestId")
 
     def cancel(current):
         if current.get("request_id") != req_id or current.get("native_live_question") is not True:
+            return None
+        if current.get("delivery_state") in CONFIRMED_DELIVERY_STATES:
             return None
         st = current.get("status", "pending")
         if st in {"pending", "submitting", "uncertain"}:

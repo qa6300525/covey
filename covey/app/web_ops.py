@@ -88,7 +88,7 @@ import time
 from pathlib import Path
 
 from covey.app import auto_retry, memory_collect, project_clicks, project_lead, project_loop, project_tools, revisits as revisit_rules, stuck_check, web_files, web_local_ops, web_semantic_search
-from covey.app.answers import ATTACHMENTS, AnswerIncomplete, answer_fields, skip_all_fields, submitted_answer
+from covey.app.answers import ATTACHMENTS, AnswerIncomplete, actual_submitter, answer_fields, skip_all_fields, submitted_answer
 from covey.app.binding import stale_job_card
 from covey.app.runtime import job_stage, supplement_target_of
 from covey.app.web_settings import WebSettings
@@ -842,16 +842,20 @@ class Ops:
 
     @staticmethod
     def settled(state, record, payload, *, op_id: str = "") -> str:
-        """The answer to a question that no longer waits: the same answer the owner gave it already is done (a second click,
-        or the page showing the form until its next push), nothing sent again; any other is refused with who closed the
-        question and how, and what to do now (app/web_pairing.py settled_words)."""
-        from covey.app import web_pairing
+        """The answer to a question that no longer waits: only a confirmed answer actually submitted by the owner
+        itself matches as 'already answered with the same answer' (a second click, or the page showing the form until
+        its next push), nothing sent again; any other is refused with who closed the question and how, and what to do
+        now (app/web_pairing.py settled_words)."""
+        from covey.app import triage as app_triage, web_pairing
         from covey.core.store import directory_store
         topic = str(record.get("topic_id") or "")
-        if op_id and record.get("status") in ("answered", "submitting") and record.get("answer_event") == PREFIX + op_id:
+        cancelled_delivery = record.get("delivery_cancelled") is True or record.get("delivery_state") == "cancelled"
+        if (op_id and not cancelled_delivery and record.get("status") in ("answered", "submitting")
+                and record.get("answer_event") == PREFIX + op_id and actual_submitter(record) == "owner"):
             return "这题你已经答过同样的答案，已经交给任务，这次没有重复发送"
-        if record.get("status") == "answered" and triage.of(record).get("state") not in {triage.ANSWERED, triage.BOUNCED} \
-                and record.get("response_kind") != "feedback" and payload.get("skip") is not True:
+        if (actual_submitter(record) == "owner" and app_triage.delivery_confirmed(record)
+                and record.get("status") == "answered"
+                and record.get("response_kind") != "feedback" and payload.get("skip") is not True):
             try:
                 files = web_files.listed(payload.get("files"))
                 attach_summary = Ops._files_summary(files)

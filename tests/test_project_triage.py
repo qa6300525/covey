@@ -2655,6 +2655,350 @@ class T603Round2LineABlockersTest(HeldFixture):
         self.assertEqual(web_pairing.question(read_object(p_unc_sw), self.job.topic_id, 1, PID, 1)["closed_by"],
                          "steward_unconfirmed")
 
+    def test_r3_p0_mixed_disclaimer_and_positive_decision_across_all_three_paths(self):
+        """T603 R3 P0: 否定说明仅限紧邻单宾语，绝不吞掉同句后续肯定变更、转折或并列选择。"""
+        self.app.runtime.jobs.unregister(self.job)
+        entry, _ = project_memory.add(
+            self.state, PID, "局部实现优先稳妥选项", "rule", "owner",
+            origin={"message_id": "om_r3_p0", "topic": self.job.topic_id},
+        )
+        sid = "stwd00003333"
+        srec = projects.new_record(chat_id="oc_chat", project_id=sid, name="子房")
+        srec["coordinating"] = {PID: ""}
+        projects.create(self.state, srec)
+
+        cases = [
+            # T603 R3 检出的 3 条混合反例（三路必须全拒）
+            ("r3_premise_goal",
+             [{"id": "0", "header": "范围",
+               "question": "在不改变界面布局的前提下调整专项核心目标，从双端缩到仅网页吗？",
+               "options": [{"label": "是"}, {"label": "否"}]}], True),
+            ("r3_contrast_habit_in_bg",
+             [{"id": "0", "header": "验收",
+               "question": "采用哪种方案？",
+               "background": "新版不会改变核心目标却会改变主人的日常习惯，以后统一周五批量验收",
+               "options": [{"label": "新版"}, {"label": "旧版"}]}], True),
+            ("r3_or_choice_habit",
+             [{"id": "0", "header": "节奏",
+               "question": "不改变日常习惯还是改成每周一次？",
+               "options": [{"label": "保持"}, {"label": "每周一次"}]}], True),
+            ("r3_or_choice_no_qmark",
+             [{"id": "0", "header": "节奏",
+               "question": "不改变日常习惯还是改成每周一次",
+               "options": [{"label": "保持"}, {"label": "每周一次"}]}], True),
+            # 对照放行样本（三路必须全允）
+            ("r3_disclaimer_only",
+             [{"id": "0", "header": "命名",
+               "question": "只改局部命名，不改变核心目标或日常习惯，选 A 还是 B？",
+               "options": [{"label": "A"}, {"label": "B"}]}], False),
+            ("r3_tech_target_path",
+             [{"id": "0", "header": "路径",
+               "question": "调整本地输出的目标路径，放 build 还是 dist？",
+               "options": [{"label": "build"}, {"label": "dist"}]}], False),
+            ("r3_disclaimer_plus_tech_path",
+             [{"id": "0", "header": "路径",
+               "question": "在不改变核心目标的前提下调整本地输出的目标路径，选 build 还是 dist？",
+               "options": [{"label": "build"}, {"label": "dist"}]}], False),
+        ]
+        for idx, (name, qs, expect_refuse) in enumerate(cases):
+            choice = qs[0]["options"][0]["label"]
+            for mode_idx, path_kind in enumerate(("evidence", "reversible", "steward")):
+                tok = f"b3{idx:02x}{mode_idx:x}" + "c" * 11
+                if path_kind == "steward":
+                    steward_meta = {"id": sid, "name": "子房", "project_key": PID, "project_name": "原专项", "lead": False, "risk": ""}
+                    qpath = self._make_held(tok, qs, steward=steward_meta, project_id=sid)
+                    proj_arg = projects.read_record(self.state, sid)
+                    kwargs = {"token": tok, "evidence": [entry["id"]]}
+                else:
+                    qpath = self._make_held(tok, qs)
+                    proj_arg = projects.read_record(self.state, PID)
+                    kwargs = ({"evidence": [entry["id"]]} if path_kind == "evidence"
+                              else {"mode": triage.MODE_REVERSIBLE, "reason": "局部细节可撤回"})
+                if expect_refuse:
+                    with self.assertRaises(ValueError, msg=f"{name}/{path_kind} 必须拒答"):
+                        flow.answer(self.env, self.app, self.ctx_topic, "oc_chat", proj_arg,
+                                    {"0": choice}, f"ev-{tok[:6]}", **kwargs)
+                    self.assertEqual(triage.state(read_object(qpath)), triage.HELD)
+                    self.assertTrue(self.app.runtime.jobs.queue.empty())
+                    qpath.unlink(missing_ok=True)
+                else:
+                    res = flow.answer(self.env, self.app, self.ctx_topic, "oc_chat", proj_arg,
+                                      {"0": choice}, f"ev-{tok[:6]}", **kwargs)
+                    self.assertEqual(res["status"], "answered", f"{name}/{path_kind} 不应误拦")
+                    self.app.runtime.jobs.queue.get_nowait()
+
+    def test_r3_p1_1_submitting_window_confirm_then_cancel_and_cancel_then_confirm(self):
+        """T603 R3 P1-1: submitting 窗口内先确认再取消绝不抹除已送达事实；先取消再确认仍禁止翻转。"""
+        import threading
+        from covey.app import questions as app_questions
+        from covey.backends.claude.control import ClaudeControl
+        from covey.core.store import update_question
+
+        def run_window(tok, req_id, call_id, order):
+            sent_responses = []
+            events = []
+            transport = SimpleNamespace(
+                send=sent_responses.append,
+                cancel=threading.Event(),
+                stop=threading.Event(),
+                process=SimpleNamespace(poll=lambda: None),
+                deadline=None,
+            )
+            reply_state = SimpleNamespace(
+                session_id="sess-r3",
+                run_id="run-" + tok[:4],
+                generation=1,
+                ctx=SimpleNamespace(options={"harness_id": "claude"}),
+            )
+            ctrl = ClaudeControl(
+                transport,
+                reply_state,
+                lambda kind, data: (
+                    events.append((kind, data)),
+                    self.app.interaction._dispatch_structured_event(self.ctx_topic, self.job, kind, data, ctrl)
+                    if kind in {"question_cancelled", "question_resolved"} else None,
+                ),
+            )
+            ctrl.accepting_steer = True
+            self.job.backend_control = ctrl
+            ctrl.accept({
+                "type": "assistant", "session_id": "sess-r3", "parent_tool_use_id": None,
+                "uuid": "u-" + call_id,
+                "message": {"id": "m-" + call_id, "content": [{
+                    "type": "tool_use", "id": call_id, "name": "AskUserQuestion",
+                    "input": {"questions": [{"question": "细节选 A 还是 B？", "header": "细节",
+                                             "options": [{"label": "A"}, {"label": "B"}]}]},
+                }]},
+            })
+            ctrl.accept({
+                "type": "control_request", "request_id": req_id,
+                "request": {
+                    "subtype": "can_use_tool", "tool_name": "AskUserQuestion", "tool_use_id": call_id,
+                    "input": {"questions": [{"question": "细节选 A 还是 B？", "header": "细节",
+                                             "options": [{"label": "A"}, {"label": "B"}]}]},
+                },
+            })
+            q_events = [d for k, d in events if k == "question"]
+            proof = q_events[0]["live_question_proof"]
+            path = self._make_held(tok, q_events[0]["questions"], native=True, req_id=req_id)
+            update_question(path, lambda r: {**r, "live_question_proof": proof})
+
+            cancel_row = {"type": "control_cancel_request", "request_id": req_id}
+            resolve_row = {
+                "type": "user", "session_id": "sess-r3", "parent_tool_use_id": None,
+                "message": {"content": [{"type": "tool_result", "tool_use_id": call_id, "is_error": False}]},
+            }
+            real_append = app_questions.append_history
+
+            def inject_during_submitting(*args, **kwargs):
+                # 控制器已释放锁、_commit_answer 尚未把 submitting 落成 answered：在真实窗口送入事件对
+                self.assertEqual(read_object(path)["status"], "submitting")
+                ctrl.answered[call_id] = req_id
+                if order == "confirm_then_cancel":
+                    ctrl.accept(resolve_row)
+                    self.assertEqual(read_object(path)["delivery_state"], "delivered")
+                    ctrl.accept(cancel_row)
+                else:
+                    ctrl.accept(cancel_row)
+                    self.assertEqual(read_object(path)["status"], "cancelled")
+                    ctrl.accept(resolve_row)
+                return real_append(*args, **kwargs)
+
+            with mock.patch.object(self.app.questions.native, "live_control", return_value=ctrl), \
+                    mock.patch.object(self.app.questions, "paint_later", return_value=True), \
+                    mock.patch.object(app_questions, "append_history", side_effect=inject_during_submitting):
+                if order == "confirm_then_cancel":
+                    res = flow.bounce(self.env, self.app, self.ctx_topic, "oc_chat",
+                                      projects.read_record(self.state, PID), "先补测试再问", f"lead-bounce-{tok[:4]}")
+                    return path, res
+                else:
+                    with self.assertRaisesRegex(ValueError, "原题已关闭"):
+                        flow.bounce(self.env, self.app, self.ctx_topic, "oc_chat",
+                                    projects.read_record(self.state, PID), "先补测试再问", f"lead-bounce-{tok[:4]}")
+                    return path, None
+
+        # 顺序 1：submitting 窗口内先确认再取消 -> 保留 delivered，提交正常收尾为 answered+delivered，计数 1
+        p1, res1 = run_window("81" * 8, "req-w1", "call-w1", "confirm_then_cancel")
+        rec1 = read_object(p1)
+        self.assertEqual(rec1["status"], "answered")
+        self.assertEqual(rec1["delivery_state"], "delivered")
+        self.assertFalse(rec1.get("delivery_cancelled"))
+        self.assertEqual(triage.state(rec1), triage.BOUNCED)
+        self.assertEqual(res1["status"], "answered")
+        self.assertEqual(flow.consecutive_bounces(self.state, projects.read_record(self.state, PID), self.job.topic_id), 1)
+
+        # 顺序 2：submitting 窗口内先取消再确认 -> 保持 cancelled，绝不翻回 delivered/bounced，计数仍为 1
+        p2, _ = run_window("82" * 8, "req-w2", "call-w2", "cancel_then_confirm")
+        rec2 = read_object(p2)
+        self.assertEqual(rec2["status"], "cancelled")
+        self.assertTrue(rec2["delivery_cancelled"])
+        self.assertEqual(rec2["delivery_state"], "cancelled")
+        self.assertEqual(triage.state(rec2), triage.ESCALATED)
+        self.assertEqual(flow.consecutive_bounces(self.state, projects.read_record(self.state, PID), self.job.topic_id), 1)
+
+    def test_r3_p1_2_read_json_oserror_during_project_update_keeps_ledger_pending(self):
+        """T603 R3 P1-2: 写前 read_json 抛 OSError（触发同时继承 OSError 与 KeyError 的 Unreadable）必须保留 ledger_pending 并拦住第 3 次。"""
+        from covey.core import state as core_state
+
+        self.app.runtime.jobs.unregister(self.job)
+        qs = [{"id": "0", "header": "细节", "question": "选项？", "options": [{"label": "A"}, {"label": "B"}]}]
+
+        # 第 1 次打回正常落账
+        self._make_held("91" * 8, qs)
+        res1 = flow.bounce(self.env, self.app, self.ctx_topic, "oc_chat",
+                           projects.read_record(self.state, PID), "第 1 次先自查", "lead-bounce-r3a")
+        self.assertEqual((res1["status"], res1["count"]), ("answered", 1))
+        self.app.runtime.jobs.queue.get_nowait()
+
+        # 第 2 次打回：仅对专项记录路径在 read_json 注入短暂 OSError（触发 projects.Unreadable）
+        proj_path = projects.record_path(self.state, PID)
+        real_read_json = core_state.read_json
+        fault_active = {"on": True}
+
+        def flaky_read(path):
+            if fault_active["on"] and Path(path) == proj_path:
+                raise OSError("transient NFS read error")
+            return real_read_json(path)
+
+        p2 = self._make_held("92" * 8, qs)
+        proj_before = projects.read_record(self.state, PID)
+        with mock.patch.object(core_state, "read_json", side_effect=flaky_read):
+            res2 = flow.bounce(self.env, self.app, self.ctx_topic, "oc_chat",
+                               proj_before, "第 2 次先自查", "lead-bounce-r3b")
+            self.assertEqual(res2["status"], "answered")
+            self.app.runtime.jobs.queue.get_nowait()
+            # 关键断言：projects.Unreadable 是 OSError 也是 KeyError，绝不能误清 ledger_pending
+            self.assertTrue(triage.of(read_object(p2)).get("ledger_pending"))
+
+            # 故障期间第 3 次打回必须被拦，底层队列为空
+            self._make_held("93" * 8, qs)
+            with self.assertRaisesRegex(ValueError, "连续被打回 2 次"):
+                flow.bounce(self.env, self.app, self.ctx_topic, "oc_chat",
+                            real_read_json(proj_path), "试图第 3 次打回", "lead-bounce-r3c")
+            self.assertTrue(self.app.runtime.jobs.queue.empty())
+
+        # 读故障恢复后，sweep 一次补记计数为 2 且清除 ledger_pending，二次 sweep 幂等
+        fault_active["on"] = False
+        flow.sweep(self.env, time.time() + 1)
+        flow.sweep(self.env, time.time() + 2)
+        self.assertFalse(triage.of(read_object(p2)).get("ledger_pending"))
+        self.assertEqual(projects.read_record(self.state, PID)["bounce_streaks"][self.job.topic_id]["count"], 2)
+
+        # 幕僚长路径同样在 read_json 抛 OSError 时保留 ledger_pending，恢复后补记
+        sid = "stwd00004444"
+        srec = projects.new_record(chat_id="oc_chat", project_id=sid, name="子房")
+        srec["coordinating"] = {PID: ""}
+        projects.create(self.state, srec)
+        entry, _ = project_memory.add(
+            self.state, PID, "细节选 A", "rule", "owner",
+            origin={"message_id": "om_r3_sw", "topic": self.job.topic_id},
+        )
+        steward_meta = {"id": sid, "name": "子房", "project_key": PID, "project_name": "原专项", "lead": False, "risk": ""}
+        p_sw = self._make_held("94" * 8, qs, steward=steward_meta, project_id=sid)
+        sw_path = projects.record_path(self.state, sid)
+        sw_fault = {"on": True}
+
+        def flaky_sw_read(path):
+            if sw_fault["on"] and Path(path) == sw_path and triage.state(read_object(p_sw)) == triage.ANSWERED:
+                raise OSError("transient steward read error")
+            return real_read_json(path)
+
+        with mock.patch.object(core_state, "read_json", side_effect=flaky_sw_read):
+            flow.answer(self.env, self.app, self.ctx_topic, "oc_chat", real_read_json(sw_path),
+                        {"0": "A"}, "lead-sw-r3", token="94" * 8, evidence=[entry["id"]])
+            self.app.runtime.jobs.queue.get_nowait()
+            self.assertTrue(triage.of(read_object(p_sw)).get("ledger_pending"))
+        sw_fault["on"] = False
+        flow.sweep(self.env, time.time() + 3)
+        self.assertFalse(triage.of(read_object(p_sw)).get("ledger_pending"))
+        self.assertEqual(len([r for r in projects.read_record(self.state, sid).get("triage") or () if r.get("token") == "94" * 8]), 1)
+
+    def test_r3_p1_3_web_ops_settled_and_feishu_cards_attribution_and_cancellation(self):
+        """T603 R3 P1-3: 旧页面重复提交仅限主人已确认回答；飞书卡片取消优先于反馈，打回单列负责人来源。"""
+        from covey.app.web_ops import Ops
+        from covey.cards import question_cards as qc
+
+        qs = [{"id": "0", "header": "方案", "question": "选新版还是旧版？",
+               "options": [{"label": "新版"}, {"label": "旧版"}]}]
+
+        # 1. 负责人代答未确认（任务停止转 escalated）：网页提交同一选项绝不可说“你已经答过同样的答案”
+        lead_unconf = {
+            "token": "a1" * 8, "topic_id": self.job.topic_id, "chat_id": "oc_chat", "job_id": 10,
+            "questions": qs, "status": "answered", "delivery_state": "awaiting_ack",
+            "answers": {"0": {"answers": ["新版"]}}, "answer_event": "lead-ans-1",
+            "answered_at": time.time(),
+            "triage": {"state": triage.ESCALATED, "by": "error", "delivery_outcome": "unconfirmed",
+                       "project": PID, "at": time.time(), "deadline": time.time() + 60},
+        }
+        with self.assertRaisesRegex(ValueError, "送达状态未确认"):
+            Ops.settled(self.state, lead_unconf, {"answers": {"0": "新版"}})
+
+        # 2. 负责人打回待确认（held + awaiting_ack）：重复提交提示等待原任务确认，不误报“已经把这题打回”
+        bounce_pending = {
+            "token": "a2" * 8, "topic_id": self.job.topic_id, "chat_id": "oc_chat", "job_id": 11,
+            "questions": qs, "status": "answered", "delivery_state": "awaiting_ack",
+            "response_kind": "feedback", "feedback": "打回理由：先跑单测",
+            "answer_event": "lead-bounce-a2", "answered_at": time.time(),
+            "triage": {"state": triage.HELD, "action": "bounce", "answering": time.time(),
+                       "project": PID, "at": time.time(), "deadline": time.time() + 60},
+        }
+        with self.assertRaisesRegex(ValueError, "等待原任务确认"):
+            Ops.settled(self.state, bounce_pending, {"answers": {"0": "新版"}})
+
+        # 3. 主人自己真实已确认回答：提交同一选项仍正常幂等返回“你已经答过同样的答案”
+        owner_ok = {
+            "token": "a3" * 8, "topic_id": self.job.topic_id, "chat_id": "oc_chat", "job_id": 12,
+            "questions": qs, "status": "answered", "delivery_state": "delivered",
+            "answers": {"0": {"answers": ["新版"]}}, "answer_event": "web-op123",
+            "answered_at": time.time(),
+        }
+        self.assertIn("已经答过同样的答案", Ops.settled(self.state, owner_ok, {"answers": {"0": "新版"}}))
+
+        # 4. 飞书卡片：负责人打回随后取消再到迟到确认（status=answered, delivery_cancelled=True, delivery_state=cancelled）
+        cancelled_bounce = {
+            "token": "a4" * 8, "topic_id": self.job.topic_id, "chat_id": "oc_chat", "job_id": 13,
+            "questions": qs, "status": "answered", "delivery_state": "cancelled", "delivery_cancelled": True,
+            "response_kind": "feedback", "feedback": "打回理由：先跑单测",
+            "answer_event": "lead-bounce-a4", "answered_at": time.time(),
+            "triage": {"state": triage.ESCALATED, "by": "system", "project": PID, "at": time.time(), "deadline": time.time() + 60},
+        }
+        title_c = qc.settled_title(cancelled_bounce)
+        summary_c = qc.settled_summary(cancelled_bounce)
+        line_c = qc.settled_line(cancelled_bounce)["content"]
+        peek_c = json.dumps(qc.settled_peek(cancelled_bounce), ensure_ascii=False)
+        self.assertIn("已取消", title_c)
+        self.assertNotIn("你提了反馈", title_c)
+        self.assertNotIn("后续任务", title_c)
+        self.assertNotIn("你的反馈", summary_c)
+        self.assertIn("已取消", summary_c)
+        self.assertIn("已取消", line_c)
+        self.assertNotIn("你提了反馈", line_c)
+        self.assertNotIn("你的反馈", peek_c)
+        self.assertNotIn("你提了反馈", peek_c)
+
+        # 5. 飞书卡片：非取消负责人打回单列“负责人打回”来源；普通主人反馈保持“你提了反馈/你的反馈”
+        confirmed_bounce = {
+            "token": "a5" * 8, "topic_id": self.job.topic_id, "chat_id": "oc_chat", "job_id": 14,
+            "questions": qs, "status": "answered", "delivery_state": "delivered",
+            "response_kind": "feedback", "feedback": "打回理由：先自查日志",
+            "answer_event": "lead-bounce-a5", "answered_at": time.time(),
+            "triage": {"state": triage.BOUNCED, "by": "lead", "project": PID, "at": time.time(), "deadline": time.time() + 60},
+        }
+        self.assertIn("负责人已打回", qc.settled_title(confirmed_bounce))
+        self.assertNotIn("你提了反馈", qc.settled_title(confirmed_bounce))
+        self.assertIn("负责人打回：", qc.settled_summary(confirmed_bounce))
+        self.assertNotIn("你的反馈", qc.settled_summary(confirmed_bounce))
+        self.assertIn("负责人已打回", qc.settled_line(confirmed_bounce)["content"])
+
+        owner_feedback = {
+            "token": "a6" * 8, "topic_id": self.job.topic_id, "chat_id": "oc_chat", "job_id": 15,
+            "questions": qs, "status": "answered", "delivery_state": "delivered",
+            "response_kind": "feedback", "feedback": "先别改，补充一点说明",
+            "answer_event": "feishu-ev-1", "answered_at": time.time(),
+        }
+        self.assertIn("你提了反馈", qc.settled_title(owner_feedback))
+        self.assertIn("你的反馈：", qc.settled_summary(owner_feedback))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -498,6 +498,7 @@ def closed(row, state, records=(), rows=()) -> tuple:
         submitter = actual_submitter(row)
         unconfirmed = (
             row.get("status") == "uncertain"
+            or row.get("delivery_state") == "awaiting_ack"
             or found.get("delivery_outcome") == "unconfirmed"
             or (found.get("state") == triage.ESCALATED and found.get("by") == "error" and submitter != "owner")
         )
@@ -550,11 +551,13 @@ SETTLED_WORDS = {
     "skipped": "这题你已经{where}选了不回答（{at}）。要接着说，在这个话题里直接说一句。",
     "set_aside": "这组题你已经{where}点了先不管（{at}），每题记为不回答。要回答，先点撤销再答；或在这个话题里直接说一句。",
     "lead": "专项负责人已经替你答了（{at}）：{answer}。不对的话，在专项卡的分流记录里点「不对」，或在这个话题里直接说一句改过来。",
+    "lead_pending": "专项负责人已发起代答，正在等待原任务确认；不需要你处理。",
     "lead_bounce": "专项负责人已经把这题打回原话题自查补齐（{at}），不需要你处理。还要补充的话，在这个话题里直接说一句。",
     "lead_bounce_pending": "专项负责人已发起打回原话题自查补齐，正在等待原任务确认；不需要你处理。",
     "lead_bounce_unconfirmed": "专项负责人的打回已保存，但送达状态未确认（{at}）；请先核对话题进展。",
     "lead_unconfirmed": "专项负责人的代答已保存，但送达状态未确认（{at}）；请先核对任务进展，勿重复作答。",
     "steward": "{who}已经按你的既有依据替你答了（{at}）：{answer}。要改主意，在原话题里直接说一句。",
+    "steward_pending": "{who}已发起代答，正在等待原任务确认；不需要你处理。",
     "steward_unconfirmed": "{who}的代答已保存，但送达状态未确认（{at}）；请先核对任务进展，勿重复作答。",
     "superseded": "这组问题已经收起：话题后来又问了新的问题（{at}）。请答新的那组。",
     "stale": "这题放了太久，已被每日维护关掉（{at}）。要继续，在这个话题里直接说一句。",
@@ -570,15 +573,32 @@ WEB_EVENT = web_sync.PREFIX  # A question record's answer_event starts so for an
 
 def settled_words(row, records=(), rows=()) -> str:
     """What the page is told about the question record ``row`` that no longer waits for the owner (its status not pending):
-    one of SETTLED_WORDS, or SAVING_WORDS while its answer is on its way."""
+    one of SETTLED_WORDS, or SAVING_WORDS while the owner's own answer is on its way."""
     status = row.get("status", "pending")
-    if status in ("submitting", "uncertain"):
-        return SAVING_WORDS
     cancelled_delivery = row.get("delivery_cancelled") is True or row.get("delivery_state") == "cancelled"
+    who = (row.get("steward") or {}).get("name") or "幕僚长" if isinstance(row.get("steward"), dict) else "幕僚长"
+    if not cancelled_delivery:
+        submitter = actual_submitter(row)
+        held_in_flight = (
+            triage.state(row) == triage.HELD
+            and (status == "submitting" or row.get("delivery_state") == "awaiting_ack")
+        )
+        if held_in_flight or (status == "submitting" and submitter != "owner"):
+            if submitter == "lead_bounce":
+                return SETTLED_WORDS["lead_bounce_pending"]
+            if submitter == "steward":
+                return SETTLED_WORDS["steward_pending"].format(who=who)
+            if submitter == "lead":
+                return SETTLED_WORDS["lead_pending"]
+        if status in ("submitting", "uncertain"):
+            if submitter == "owner":
+                return SAVING_WORDS
+            at, how = closed(row, "answered", records, rows)
+            when = time.strftime("%m-%d %H:%M", time.localtime(at)) if at else "时间不详"
+            return SETTLED_WORDS.get(how, SETTLED_WORDS["cancelled"]).format(at=when, answer="（没有选项）", where="在飞书里", who=who)
     state = "cancelled" if cancelled_delivery else QUESTION_STATES.get(status, "answered")
     at, how = closed(row, state, records, rows)
     when = time.strftime("%m-%d %H:%M", time.localtime(at)) if at else "时间不详"
     answer = "；".join(each["choice"] for each in answer_rows(row) if each["choice"] != NOT_ANSWERED) or "（没有选项）"
     where = "在网页上" if str(row.get("answer_event") or row.get("set_aside_event") or "").startswith(WEB_EVENT) else "在飞书里"
-    who = (row.get("steward") or {}).get("name") or "幕僚长" if isinstance(row.get("steward"), dict) else "幕僚长"
     return SETTLED_WORDS.get(how, SETTLED_WORDS["cancelled"]).format(at=when, answer=answer[:200], where=where, who=who)

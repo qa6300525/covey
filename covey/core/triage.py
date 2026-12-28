@@ -10,6 +10,8 @@ app/triage.py, under the question lock.
 Switch off, no record has the field and every function here says "not held"."""
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 from covey.core import env as cenv, projects
 
 ENV = "COVEY_PROJECT_TRIAGE"  # ``1`` (and COVEY_PROJECTS=1): on; anything else, unset too: off.
@@ -66,3 +68,23 @@ def moved(record, new, **fields) -> dict:
     if new not in TRIAGE_TRANSITIONS.get(found.get("state", ""), ()):
         raise ValueError(f"无效的分流状态转换：{found.get('state')} → {new}")
     return {**record, "triage": {**found, **fields, "state": new}}
+
+
+def is_lead_bounce(record) -> bool:
+    """Whether ``record`` was (or is being) bounced back to its member topic by a project lead (project_bounce).
+    Prioritizes actual submitted ``answer_event`` over stale triage intent so an owner answer after a failed
+    bounce escalation is never misclassified as a lead bounce."""
+    if not isinstance(record, Mapping) or record.get("steward"):
+        return False
+    ev = str(record.get("answer_event") or "").strip()
+    if ev:
+        if ev.startswith("lead-bounce-"):
+            return True
+        if state(record) != BOUNCED:
+            return False
+    if state(record) == BOUNCED:
+        return True
+    tri = of(record)
+    if tri.get("action") == "bounce" and (tri.get("state") == HELD or tri.get("delivery_outcome") == "unconfirmed"):
+        return True
+    return False
