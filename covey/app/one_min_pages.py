@@ -13,7 +13,6 @@ from covey.core.app_manifest import artifact_upload
 from covey.core.checkpoint import artifact_key, checkpoint_delivery, delivery_commits, read_checkpoint
 from covey.core.diff import missing_commits
 from covey.core.jobs import safe_slug, upsert_job_record
-from covey.core.locks import resource_lock
 from covey.core.one_min_page import (
     DECISION_KIND,
     DELIVERY_KIND,
@@ -30,10 +29,12 @@ from covey.core.state import private_folder, read_object, write_private_text
 from covey.core.store import update_question
 from covey.core.topics import topic_label, topic_title
 from covey.core.trace_store import load_trace
-from covey.feishu.drive import drive_link, drive_upload
+from covey.feishu.drive import DriveError, drive_link, drive_upload
+from covey.feishu.transport import is_ambiguous_failure, last_failure, set_failure
 
 PAGES_DIR = "one-min-pages"
 UPLOAD_CLAIM_TTL = 300.0
+SYNC_CLAIM_TTL = 60.0
 _IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
 _SAFE_NAME_RE = re.compile(r"[^\w.\-一-鿿]+")
 
@@ -136,8 +137,10 @@ def prepare_decision_page(state_dir: Path, record: dict, *, turn_excerpt: str = 
         "url": "",
         **({"web_url": web_url} if web_url else {}),
         "uploading": bool(artifact_upload()),
+        "status": "idle",
         "upload_state": "idle",
         "synced_targets": {},
+        "syncing_targets": {},
     }
 
 
@@ -180,16 +183,41 @@ def ensure_decision_page(ctx, record: dict, *, turn_excerpt: str = "") -> dict |
     return page
 
 
+def _page_status(page: dict | None) -> str:
+    if not isinstance(page, dict):
+        return ""
+    status = str(page.get("status") or "")
+    upload_state = str(page.get("upload_state") or "")
+    raw = status if (status and status != "idle") else (upload_state or status)
+    if raw == "done":
+        return "ready"
+    return raw
+
+
+def _upload_exception_is_definite_reject(exc: Exception, failure) -> bool:
+    """Rule 1: only a verified pre-send/server rejection is retryable ``failed``; any unconfirmed error is ``uncertain``."""
+    exc_ambiguous = getattr(exc, "ambiguous", None)
+    if exc_ambiguous is True or is_ambiguous_failure(failure):
+        return False
+    if exc_ambiguous is False:
+        return True
+    if isinstance(exc, DriveError) and exc.code is not None:
+        return True
+    if failure is not None and not is_ambiguous_failure(failure):
+        return True
+    return False
+
+
 def decision_page_sync_sig(page: dict | None) -> str:
     """Signature of a settled decision page upload state needing card sync; '' while idle or uploading."""
     if not isinstance(page, dict):
         return ""
     digest = str(page.get("digest") or "")
-    state = str(page.get("upload_state") or "")
+    state = _page_status(page)
     url = str(page.get("url") or "").strip()
-    if state not in ("done", "failed"):
+    if state not in ("ready", "failed", "uncertain"):
         if url.startswith("https://"):
-            state = "done"
+            state = "ready"
         else:
             return ""
     return f"{digest}:{state}:{url}"
@@ -207,10 +235,10 @@ def _decision_card_targets(record: dict) -> list[str]:
 
 
 def sync_decision_page_display(ctx, questions, token: str) -> list[str]:
-    """Idempotently sync the independent decision-page link element on shown pending cards.
+    """Idempotently sync the independent decision-page link element on shown pending cards across processes.
 
-    Driven jointly by upload completion and display confirmation (commit_display / mirror / publish)
-    so any completion order converges to the exact same card without replacing the active form.
+    Uses a short cross-process atomic claim under the ``question`` file lock (Rule 1), executes CardKit
+    element PUTs outside all record locks, then settles ``synced_targets`` under the short record lock.
     """
     if questions is None or not token:
         return []
@@ -219,46 +247,90 @@ def sync_decision_page_display(ctx, questions, token: str) -> list[str]:
     if not callable(patcher):
         return []
     qpath = ctx.state_dir / "questions" / f"{token}.json"
-    with resource_lock("decision-page-sync", str(qpath)):
-        record = read_object(qpath)
-        if not isinstance(record, dict) or record.get("status") != "pending" or record.get("display_pending"):
-            return []
-        page = record.get("decision_page") if isinstance(record.get("decision_page"), dict) else None
-        sig = decision_page_sync_sig(page)
-        if not sig or not page:
-            return []
-        digest = str(page.get("digest") or "")
-        synced = page.get("synced_targets") if isinstance(page.get("synced_targets"), dict) else {}
-        available = _decision_card_targets(record)
-        pending_targets = [target for target in available if synced.get(target) != sig]
-        if not pending_targets:
-            return []
-        done_targets = patcher(ctx, record, targets=pending_targets) or []
-        if not done_targets:
-            return []
+    if not qpath.exists():
+        return []
+    now = time.time()
+    claimed: dict = {"targets": [], "record": None, "digest": "", "sig": ""}
 
-        def mark_synced(current):
+    def claim_targets(current):
+        if not isinstance(current, dict) or current.get("status") != "pending" or current.get("display_pending"):
+            return current
+        cur_page = current.get("decision_page")
+        if not isinstance(cur_page, dict):
+            return current
+        sig = decision_page_sync_sig(cur_page)
+        if not sig:
+            return current
+        digest = str(cur_page.get("digest") or "")
+        synced = cur_page.get("synced_targets") if isinstance(cur_page.get("synced_targets"), dict) else {}
+        syncing = cur_page.get("syncing_targets") if isinstance(cur_page.get("syncing_targets"), dict) else {}
+        available = _decision_card_targets(current)
+        next_syncing = {
+            k: v for k, v in syncing.items()
+            if isinstance(v, dict) and now - float(v.get("at") or 0) < SYNC_CLAIM_TTL
+        }
+        to_claim = []
+        for target in available:
+            if synced.get(target) == sig:
+                continue
+            active = next_syncing.get(target)
+            if isinstance(active, dict) and active.get("sig") == sig:
+                continue
+            to_claim.append(target)
+            next_syncing[target] = {"sig": sig, "at": now}
+        if not to_claim:
+            return current
+        next_page = {**cur_page, "syncing_targets": next_syncing}
+        next_record = {**current, "decision_page": next_page}
+        claimed.update(targets=to_claim, record=next_record, digest=digest, sig=sig)
+        return next_record
+
+    try:
+        update_question(qpath, claim_targets)
+    except (OSError, ValueError):
+        return []
+
+    pending_targets = claimed["targets"]
+    if not pending_targets or not isinstance(claimed["record"], dict):
+        return []
+
+    digest = claimed["digest"]
+    sig = claimed["sig"]
+    done_targets: list[str] = []
+    try:
+        done_targets = list(patcher(ctx, claimed["record"], targets=pending_targets) or [])
+    finally:
+        done_set = set(done_targets)
+
+        def settle_targets(current):
             cur_page = current.get("decision_page")
             if not isinstance(cur_page, dict) or cur_page.get("digest") != digest:
                 return current
-            if decision_page_sync_sig(cur_page) != sig:
-                return current
+            prev_syncing = cur_page.get("syncing_targets") if isinstance(cur_page.get("syncing_targets"), dict) else {}
+            next_syncing = {
+                k: v for k, v in prev_syncing.items()
+                if not (k in pending_targets and isinstance(v, dict) and v.get("sig") == sig)
+            }
             prev_synced = cur_page.get("synced_targets") if isinstance(cur_page.get("synced_targets"), dict) else {}
-            next_synced = {**prev_synced, **{target: sig for target in done_targets}}
-            return {**current, "decision_page": {**cur_page, "synced_targets": next_synced}}
+            next_synced = dict(prev_synced)
+            if done_set and decision_page_sync_sig(cur_page) == sig:
+                for target in done_set:
+                    next_synced[target] = sig
+            return {**current, "decision_page": {**cur_page, "synced_targets": next_synced, "syncing_targets": next_syncing}}
 
         try:
-            update_question(qpath, mark_synced)
+            update_question(qpath, settle_targets)
         except (OSError, ValueError):
             pass
-        return list(done_targets)
+    return done_targets
 
 
 def upload_decision_page(ctx, artifacts, questions, token: str, expected_digest: str = "") -> str:
     """Upload one question's decision background HTML to Drive (outside record locks) and sync card link.
 
-    Cross-process deduplication uses an in-flight claim persisted on the question record by digest.
-    Stale uploads whose digest no longer matches the latest page are discarded without touching disk or cards.
+    Strictly follows Rule 1: distinguishes definite pre-send/server rejection (``failed``), confirmed upload
+    (``ready``), and unconfirmed/ambiguous outcome (``uncertain``). Never auto-resends the same digest once
+    ``uncertain`` or ``ready``, and deduplicates in-flight uploads across processes by digest.
     """
     if not artifacts or not artifact_upload() or not token:
         return ""
@@ -277,12 +349,16 @@ def upload_decision_page(ctx, artifacts, questions, token: str, expected_digest:
         digest = str(cur_page.get("digest") or "")
         if expected_digest and digest != expected_digest:
             return current
+        cur_status = _page_status(cur_page)
         existing_url = str(cur_page.get("url") or "").strip()
-        if existing_url.startswith("https://") and cur_page.get("upload_state") == "done":
-            claim.update(action="already_done", digest=digest, url=existing_url)
+        if existing_url.startswith("https://") and cur_status == "ready":
+            claim.update(action="already_ready", digest=digest, url=existing_url)
+            return current
+        if cur_status == "uncertain" and (not cur_page.get("upload_digest") or cur_page.get("upload_digest") == digest):
+            claim.update(action="uncertain", digest=digest)
             return current
         if (
-            cur_page.get("upload_state") == "uploading"
+            cur_status == "uploading"
             and cur_page.get("upload_digest") == digest
             and now - float(cur_page.get("upload_started_at") or 0) < UPLOAD_CLAIM_TTL
         ):
@@ -299,6 +375,7 @@ def upload_decision_page(ctx, artifacts, questions, token: str, expected_digest:
             "decision_page": {
                 **cur_page,
                 "uploading": True,
+                "status": "uploading",
                 "upload_state": "uploading",
                 "upload_digest": digest,
                 "upload_started_at": now,
@@ -310,9 +387,12 @@ def upload_decision_page(ctx, artifacts, questions, token: str, expected_digest:
     except (OSError, ValueError):
         return ""
 
-    if claim["action"] == "already_done":
+    if claim["action"] == "already_ready":
         sync_decision_page_display(ctx, questions, token)
         return claim["url"]
+    if claim["action"] == "uncertain":
+        sync_decision_page_display(ctx, questions, token)
+        return ""
     if claim["action"] != "upload":
         return ""
 
@@ -320,21 +400,32 @@ def upload_decision_page(ctx, artifacts, questions, token: str, expected_digest:
     source = Path(claim["path"])
     name = claim["name"] or source.name
     url = ""
+    outcome = "failed"
     if source.is_file():
+        io_started = False
+        set_failure(None)
         try:
             with private_folder(ctx.state_dir, "one-min-upload") as stage:
                 staged = stage / name
                 shutil.copy2(source, staged)
+                io_started = True
                 data = artifacts.in_day_folder(
                     ctx,
                     lambda folder: drive_upload(ctx.profile, staged, folder, log=artifacts.runtime.log),
                 )
-            url = str(data.get("url") or drive_link("file", data["file_token"], *artifacts.space_links(ctx)) or "")
+            token_val = data.get("file_token") if isinstance(data, dict) else ""
+            raw_url = data.get("url") if isinstance(data, dict) else ""
+            url = str(raw_url or (drive_link("file", token_val, *artifacts.space_links(ctx)) if token_val else "") or "")
+            outcome = "ready" if url.startswith("https://") else "uncertain"
         except Exception as exc:  # noqa: BLE001 - best-effort async upload; local/web preview still works
             artifacts.runtime.log(f"decision page upload failed token={token[:8]}: {type(exc).__name__}")
             url = ""
+            if not io_started:
+                outcome = "failed"
+            else:
+                outcome = "failed" if _upload_exception_is_definite_reject(exc, last_failure()) else "uncertain"
 
-    succeeded = url.startswith("https://")
+    succeeded = outcome == "ready"
     shutdown = getattr(getattr(artifacts, "runtime", None), "shutdown", None)
     if not succeeded and shutdown is not None and shutdown.is_set():
         return ""
@@ -345,7 +436,7 @@ def upload_decision_page(ctx, artifacts, questions, token: str, expected_digest:
         cur_page = current.get("decision_page")
         if not isinstance(cur_page, dict) or cur_page.get("digest") != digest:
             return current  # Stale upload result for a superseded digest: discard.
-        if str(cur_page.get("url") or "").startswith("https://") and cur_page.get("upload_state") == "done":
+        if str(cur_page.get("url") or "").startswith("https://") and _page_status(cur_page) == "ready":
             settled = True
             return current
         settled = True
@@ -356,7 +447,8 @@ def upload_decision_page(ctx, artifacts, questions, token: str, expected_digest:
                     **cur_page,
                     "url": url,
                     "uploading": False,
-                    "upload_state": "done",
+                    "status": "ready",
+                    "upload_state": "ready",
                     "upload_digest": digest,
                 },
             }
@@ -365,7 +457,8 @@ def upload_decision_page(ctx, artifacts, questions, token: str, expected_digest:
             "decision_page": {
                 **cur_page,
                 "uploading": False,
-                "upload_state": "failed",
+                "status": outcome,
+                "upload_state": outcome,
                 "upload_digest": digest,
             },
         }
@@ -387,13 +480,22 @@ def schedule_decision_page_upload(ctx, artifacts, questions, record: dict) -> bo
     shutdown = getattr(getattr(artifacts, "runtime", None), "shutdown", None)
     if shutdown is not None and shutdown.is_set():
         return False
-    page = record.get("decision_page") if isinstance(record.get("decision_page"), dict) else {}
     token = str(record.get("token") or "").strip()
+    page = record.get("decision_page") if isinstance(record.get("decision_page"), dict) else {}
+    if token:
+        disk = read_object(ctx.state_dir / "questions" / f"{token}.json")
+        if isinstance(disk, dict) and isinstance(disk.get("decision_page"), dict):
+            page = disk["decision_page"]
+            if disk.get("status") != "pending":
+                return False
     digest = str(page.get("digest") or "")
+    status = _page_status(page)
     if not token or not page.get("path") or str(page.get("url") or "").startswith("https://"):
         return False
+    if status in ("ready", "uncertain") and (not page.get("upload_digest") or page.get("upload_digest") == digest):
+        return False
     if (
-        page.get("upload_state") == "uploading"
+        status == "uploading"
         and page.get("upload_digest") == digest
         and time.time() - float(page.get("upload_started_at") or 0) < UPLOAD_CLAIM_TTL
     ):
