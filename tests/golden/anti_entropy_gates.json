@@ -1,0 +1,159 @@
+{
+  "about": "Anti-entropy hard gate baselines (Gate 1: zero new resident processes/threads; Gate 2: non-increasing default prompt injection byte budgets across ordinary topic, butler, and project lead). Enforced by tests/test_anti_entropy_gates.py.",
+  "resident_concurrency": {
+    "bin_resident_entries": [
+      "covey_bridge.py",
+      "covey_butler_mcp.py",
+      "covey_feishu_web.py",
+      "covey_memguard.py",
+      "covey_service.py"
+    ],
+    "runtime_worker_targets": {
+      "feishu_enabled": [
+        "scheduler",
+        "cards",
+        "menu",
+        "maintenance",
+        "connections",
+        "availability",
+        "outbox",
+        "policy",
+        "memguard",
+        "main-tools",
+        "main-search",
+        "app-setup",
+        "source-watch"
+      ],
+      "local_only": [
+        "scheduler",
+        "cards",
+        "menu",
+        "maintenance",
+        "connections",
+        "availability",
+        "outbox",
+        "policy",
+        "memguard",
+        "main-tools",
+        "main-search",
+        "app-setup",
+        "source-watch"
+      ]
+    },
+    "thread_providers": [
+      "covey/app/app_setup.py::AppSetup",
+      "covey/app/butler_search.py::ButlerSearch",
+      "covey/app/butler_tools.py::ButlerTools",
+      "covey/app/collab_flow.py::Collaboration",
+      "covey/app/devices.py::Devices",
+      "covey/app/digest.py::Digest",
+      "covey/app/dispatch_cards.py::DispatchCards",
+      "covey/app/group_boards.py::GroupBoards",
+      "covey/app/group_menu.py::GroupMenu",
+      "covey/app/memguard_alerts.py::MemguardAlerts",
+      "covey/app/node_alerts.py::NodeAlerts",
+      "covey/app/node_gateway.py::Gateway",
+      "covey/app/nodes.py::Nodes",
+      "covey/app/overview.py::Overview",
+      "covey/app/patrol.py::Patrol",
+      "covey/app/project_cards.py::ProjectCards",
+      "covey/app/project_loop.py::ProjectLoop",
+      "covey/app/project_tidy.py::ProjectTidy",
+      "covey/app/projects.py::Projects",
+      "covey/app/proxy.py::Proxy",
+      "covey/app/revisits.py::Revisits",
+      "covey/app/scheduled_topics.py::ScheduledTopics",
+      "covey/app/source_watch.py::SourceWatch",
+      "covey/app/topic_seen.py::TopicSeen",
+      "covey/app/web_sync.py::WebSync",
+      "covey/app/web_terminal.py::WebTerminal",
+      "covey/app/welcome.py::Welcome",
+      "covey/service/memguard.py::Guard"
+    ],
+    "supervised_workers": {
+      "covey/app/unified.py::UnifiedBridgeApp.main::supervised": 1,
+      "covey/app/web_sync.py::WebSync.loop::Worker": 2,
+      "covey/core/serving.py::LoopbackServer.__init__::serve_thread": 1
+    },
+    "daemon_loop_threads": {
+      "covey/app/card_lanes.py::CardLanes._queue::_work": 1,
+      "covey/app/card_queue.py::CardActionQueue.submit::_work": 1,
+      "covey/app/detached.py::release_done::watch": 1,
+      "covey/app/directory_picker.py::DirectoryCache.request::read": 1,
+      "covey/app/invited_subagents.py::start_model_subagents::_run_subagents_batch_bg": 1,
+      "covey/app/launch_models.py::start_catalog_refresh::refresh": 1,
+      "covey/app/model_council.py::interject_council::_interject_worker": 1,
+      "covey/app/node_gateway.py::Gateway.run::serve_forever": 1,
+      "covey/app/runner.py::_serve::demux_signals": 1,
+      "covey/app/runner.py::_serve::guard_stop": 1,
+      "covey/app/runner.py::_serve::serve": 1,
+      "covey/app/steer_interrupt.py::SteerInterrupt.watch_unread::_watch": 1,
+      "covey/app/steering.py::Steering.hold_steer::_send_held": 1,
+      "covey/app/unified.py::UnifiedBridgeApp.main::keep_log": 1,
+      "covey/app/unified.py::UnifiedBridgeApp.main::serve": 1,
+      "covey/app/web_push_client.py::Worker.__init__::run": 1,
+      "covey/app/web_sync.py::OpLanes.put::drain": 1,
+      "covey/app/web_sync.py::WebSync._wait_stopping_on_close::_drain": 1,
+      "covey/app/web_terminal.py::PtySession.__init__::_read_loop": 1,
+      "covey/app/web_terminal.py::TerminalGateway.serve::_handle_client": 1,
+      "covey/app/web_terminal.py::TerminalGateway.serve::_watchdog_loop": 1,
+      "covey/backends/agy/bridge.py::AgyControl.interrupt::reap": 1,
+      "covey/backends/agy/bridge.py::StallWatch.start::run": 1,
+      "covey/backends/agy/transcript.py::NoteWatch.start::run": 1,
+      "covey/backends/claude/process.py::ClaudeProcess.__init__::_read": 1,
+      "covey/core/longtask.py::TaskMonitor.__init__::run": 1,
+      "covey/core/loops.py::supervised::run": 1,
+      "covey/core/node_agent.py::cmd_run::run": 1,
+      "covey/core/process.py::_watch_process::terminate_for_cancel": 1,
+      "covey/core/serving.py::serve_thread::serve_forever": 1,
+      "covey/core/store.py::_Notes.add::_run": 1,
+      "covey/feishu/event_spool.py::Spool.start::_run": 1,
+      "covey/feishu/events.py::consume_event_stream::guard": 1,
+      "covey/feishu/web_service.py::serve::accept": 1,
+      "covey/feishu/ws_intake.py::Intake._run_client::_watch": 1,
+      "covey/feishu/ws_intake.py::Intake._start::_run": 1,
+      "covey/service/boot.py::pid1_start::supervise": 1,
+      "covey/service/boot.py::watch::serve": 1,
+      "covey/service/manager.py::Manager.run::health_server": 1,
+      "covey/service/memguard.py::PulseThrottler.engage::_loop": 1,
+      "covey/service/memguard.py::cmd_daemon::serve": 1
+    },
+    "forbidden_primitives": {},
+    "resident_process_spawners": {
+      "covey/feishu/web_service.py::start": 1,
+      "covey/service/boot.py::_ManagerWatch._start": 1,
+      "covey/service/manager.py::Manager._start": 1,
+      "covey/service/manager.py::Manager._start_selfhost": 1,
+      "covey/service/manager.py::ensure_manager": 1,
+      "covey/service/memguard.py::cmd_daemon": 1,
+      "covey/service/memguard.py::spawn_daemon": 1
+    }
+  },
+  "default_prompt_injection": {
+    "system_rules": {
+      "ordinary_topic": 9452,
+      "butler": 15174,
+      "project_lead": 12375,
+      "total": 37001
+    },
+    "resume_fallback": {
+      "ordinary_topic": 5914,
+      "butler": 5988,
+      "project_lead": 908,
+      "total": 12810
+    },
+    "checkpoint_notes": {
+      "ordinary_topic": 66,
+      "butler": 66,
+      "project_lead": 0,
+      "total": 132
+    },
+    "turn_shells_and_rules_sent": {
+      "first_turn_shell": 95,
+      "resume_shell": 71,
+      "resume_rules_same": 120,
+      "total": 286
+    },
+    "grand_total_bytes": 50229
+  }
+}

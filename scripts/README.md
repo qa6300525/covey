@@ -25,6 +25,7 @@
 | `test_map.py` | 按改动选测试并运行；`run --full` 跑全量，`build` 重建测试地图（[测试与验收](../docs/testing.md)） |
 | `ci_retry_modules.py` | 全量失败后，从测试台账读出要重跑一遍的失败测试模块（CI 用） |
 | `golden_trace.py` | 记录测试让 Bridge 做了什么并比较两次记录，用来确认“不改行为”的改动真没改 |
+| `refinement_gate.py` | 反熵增硬门禁与零回退验收：量并检查常驻进程/线程零新增、默认提示词注入总字节进一退一，以及 `golden_trace.py` 与 `test_map.py` 串联校验（[测试与验收](../docs/testing.md#反熵增硬门禁与无回退验收)） |
 | `cross_release.py` | 让两个 release 的 Bridge 和任务进程通过 `runs/<任务键>/` 对话，检查跨版本兼容 |
 | `compat_report.py` | 用线上数据判断标了 `# compat(...)` 的兼容代码能不能删 |
 | `check_shim_compat.py` | 检查 `covey/core/device_shim.py` 只用标准库、能在 Python 3.9 上跑 |

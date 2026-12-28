@@ -102,6 +102,34 @@ python3 -B scripts/golden_trace.py compare $G/before $G/after --noise $G/before2
 
 搬模块或把名字移到别的模块之前，先跑 `python3 -B scripts/test_map.py patches <模块>`（`covey.app.detached`、`app.detached` 或文件路径都行）。它静态列出 `tests/` 里按这个模块的导入路径替换名字的地方（`mock.patch("模块.名字")`、`patch.object(模块, …)`、`patch.multiple`、`patch.dict`、`setattr`、写着 `"模块.名字"` 的字符串），格式是 `文件:行 方式 名字 (测试)`。运行时才拼出的目标列为 `dynamic`，要人看一眼。名字搬走后这些补丁不再生效，测试可能照样通过却不再测原来的东西，要一并改到新位置。给类的属性打的补丁跟着类走，不列出。
 
+### 反熵增硬门禁与无回退验收
+
+持续重构和演进守住三条可机检硬门禁，基线集中在 `tests/golden/anti_entropy_gates.json`，由 `tests/test_anti_entropy_gates.py` 与 `scripts/refinement_gate.py` 统一校验：
+
+1. **零新增常驻进程与守护线程**：
+   - 运行时在默认核心配置下枚举 `UnifiedBridgeApp.worker_targets()`（飞书启用与仅本地两档），新增任何未登记常驻线程名即失败。
+   - 静态 AST 扫描 `covey/` 与 `bin/` 中的常驻服务入口、所有 `def threads()` 提供者、`supervised` / `Worker` / `serve_thread` 调用、目标含持久循环（`while` / `serve_forever` / `serve` / `keep_log` / `supervise` / `health_server`）的 `threading.Thread`、常驻进程 `Popen` 启动器，并禁止引入 `multiprocessing.Process` / `ProcessPoolExecutor` / `start_new_thread`。
+   - 确需引入新常驻执行体时，优先复用已有循环或先退役旧常驻项（减一加一），再经评审同步更新基线。
+2. **默认提示词注入总字节进一退一**：
+   - 沿真实拼装链路测量普通话题、管家、专项负责人三类标准轮次在干净核心默认环境下的 UTF-8 字节数（经路径归一化消除机器差异）：系统/桥接规则（`Runs.bridge_rules(..., fresh=True)` 及管家 `butler_rules()` / 负责人 `lead_rules()`）、无系统通道续轮兜底（`resume_reminders` / `butler_resume_rules` / `lead_resume_rules` + `checkpoint_rules(resumed=True)`）、默认检查点尾注 `Runs._checkpoint_note`、标准首/续轮消息壳与 `RESUME_RULES_SAME`，以及四段汇总 `grand_total_bytes`。
+   - 单项与汇总均允许下降、禁止净增；精简后可运行 `python3 -B scripts/refinement_gate.py measure --write-baseline` 锁定更低水位。
+3. **历史回放与单测无回退**：
+   - 常规改动与单测无回退一键门禁（串联 `test_anti_entropy_gates`、`code_map.py --check`、`test_map.py run` 与改动文件 `pyflakes`，并在分支存在概念/预算脚本时自动串联）：
+
+```bash
+python3 -B scripts/refinement_gate.py check --diff origin/main --why "<原因>"
+```
+
+   - 不改行为重构（如底层契约统一、模块拆分、路径收口）在改前录两次基线并改后比对噪声校准回放，要求 `real differences: 0`（`ORDER` 与 `NOISE` 不计入；`SEQUENCE`、`THREADS`、`CONTENT`、`OUTCOME`、`MISSING` 任一即退出码 1 阻断）：
+
+```bash
+G=/absolute/golden/replay-gate   # 必须在仓库、$HOME 和 /tmp 之外
+# 改动前在基线树上录两次（before + before2）
+python3 -B scripts/refinement_gate.py replay-baseline --out "$G" --jobs 4 test_anti_entropy_gates test_prompts
+# 改动后录 after 并自动比对 --noise
+python3 -B scripts/refinement_gate.py replay-verify --out "$G" --jobs 4 test_anti_entropy_gates test_prompts
+```
+
 ### 卡片 JSON 金样
 
 `test_card_golden` 用真实的卡片构造函数画一组固定样本（任务卡、执行过程各状态及其增量写、启动卡、问题卡、代答面板、补充表单、恢复卡、回退卡、导出、换配置、本周用量、菜单面板），冻结时间（UTC+8），键排序后和 `tests/golden/cards.json`（仓库里是压缩的 `cards.json.xz`；`GOLDEN_CARDS=update` 写出 `cards.json`，用 `lzma` 压成 `.xz` 再删掉它）逐字节比较；不一致时列出新增、删除和变了的样本及第一处不同。
