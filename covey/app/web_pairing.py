@@ -10,7 +10,7 @@ from pathlib import Path
 
 from covey.app import project_lead, web_images, web_said
 from covey.app.web_said import NOT_ANSWERED  # turn.data answers' choice of a question the owner chose not to answer (data contract v4).
-from covey.app.answers import SKIPPED, question_must_owner
+from covey.app.answers import SKIPPED, is_lead_bounce, question_must_owner
 from covey.cards.question_cards import SET_ASIDE, aside_offered, question_context
 from covey.core import board_read, projects, triage, web_sync
 from covey.core.jobs import find_job_record, job_key, topic_job_records
@@ -450,7 +450,9 @@ def question_body(row, topic, count, project="", number=0, records=(), rows=(), 
     said = web_images.scrub("；".join("、".join(str(a) for a in (value.get("answers") if isinstance(value, dict) else [value]) or ())
                                       for value in answers.values()))
     state_word = QUESTION_STATES.get(status, "answered")
-    if state_word == "open" and triage.held(row):
+    if (state_word == "open" and triage.held(row)) or (
+        triage.state(row) == triage.HELD and (status == "submitting" or row.get("delivery_state") == "awaiting_ack")
+    ):
         state_word = "held"  # The lead has it first (COVEY_PROJECT_TRIAGE): not the owner's to answer, so not 等你 on the page.
     closed_at, closed_by = closed(row, state_word, records, rows)
     review = {}
@@ -478,7 +480,8 @@ def lesser(row, state, closed_by) -> dict:
 def closed(row, state, records=(), rows=()) -> tuple:
     """(closed_at, closed_by) of a question record whose web ``state`` is ``state`` (data contract v9): when it stopped waiting
     (epoch seconds, None when not known) and how. ``closed_by``: owner (answered), feedback (a 补充说明 alone or feedback on the
-    questions), skipped (每题都选了不回答), lead (the project's lead answered it, COVEY_PROJECT_TRIAGE), superseded (a later
+    questions), skipped (每题都选了不回答), lead (the project's lead answered it, COVEY_PROJECT_TRIAGE), lead_bounce (the lead
+    bounced it back to the member topic without reaching the owner), superseded (a later
     question of the topic folded it), stale (daily maintenance closed it), switched, rewound, lead_stop, web_stop or cancelled;
     "" while it is open or held. The time is the record's own (core/store.py SETTLED_STAMPS); a record from before it has none,
     so: an answer's follow-up task (``answer-<token>``) was created then, the lead's triage move, the newer question that folded
@@ -491,13 +494,15 @@ def closed(row, state, records=(), rows=()) -> tuple:
     if state == "answered":
         if found.get("state") == triage.ANSWERED:
             how = "steward" if isinstance(row.get("steward"), dict) else "lead"
+        elif is_lead_bounce(row):
+            how = "lead_bounce"
         elif row.get("response_kind") == "feedback":
             how = "feedback"
         else:
             how = "skipped" if all(each["choice"] == NOT_ANSWERED for each in answer_rows(row) or [{"choice": ""}]) else "owner"
         follow = next((record for record in records if record.get("message_id") == "answer-" + str(row.get("token") or "")), None)
         at = (moment(row.get("answered_at")) or moment((follow or {}).get("created_at"))
-              or (moment(found.get("at")) if how in ("lead", "steward") else 0.0))
+              or (moment(found.get("at")) if how in ("lead", "steward", "lead_bounce") else 0.0))
         return at or None, how
     if row.get("status") == "superseded":
         newer = next((other for other in rows if other.get("token") and other.get("token") == row.get("superseded_by")), None)
@@ -532,6 +537,7 @@ SETTLED_WORDS = {
     "skipped": "这题你已经{where}选了不回答（{at}）。要接着说，在这个话题里直接说一句。",
     "set_aside": "这组题你已经{where}点了先不管（{at}），每题记为不回答。要回答，先点撤销再答；或在这个话题里直接说一句。",
     "lead": "专项负责人已经替你答了（{at}）：{answer}。不对的话，在专项卡的分流记录里点「不对」，或在这个话题里直接说一句改过来。",
+    "lead_bounce": "专项负责人已经把这题打回原话题自查补齐（{at}），不需要你处理。还要补充的话，在这个话题里直接说一句。",
     "steward": "{who}已经按你的既有依据替你答了（{at}）：{answer}。要改主意，在原话题里直接说一句。",
     "superseded": "这组问题已经收起：话题后来又问了新的问题（{at}）。请答新的那组。",
     "stale": "这题放了太久，已被每日维护关掉（{at}）。要继续，在这个话题里直接说一句。",

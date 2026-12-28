@@ -1430,9 +1430,12 @@ def project_bounce(env, request):
         msg = str(exc)
         return reply(False, msg, **({"refused": "bounce_limit"} if "连续被打回" in msg else {}))
     acted(env, pid, request, "bounce")
+    if done["status"] == "uncertain":
+        return reply(False, f"{done['label']} 的打回指令已保存，但送达状态未确认：先用 topic_read 核对，别再打回一次。",
+                     status="uncertain", count=done["count"], limit=done["limit"])
     if done["status"] == "pending":
-        return reply(True, f"已把打回要求（第 {done['count']}/{done['limit']} 次）交给 {done['label']} 的任务进程，正在等它确认收到；"
-                     "已记在专项卡分流记录，未转给主人。", status="pending", count=done["count"], limit=done["limit"])
+        return reply(True, f"已把打回要求（待确认第 {done['count']}/{done['limit']} 次）交给 {done['label']} 的任务进程，正在等它确认收到；"
+                     "确认送达后会记入专项卡分流记录，未转给主人，先别重复打回。", status="pending", count=done["count"], limit=done["limit"])
     return reply(True, f"已打回给 {done['label']}（第 {done['count']}/{done['limit']} 次，未转给主人，已记在专项卡分流记录）："
                  "原话题将按要求自查、修复或补齐背景后继续推进。", status=done["status"], count=done["count"], limit=done["limit"])
 

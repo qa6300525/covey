@@ -1,5 +1,5 @@
 import type { ReportResponse, ReportTurn, SettingsAsks, SnapshotProject, SnapshotResponse, SnapshotTopic } from '@shared/api.interface';
-import { cacheShare, closedAt, sinceOf } from './reportData';
+import { cacheShare, closedAt, isLeadBounce, isOwnerClosed, sinceOf } from './reportData';
 import { PRESSING, type ToneKey } from './look.gen';
 import { byAsked, byNumberDesc, byRecent, isRunning, isWaiting, toneOf } from './lib';
 import { isStopped } from './topicText';
@@ -391,16 +391,17 @@ export function metrics(rep: ReportResponse | undefined, p: SnapshotProject, top
     inp += t.usage?.input ?? 0;
     if (t.started_at && (first === null || t.started_at < first)) first = t.started_at;
   }
-  // 你答过的题各等了多久（负责人代答、关掉的不算你回得慢）
-  const waits: number[] = (rep?.questions ?? [])
-    .filter((q) => q.asked_at && closedAt(q) && ['owner', 'feedback', 'skipped'].includes(q.closed_by || (q.answered_at ? 'owner' : '')))
+  // 你答过的题各等了多久（负责人代答、打回原话题、关掉的不算你回得慢）
+  const visibleQuestions = (rep?.questions ?? []).filter((q) => !isLeadBounce(q));
+  const waits: number[] = visibleQuestions
+    .filter((q) => q.asked_at && closedAt(q) && isOwnerClosed(q))
     .map((q) => (closedAt(q) ?? 0) - (q.asked_at ?? 0));
   return {
     work,
     tokens,
     cachePct: cacheShare(cache, inp),
     avgWait: waits.length ? waits.reduce((a: number, b: number) => a + b, 0) / waits.length : null,
-    questions: rep?.questions.length ?? 0,
+    questions: visibleQuestions.length,
     startedAt: p.started_at ?? first,
     per,
   };

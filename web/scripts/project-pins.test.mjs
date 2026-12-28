@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { OUTBOX_KINDS } from '../shared/api.interface.ts';
-import { byProjectStart, isEarlierProject, isPinnedProject, projectGroups, withProjectPinIntents } from '../client/src/cv/projectData.ts';
+import { byProjectStart, isEarlierProject, isPinnedProject, metrics, projectGroups, withProjectPinIntents } from '../client/src/cv/projectData.ts';
 import { pullPlan } from '../client/src/cv/opTrack.ts';
 import { projectPinShape } from '../server/modules/workbench/workbench.v4.ts';
 
@@ -103,4 +103,34 @@ test('前端接入：侧栏、专项一览、专项详情与看板均接入专�
     const guardIdx = code.indexOf('if (!snap) return null;');
     assert.ok(hookIdx > 0 && guardIdx > 0 && hookIdx < guardIdx, `${rel}: useProjectPinIntents 必须在 if (!snap) return null 之前调用`);
   }
+});
+
+test('P1-3：projectData.metrics 排除负责人打回原话题（lead_bounce / bounced），保留旧记录口径', () => {
+  const p = proj('p1', { started_at: 1000 });
+  const onlyBounce = {
+    project_key: 'p1',
+    turns: [],
+    questions: [
+      { token: 'b1', topic_key: 't1', state: 'answered', asked_at: 1100, answered_at: 1130, closed_at: 1130, closed_by: 'lead_bounce' },
+      { token: 'b2', topic_key: 't1', state: 'answered', asked_at: 1200, answered_at: 1245, closed_at: 1245, closed_by: 'bounced' },
+    ],
+  };
+  const mOnly = metrics(onlyBounce, p, []);
+  assert.equal(mOnly.avgWait, null);
+  assert.equal(mOnly.questions, 0);
+
+  const mixed = {
+    project_key: 'p1',
+    turns: [],
+    questions: [
+      { token: 'b1', topic_key: 't1', state: 'answered', asked_at: 1100, answered_at: 1130, closed_at: 1130, closed_by: 'lead_bounce' },
+      { token: 'l1', topic_key: 't1', state: 'answered', asked_at: 1150, answered_at: 1170, closed_at: 1170, closed_by: 'lead' },
+      { token: 'o1', topic_key: 't1', state: 'answered', asked_at: 1200, answered_at: 1260, closed_at: 1260, closed_by: 'owner' },
+      { token: 'f1', topic_key: 't1', state: 'answered', asked_at: 1300, answered_at: 1420, closed_at: 1420, closed_by: 'feedback' },
+      { token: 'leg', topic_key: 't1', state: '', asked_at: 1400, answered_at: 1580, closed_at: null, closed_by: '' },
+    ],
+  };
+  const mMix = metrics(mixed, p, []);
+  assert.equal(mMix.avgWait, 120);
+  assert.equal(mMix.questions, 4);
 });

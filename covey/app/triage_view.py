@@ -12,20 +12,43 @@ from covey.core.store import directory_store
 from covey.core.topics import topic_label
 
 
-def consecutive_bounces(state_dir, project, topic_id) -> int:
-    """Consecutive trailing ``bounced`` triage rows for ``topic_id`` in ``project`` since its last non-bounce triage row
-    or its last cleanly finished (``done``) turn."""
-    rows = project.get("triage") if isinstance(project, dict) and isinstance(project.get("triage"), list) else []
+def last_done_at(state_dir, topic_id) -> float:
+    """Epoch timestamp of the latest cleanly finished (``done``) turn for ``topic_id``, or 0.0."""
     topic = str(topic_id or "")
-    if not topic or not rows:
+    if not state_dir or not topic:
+        return 0.0
+    latest = 0.0
+    for job in topic_job_records(Path(state_dir), topic):
+        if job.get("status") == "done":
+            at = float(board_read.ended_at(job) or 0.0)
+            if at > latest:
+                latest = at
+    return latest
+
+
+def consecutive_bounces(state_dir, project, topic_id) -> int:
+    """Consecutive bounces for ``topic_id`` in ``project`` since its last reset event or cleanly finished (``done``)
+    turn. Reads the persistent per-topic ``bounce_streaks`` counter first (independent of the rolling 40-row display
+    list ``triage``); falls back to scanning ``triage`` only for legacy project records without an entry."""
+    topic = str(topic_id or "")
+    if not topic or not isinstance(project, dict):
         return 0
-    last_done_at = 0.0
-    if state_dir:
-        for job in topic_job_records(Path(state_dir), topic):
-            if job.get("status") == "done":
-                at = float(board_read.ended_at(job) or 0.0)
-                if at > last_done_at:
-                    last_done_at = at
+    done_at = last_done_at(state_dir, topic)
+    streaks = project.get("bounce_streaks")
+    if isinstance(streaks, dict) and topic in streaks:
+        entry = streaks.get(topic)
+        if not isinstance(entry, dict):
+            return 0
+        count = int(entry.get("count") or 0)
+        at = float(entry.get("at") or 0.0)
+        if count <= 0:
+            return 0
+        if done_at and at and at < done_at:
+            return 0
+        return count
+    rows = project.get("triage") if isinstance(project.get("triage"), list) else []
+    if not rows:
+        return 0
     count = 0
     for row in reversed(rows):
         if not isinstance(row, dict) or str(row.get("topic") or "") != topic:
@@ -33,7 +56,7 @@ def consecutive_bounces(state_dir, project, topic_id) -> int:
         if row.get("kind") != "bounced":
             break
         row_at = float(row.get("at") or 0.0)
-        if last_done_at and row_at and row_at < last_done_at:
+        if done_at and row_at and row_at < done_at:
             break
         count += 1
     return count

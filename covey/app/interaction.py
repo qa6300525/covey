@@ -104,7 +104,10 @@ def _resolve_live_question(cards, questions, ctx, job, data):
         if (record.get("job_id") != job.job_id or record.get("request_id") != data.get("requestId")
                 or record.get("delivery_state") != "awaiting_ack"):
             return None
-        return {**record, "delivery_state": "delivered"}
+        changes = {"delivery_state": "delivered"}
+        if record.get("status") == "uncertain":
+            changes["status"] = "answered"
+        return {**record, **changes}
     for path, _ in directory_store(ctx.state_dir / "questions").query(job_id=job.job_id):
         record = update_question(path, delivered)
         if record:
