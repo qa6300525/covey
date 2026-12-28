@@ -1025,11 +1025,11 @@ def _flush_lead_ledger(state_dir, path, record) -> bool:
 
         try:
             projects.update(state, pid, change_steward)
+        except (OSError, ValueError):
+            return False
         except KeyError:
             clear_pending()
             return True
-        except (OSError, ValueError):
-            return False
         clear_pending()
         return True
 
@@ -1073,11 +1073,11 @@ def _flush_lead_ledger(state_dir, path, record) -> bool:
 
     try:
         projects.update(state, pid, change_lead)
+    except (OSError, ValueError):
+        return False
     except KeyError:
         clear_pending()
         return True
-    except (OSError, ValueError):
-        return False
     clear_pending()
     return True
 

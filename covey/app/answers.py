@@ -310,23 +310,8 @@ def _answer_event(record) -> str:
 
 
 def is_lead_bounce(record) -> bool:
-    """Whether ``record`` was (or is being) bounced back to its member topic by a project lead (project_bounce).
-    Prioritizes actual submitted ``answer_event`` over stale triage intent so an owner answer after a failed
-    bounce escalation is never misclassified as a lead bounce."""
-    if not isinstance(record, Mapping) or record.get("steward"):
-        return False
-    ev = _answer_event(record)
-    if ev:
-        if ev.startswith("lead-bounce-"):
-            return True
-        if triage.state(record) != triage.BOUNCED:
-            return False
-    if triage.state(record) == triage.BOUNCED:
-        return True
-    tri = triage.of(record)
-    if tri.get("action") == "bounce" and (tri.get("state") == triage.HELD or tri.get("delivery_outcome") == "unconfirmed"):
-        return True
-    return False
+    """Whether ``record`` was (or is being) bounced back to its member topic by a project lead (project_bounce)."""
+    return triage.is_lead_bounce(record)
 
 
 def actual_submitter(record) -> str:

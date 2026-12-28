@@ -162,6 +162,13 @@ def cancel_reason_text(record) -> str:
     return f"{reason}：{note}" if reason and note else reason or note
 
 
+def _delivery_cancelled(record) -> bool:
+    """Whether ``record`` was withdrawn or cancelled before delivery confirmation (including answered+delivery_cancelled)."""
+    return (record.get("status") == "cancelled"
+            or record.get("delivery_cancelled") is True
+            or record.get("delivery_state") == "cancelled")
+
+
 def settled_title(record):
     """What came of a settled question in one line, whose question it is and where it went: ``#17 的提问 · 已回答 → #21
     有结果``, ``#16 的 2 道题 · 你提了反馈 → #25 又提了问题`` (not only 回答已送达 · 后续任务已完成, which says nothing of
@@ -177,15 +184,19 @@ def settled_title(record):
     if status == "answered" and record.get("response_kind") == SET_ASIDE:
         taken = record.get("continuation_job_id")
         return title + " · 你选了不处理" + (f" → 随 #{taken} 告诉了模型" if taken else "")
-    if status == "cancelled":
+    if _delivery_cancelled(record):
         reason = cancel_reason_text(record)
         return title + " · 已取消" + (" · " + reason if reason else "")
-    answer = "反馈" if record.get("response_kind") == "feedback" else "回答"
+    bounce = triage.is_lead_bounce(record)
+    answer = "负责人打回" if bounce else ("反馈" if record.get("response_kind") == "feedback" else "回答")
     if status == "submitting":
         return title + f" · {answer}已保存，正在发送"
     if status == "uncertain":
         return title + f" · {answer}已保存，送达未确认，请先核查，不会自动重复发送"
-    title += " · 你提了反馈" if answer == "反馈" else " · 已回答"
+    if bounce:
+        title += " · 负责人打回已发送" if delivery == "awaiting_ack" else " · 负责人已打回"
+    else:
+        title += " · 你提了反馈" if answer == "反馈" else " · 已回答"
     if delivery in FOLLOW_UP:
         follow_up = f"#{record['continuation_job_id']}" if record.get("continuation_job_id") else "后续任务"
         return title + f" → {follow_up} {FOLLOW_UP[delivery]}"
@@ -200,9 +211,21 @@ def settled_summary(record):
         asked = "\n\n".join("\n".join(filter(None, [question_lead(i, count, q), q["question"]]))
                             for i, q in enumerate(record["questions"]))
         return asked + f"\n\n这组问题没有回答。要补充的，写在 #{record.get('superseded_by_job')} 的问题卡上。"
+    cancelled_delivery = record.get("delivery_cancelled") is True or record.get("delivery_state") == "cancelled"
+    bounce = triage.is_lead_bounce(record)
     if record.get("response_kind") == "feedback":
         asked = "\n".join("- " + q["question"][:300] for q in record["questions"])
+        if _delivery_cancelled(record):
+            reason = cancel_reason_text(record)
+            what = "负责人打回" if bounce else "反馈"
+            return f"原问题：\n{asked}\n\n原问题已取消" + (f"（{reason}）" if reason else "") + f"，此前的{what}未生效。"
+        if bounce:
+            return f"原问题：\n{asked}\n\n负责人打回：\n{record['feedback']}\n\n原问题已退回话题自查补齐，未转给主人。"
         return f"原问题：\n{asked}\n\n你的反馈：\n{record['feedback']}\n\n原问题没有被回答，也不表示同意。"
+    if record.get("status") == "answered" and cancelled_delivery:
+        asked = "\n".join("- " + q["question"][:300] for q in record["questions"])
+        reason = cancel_reason_text(record)
+        return f"原问题：\n{asked}\n\n原问题已取消" + (f"（{reason}）" if reason else "") + "，此前的回答未生效。"
     if record.get("response_kind") == SET_ASIDE:
         asked = "\n".join("- " + q["question"][:300] for q in record["questions"])
         how = {SET_ASIDE: f"从“等你”里撤下了，话题下一轮开始时告诉模型；在那之前点“{RESTORE_LABEL}”，这张卡回到能答的样子。",
@@ -704,7 +727,7 @@ def settled_line(record):
     feedback = record.get("response_kind") == "feedback"
     if folded(record):
         answer = f"已收起：#{record.get('superseded_by_job')} 又提了问题，在新卡上回答"
-    elif status == "cancelled":
+    elif _delivery_cancelled(record):
         reason = cancel_reason_text(record)
         answer = "已取消" + (" · " + reason if reason else "")
     elif status == SET_ASIDE:
@@ -712,7 +735,11 @@ def settled_line(record):
     elif record.get("response_kind") == SET_ASIDE:
         answer = "你选了不处理" + (f" · 随 #{taken} 告诉了模型" if taken else "")
     else:
-        if feedback:
+        if triage.is_lead_bounce(record):
+            answer = ("负责人打回已发起，原问题退回自查补齐"
+                      if status in ("submitting", "uncertain") or delivery == "awaiting_ack"
+                      else "负责人已打回，原问题退回自查补齐")
+        elif feedback:
             answer = "你提了反馈，原问题没有回答"
         else:
             given = [" ".join("；".join((record.get("answers", {}).get(q["id"]) or {}).get("answers", [])).split())
@@ -742,6 +769,7 @@ def settled_peek(record):
     head, rest = opening(first.get("question") or "", QUESTION_WIDTH - 2 * len(header) - 2)
     head = head or compact_text(first.get("question") or "", 40)
     plain = (count == 1 and record.get("status") == "answered"
+             and not _delivery_cancelled(record)
              and record.get("response_kind") not in ("feedback", SET_ASIDE))
     body = ""
     if plain:  # The rest goes on from the opening, then the answer as the fold said it.

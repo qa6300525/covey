@@ -140,19 +140,27 @@ _CORE_GOAL_HABIT = re.compile(
 _DIRECTION_SCOPE = re.compile(
     r"长期约定|技术路线|路线选择|大方向|整体架构|架构选型|立项|砍需求|缩水|扩大范围|范围变更|排期|延期|截止时间"
 )
-_CLAUSE_SPLIT = re.compile(r"([，,。；;！？!?\n]|(?:但是|但|不过|而是|然而|还是))")
-_ASK_OR_CHANGE = re.compile(r"是否|要不要|会不会|能不能|是不是|需不需要|可不可以|该不该|应不应该|改为|调整为|换成|变更成|改成")
+_CLAUSE_SPLIT = re.compile(r"([，,。；;！？!?\n]|(?:但是|但|却|不过|而是|然而|并且|并|同时|且))")
+_ASK_OR_CHANGE = re.compile(
+    r"是否|要不要|会不会|能不能|是不是|需不需要|可不可以|该不该|应不应该|"
+    r"还是|或者|抑或|吗|[？?]|改为|调整为|换成|变更成|改成|缩到|扩到"
+)
+_DISCLAIMER_MOD = (
+    r"(?:(?:本|该|这个|当前|现有|原有|既定|任何|主人的|用户的|核心|专项|项目|产品|最终|整体|"
+    r"日常|每天|每日|平时|工作|交互|使用|验收|操作|协作|汇报)的?){0,3}"
+)
+_DISCLAIMER_OBJ = rf"{_DISCLAIMER_MOD}(?:目标{_GOAL_TECH_TAIL}|习惯|方向|路线|范围|排期|长期约定)"
 _NEGATED_DISCLAIMER = re.compile(
-    r"(?<![要会能是改该应])(?:并不|并未|不会|不能|不是|无须|无需|不必|不|未|非|没有|绝不|决不|避免)"
-    r"(?:会|要|去|再|主动|直接)?(?:改变|改动|更改|修改|调整|变更|影响|涉及|触及|动到|打破|重定|重写)"
-    r"[^，,。；;！？!?\n]{0,28}(?:目标|习惯|方向|路线|范围|排期|长期约定)"
-    r"|(?:保持|维持)[^，,。；;！？!?\n]{0,16}(?:目标|习惯|方向|路线|长期约定)[^，,。；;！？!?\n]{0,4}不变"
+    rf"(?<![要会能是改该应])(?:并不|并未|不会|不能|不是|无须|无需|不必|不|未|非|没有|绝不|决不|避免)"
+    rf"(?:会|要|去|再|主动|直接)?(?:改变|改动|更改|修改|调整|变更|影响|涉及|触及|动到|打破|重定|重写)"
+    rf"(?:到)?{_DISCLAIMER_OBJ}(?:(?:和|或|及|与|、){_DISCLAIMER_OBJ})?"
+    rf"|(?:保持|维持){_DISCLAIMER_OBJ}(?:(?:和|或|及|与|、){_DISCLAIMER_OBJ})?不变"
 )
 
 
 def _strip_disclaimers(text: str) -> str:
-    """Remove explicit clause-level disclaimers (e.g. '只改局部命名，不改变核心目标或日常习惯') while preserving
-    positive decision clauses or questions asking whether to change goals/habits."""
+    """Remove tight, single-object disclaimer phrases (e.g. '只改局部命名，不改变核心目标或日常习惯') while preserving
+    every positive decision, contrastive turn, or choice question in the same sentence."""
     if not text:
         return ""
     out = []
