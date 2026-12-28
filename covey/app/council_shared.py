@@ -79,8 +79,6 @@ def notify_sync(on_update) -> None:
 
 def topic_history_excerpt(state: Path, topic_id: str, *, exclude_last_user: bool = False) -> str:
     path = state / "topics" / str(topic_id) / "history.jsonl"
-    if not path.is_file():
-        return ""
     rows: list[tuple[str, str]] = []
     for line in history_lines(path):
         try:

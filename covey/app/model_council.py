@@ -2511,14 +2511,13 @@ def _run_chatroom_council_bg(
         council_shared.check_redaction(state, topic_id, "多模型讨论聊天室")
         last_said: dict[str, Any] = {}
         hpath = state / "topics" / str(topic_id) / "history.jsonl"
-        if hpath.is_file():
-            for hline in history_lines(hpath):
-                try:
-                    hrow = json.loads(hline)
-                except ValueError:
-                    continue
-                if isinstance(hrow, dict) and hrow.get("role") in ("user", "assistant") and str(hrow.get("content") or "").strip():
-                    last_said = hrow
+        for hline in history_lines(hpath):
+            try:
+                hrow = json.loads(hline)
+            except ValueError:
+                continue
+            if isinstance(hrow, dict) and hrow.get("role") in ("user", "assistant") and str(hrow.get("content") or "").strip():
+                last_said = hrow
         own_last = (last_said.get("role") == "user" and bool(record.get("message_id"))
                     and last_said.get("message_id") == record.get("message_id"))
         history_excerpt = council_shared.topic_history_excerpt(state, topic_id, exclude_last_user=own_last)
@@ -2763,14 +2762,13 @@ def _run_classic_council_bg(
         # in after it is never dropped).
         last_said: dict[str, Any] = {}
         hpath = state / "topics" / str(topic_id) / "history.jsonl"
-        if hpath.is_file():
-            for hline in history_lines(hpath):
-                try:
-                    hrow = json.loads(hline)
-                except ValueError:
-                    continue
-                if isinstance(hrow, dict) and hrow.get("role") in ("user", "assistant") and str(hrow.get("content") or "").strip():
-                    last_said = hrow
+        for hline in history_lines(hpath):
+            try:
+                hrow = json.loads(hline)
+            except ValueError:
+                continue
+            if isinstance(hrow, dict) and hrow.get("role") in ("user", "assistant") and str(hrow.get("content") or "").strip():
+                last_said = hrow
         own_last = (last_said.get("role") == "user" and bool(record.get("message_id"))
                     and last_said.get("message_id") == record.get("message_id"))
         history_excerpt = council_shared.topic_history_excerpt(state, topic_id, exclude_last_user=own_last)

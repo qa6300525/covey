@@ -586,7 +586,7 @@ class Collector:
         from covey.core import project_proposals, topic_gist
 
         files = [
-            file_stamp(state / "topics" / topic / "history.jsonl"),
+            history_stamp(state / "topics" / topic / "history.jsonl"),
             file_stamp(topic_file(state, topic)),
             file_stamp(state / "topics" / topic / "codex_session_id"),
         ]
@@ -601,7 +601,7 @@ class Collector:
                     track_records = topic_job_records(state, track, readonly=True, chat_id=chat)
                     if any(r.get("status") not in ENDED for r in track_records):
                         return None
-                    files.append(file_stamp(state / "topics" / track / "history.jsonl"))
+                    files.append(history_stamp(state / "topics" / track / "history.jsonl"))
                     files.append(file_stamp(topic_file(state, track)))
                     files.append(len(track_records))
         archived_entry = self.archived.get(topic)
@@ -647,7 +647,7 @@ class Collector:
         from covey.core.trace_store import trace_path
         questions = [row for _, row in directory_store(state / "questions").query(chat_id=chat, topic_id=topic)]
         files = [
-            file_stamp(state / "topics" / topic / "history.jsonl"),
+            history_stamp(state / "topics" / topic / "history.jsonl"),
             file_stamp(topic_file(state, topic)),
             file_stamp(state / "topics" / topic / "codex_session_id"),
         ]
@@ -1453,13 +1453,11 @@ class Collector:
         return look.record_tone(latest, seen=not unseen)
 
     def rows(self, state, topic) -> list:
-        """The user and assistant lines of the topic's history, from a cache that is read again when the file changed."""
+        """The user and assistant lines of the topic's history, from a cache that is read again when the active or archived files changed."""
         path = state / "topics" / topic / "history.jsonl"
-        try:
-            stat = path.stat()
-        except OSError:
+        stamp = history_stamp(path)
+        if stamp is None:
             return []
-        stamp = (stat.st_mtime_ns, stat.st_size)
         kept = self.shared.recall(self.history, topic)
         if kept and kept[0] == stamp:
             return kept[1]
@@ -2189,6 +2187,33 @@ def file_stamp(path):
     except OSError:
         return None
     return stat.st_ino, stat.st_mtime_ns, stat.st_size
+
+
+def history_stamp(path):
+    """Cache stamp covering both active ``history.jsonl`` and its ``history.jsonl.archive/`` segments.
+
+    Returns None only when neither the active file nor any archived segment exists.
+    """
+    path = Path(path)
+    active = file_stamp(path)
+    archive = path.parent / (path.name + ".archive")
+    archive_dir = file_stamp(archive)
+    if archive_dir is None:
+        return (active, None, ()) if active is not None else None
+    segments = []
+    try:
+        for entry in sorted(archive.iterdir(), key=lambda p: p.name):
+            if not entry.is_file() or entry.is_symlink():
+                continue
+            if entry.name.endswith(".jsonl") or entry.name.endswith(".jsonl.gz"):
+                seg = file_stamp(entry)
+                if seg is not None:
+                    segments.append((entry.name, seg))
+    except OSError:
+        pass
+    if active is None and not segments:
+        return None
+    return (active, archive_dir, tuple(segments))
 
 
 def settled(stamp, now=None) -> bool:
