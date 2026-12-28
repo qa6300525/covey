@@ -205,12 +205,16 @@ extract_artifacts = _extract_artifacts
 
 def invalidate_topic_cache(state_dir: Path | str, topic_id: str | None = None) -> None:
     """Clear cached topic subagent sync snapshots and directory index so live updates push immediately."""
+    with _LOCK:
+        _invalidate_topic_cache_locked(state_dir, topic_id)
+
+
+def _invalidate_topic_cache_locked(state_dir: Path | str, topic_id: str | None) -> None:
     s_str = str(state_dir)
     t_str = str(topic_id or "")
-    with _LOCK:
-        _PERSISTED_DIR_CACHE.pop(s_str, None)
-        for k in [k for k in _TOPIC_SYNC_CACHE if k[0] == s_str and (not t_str or k[1] == t_str)]:
-            _TOPIC_SYNC_CACHE.pop(k, None)
+    _PERSISTED_DIR_CACHE.pop(s_str, None)
+    for k in [k for k in _TOPIC_SYNC_CACHE if k[0] == s_str and (not t_str or k[1] == t_str)]:
+        _TOPIC_SYNC_CACHE.pop(k, None)
 
 
 def save_invited_subagent(
@@ -1015,6 +1019,16 @@ def evaluate_subagent_transition(
     return True, cur_epoch, cur_tid
 
 
+def _save_event_locked(state_dir: Path | str, path: Path, rec: dict[str, Any]) -> None:
+    if rec.get("source") == "event":
+        rec["file_size"] = _sync_event_turns_locked(state_dir, rec)
+    try:
+        _write_json_atomic(path, rec)
+    except OSError:
+        pass
+    _invalidate_topic_cache_locked(state_dir, rec.get("topic_id"))
+
+
 def apply_event(
     state_dir: Path | str,
     *,
@@ -1044,6 +1058,17 @@ def apply_event(
         incoming_epoch = int(raw_epoch) if raw_epoch is not None else None
         is_resumed = bool(data.get("resumed"))
         explicit_close = bool(data.get("explicit_close")) or raw_status == "shutdown"
+        # A reply received after interruption supplies evidence, not a new execution.
+        if cur_status == "interrupted" and data.get("returned_at") and not is_resumed and not explicit_close:
+            if cur.get("returned_at"):
+                return cur, False
+            conclusion = str(data.get("summary") or "").strip()[:CONCLUSION_CARD_MAX]
+            if conclusion:
+                cur["conclusion"] = conclusion
+                cur["artifacts"] = _extract_artifacts(conclusion) or cur.get("artifacts") or []
+            cur.update(returned_at=data["returned_at"], reported_to_parent_at=0)
+            _save_event_locked(state_dir, path, cur)
+            return cur, True
         inc_turn_id = str(data.get("turn_id") or data.get("turnId") or "").strip() or None
         cur_active_turn = str(cur.get("active_turn_id") or "").strip() or None
         closed_turns = list(cur.get("_closed_turn_ids") or ())
@@ -1196,13 +1221,7 @@ def apply_event(
             rec["harness"] = str(harness or cur.get("harness") or "")
         if cur.get("_step_ids"):
             rec["_step_ids"] = list(cur["_step_ids"])
-        if rec["source"] == "event":
-            rec["file_size"] = _sync_event_turns_locked(state_dir, rec)
-        try:
-            _write_json_atomic(path, rec)
-        except OSError:
-            pass
-    invalidate_topic_cache(state_dir, rec["topic_id"])
+        _save_event_locked(state_dir, path, rec)
     return rec, True
 
 

@@ -423,16 +423,18 @@ def subagent_message_info(home, conversation, index) -> dict | None:
     command = child_evidence.COMMAND.match(content)
     if command:
         return {"command_id": command[1]}
-    message = ""
+    message = content
     status = ""
-    for obj in _scan_json_objects(payload):
-        msg = obj.get("Message") or obj.get("message")
-        if isinstance(msg, str) and msg.strip():
-            message = msg.strip()
-            status = str(obj.get("Status") or obj.get("status") or "").lower()
-            break
-    if not message:
-        message = content
+    if content.startswith("{"):
+        try:
+            obj, _ = json.JSONDecoder().raw_decode(content)
+        except (ValueError, RecursionError):
+            obj = None
+        if isinstance(obj, dict):
+            msg = obj.get("Message") or obj.get("message")
+            if isinstance(msg, str) and msg.strip():
+                message = msg.strip()
+                status = str(obj.get("Status") or obj.get("status") or "").lower()
     return {"conversation_id": sender, "message": message, "status": status}
 
 
@@ -879,6 +881,7 @@ class AntigravityEventAdapter:
         self.top = None  # Highest root step_index printed by the running agy process; None until the first step_update.
         self.early = set()  # Step keys whose progress note NoteWatch already published before stream-json caught up.
         self.subagents = {}  # confirmed subagent conversation_id -> agent_state dict
+        self.segment_children = set()  # Includes linked progress even when the child's execution epoch is unknown.
         self.pending_subagent_steps = {}  # Unverified steps and messages, bounded per process.
         self.child_indices = {}
         self.root_ids = set()
@@ -938,7 +941,7 @@ class AntigravityEventAdapter:
         queue.append((kind, data, now))
 
     def _upsert_subagent(self, sub_id, now, *, name="", role="", description="", status="running",
-                         summary="", ended_at=None, reason="", returned=False, parent=""):
+                         summary="", ended_at=None, reason="", returned=False, parent="", dispatched=False):
         sub_id = str(sub_id or "").strip()
         if self.root(sub_id):
             return None
@@ -946,7 +949,10 @@ class AntigravityEventAdapter:
         new = cur is None
         if new:
             cur = {"id": sub_id, "name": str(name or role or sub_id[:8])[:80], "started_at": now,
-                   "status": "running", "run_epoch": self.segment, "usage_status": "unreported"}
+                   "status": "running", "usage_status": "unreported"}
+            # A native link proves parentage, not that this segment dispatched the child.
+            if dispatched:
+                cur["run_epoch"] = self.segment
             if parent:
                 cur["parent_id"] = parent
             if self.model:
@@ -955,6 +961,7 @@ class AntigravityEventAdapter:
             if db_path:
                 cur["rollout_path"] = db_path
             self.subagents[sub_id] = cur
+            self.segment_children.add(sub_id)
         previous = cur.copy()
         if name and cur["name"] in ("", "子任务", sub_id, sub_id[:8]):
             cur["name"] = str(name)[:80]
@@ -997,12 +1004,13 @@ class AntigravityEventAdapter:
         if not message or child_evidence.COMMAND.match(message):
             return
         if sid not in self.subagents:
-            parents = self.root_ids | ({self.conversation} if self.conversation else set())
+            parents = self.root_ids | ({self.conversation.lower()} if self.conversation else set())
             if not child_evidence.linked(self.directory(), sid, parents):
                 self.defer_child(sid, "message", info, now)
                 return
-            self._upsert_subagent(sid, now)
         if info.get("status") in ("running", "progress", "pending"):
+            if sid not in self.subagents:
+                self._upsert_subagent(sid, now)
             return
         if info.get("status") in ("failed", "error", "cancelled", "stopped"):
             reason = child_evidence.failure(message.encode())
@@ -1015,13 +1023,13 @@ class AntigravityEventAdapter:
                    if item["status"] == "running"}
         if not pending:
             return
-        found = child_evidence.reconcile(self.directory(), self.conversation, pending, min(pending.values()))
-        for sid, (reason, index) in found.items():
-            if reason == "message":
-                info = subagent_message_info(self.home, self.conversation, index)
-                if info and info.get("conversation_id") == sid:
-                    self.child_message(info, now)
-            else:
+        messages, errors = child_evidence.reconcile(self.directory(), self.conversation, pending, min(pending.values()))
+        for sid, index in messages.items():
+            info = subagent_message_info(self.home, self.conversation, index)
+            if info and info.get("conversation_id") == sid:
+                self.child_message(info, now)
+        for sid, reason in errors.items():
+            if self.subagents[sid]["status"] == "running":
                 self._upsert_subagent(sid, now, status="errored", reason=reason)
 
     def settle_children(self, now, reason):
@@ -1064,7 +1072,7 @@ class AntigravityEventAdapter:
             failed = ended(state) and (state != "DONE" or bool(info.get("error")))
             if type(index) is int:
                 self.child_indices.setdefault(sid, index if not parent else 0)
-            self._upsert_subagent(sid, now, name=name, role=role, description=desc, parent=parent,
+            self._upsert_subagent(sid, now, name=name, role=role, description=desc, parent=parent, dispatched=True,
                                   status="errored" if failed else "running", reason="dispatch_failed" if failed else "")
 
     def _apply_subagent_step(self, sub_id, step, now):
@@ -1244,6 +1252,7 @@ class AntigravityEventAdapter:
             self.steps.finish(key, False, now)
         self.open.clear()
         self.pending_subagent_steps.clear()
+        self.segment_children.clear()
         self.notes.to_notes(now)
         self.segment += 1
         self.top = None
@@ -2918,9 +2927,10 @@ class AgyControl:
             return "", []
         words = "\n\n".join(text for text, _ in pending)
         if self.child_grace and self.adapter:
-            missing = [sid for sid, item in self.adapter.subagents.items()
-                       if item.get("end_reason") == "steer_cut" and not item.get("returned_at")
-                       and item.get("run_epoch") == self.adapter.segment]
+            with self.adapter.lock:
+                missing = [sid for sid, item in self.adapter.subagents.items()
+                           if item.get("end_reason") == "steer_cut" and not item.get("returned_at")
+                           and sid in self.adapter.segment_children]
             if missing:
                 words = ("切换前未收到回传的子 Agent（已中断）：" + "、".join(missing)
                          + "。先核对已有结果和副作用，不要自动重派。\n\n" + words)

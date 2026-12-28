@@ -1647,6 +1647,95 @@ class ChildLifecycleReplay(unittest.TestCase):
         self.assertIn("已收到回传", core_subagents.prompt_block(self.state, self.topic))
         self.assertEqual(self.job.tool_trace.steps["agent-" + self.other]["status"], "failed")
 
+    def link_child(self):
+        self.make_db(self.child)
+        self.row(self.child, 0, 101, f'[Message] sender={self.root} content={{"Prompt":"read","TypeName":"research"}}')
+
+    def late_return_next_turn(self, *, cut):
+        self.link_child()
+        self.launch(self.child)
+        self.result()
+        first = self.check(self.child, "interrupted", "parent_finished")
+        self.assertIn(self.child, core_subagents.prompt_block(self.state, self.topic))
+        before, = core_subagents.list_persisted(self.state, self.topic)
+        self.assertTrue(before["reported_to_parent_at"])
+
+        # After result the old stream is closed. Only the native databases and the record survive.
+        self.bind("agy")
+        self.adapter = AntigravityEventAdapter(self.emit)
+        self.adapter.home, self.adapter.conversation = self.state, self.root
+        if cut:
+            self.adapter.stopped(time.time())
+        answer = "late answer in reports/child.md"
+        with patch("time.time", return_value=first["ended_at"] + 60):
+            self.message(6, self.child, answer)
+        after, = core_subagents.list_persisted(self.state, self.topic)
+        self.assertTrue(after.get("returned_at"))
+        late = self.check(self.child, "interrupted", "parent_finished")
+        cards, turns = core_subagents.sync_topic_subagents(self.state, self.topic, [])
+        for item in (late, self.job.agents[self.child], after, cards[0]):
+            self.assertEqual((item["run_epoch"], item["ended_at"]), (0, before["ended_at"]))
+        self.assertEqual(after["started_at"], before["started_at"])
+        self.assertEqual(after["conclusion"], answer)
+        self.assertEqual(after["artifacts"], ["reports/child.md"])
+        self.assertEqual(turns[self.child][-1]["body"], answer)
+        self.assertEqual(after["reported_to_parent_at"], 0)
+        self.assertIn("已收到回传", core_subagents.prompt_block(self.state, self.topic))
+        self.message(7, self.child, "duplicate")
+        self.assertEqual(core_subagents.prompt_block(self.state, self.topic), "")
+
+    def test_agy_late_return_next_turn(self):
+        self.late_return_next_turn(cut=False)
+
+    def test_agy_late_return_after_next_turn_cut(self):
+        self.late_return_next_turn(cut=True)
+
+    def test_agy_linked_reply_without_invoke_emits_only_completion(self):
+        self.link_child()
+        with patch.object(self.adapter, "emit", wraps=self.emit) as emit:
+            self.message(6, self.child, "native reply")
+        states = [data for (kind, data), _ in emit.call_args_list if kind == "agent_state"]
+        self.assertEqual([data["status"] for data in states], ["completed"])
+        self.assertNotIn("run_epoch", states[0])
+        self.check(self.child, "completed", "child_reply")
+
+    def test_agy_linked_progress_hands_off_without_claiming_new_epoch(self):
+        self.link_child()
+        self.adapter.stopped(time.time())
+        with patch("threading.Timer") as timer:
+            control = self.control()
+            self.message(6, self.child, '{"Message":"partial","Status":"running"}')
+            self.assertEqual(self.job.agents[self.child]["status"], "running")
+            self.assertEqual(self.job.agents[self.child]["run_epoch"], 0)
+            control.steer("next", "event")
+            timer.call_args.args[1]()
+            self.result("ERROR")
+            self.assertIn(self.child, control.take()[0])
+
+    def test_agy_parent_delivery_precedes_child_shutdown_error(self):
+        self.launch(self.child, self.other)
+        for sid in (self.child, self.other):
+            self.make_db(sid)
+            self.row(sid, 9, 17, "SIGINT")
+        self.message(5, self.child, '{"Message":"delivered","Status":"completed"}', emit=False)
+        self.message(6, self.other, '{"Message":"partial","Status":"running"}', emit=False)
+        self.result()
+        agent = self.check(self.child, "completed", "child_reply")
+        self.assertEqual(agent["summary"], "delivered")
+        self.assertTrue(agent["returned_at"])
+        self.assertEqual(self.check(self.other, "failed", "native_error")["status"], "errored")
+
+    def test_agy_plain_text_preserves_json_examples(self):
+        from covey.backends.agy.bridge import subagent_message_info
+        self.launch(self.child, self.other)
+        for i, (sid, status) in enumerate(((self.child, "error"), (self.other, "running")), 5):
+            with self.subTest(status=status):
+                text = 'Reviewed log: ' + json.dumps({"message": "example", "status": status})
+                self.message(i, sid, text)
+                info = subagent_message_info(self.state, self.root, i)
+                self.assertEqual((info["message"], info.get("status")), (text, ""))
+                self.assertEqual(self.check(sid, "completed", "child_reply")["summary"], text)
+
     def test_parent_failure_reconciles_unstreamed_delivery_only(self):
         self.launch(self.child, self.other)
         self.message(5, self.child, "already delivered", emit=False)

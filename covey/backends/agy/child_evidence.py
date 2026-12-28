@@ -36,7 +36,9 @@ def envelope(payload):
     match = ENVELOPE.search(text)
     if not match or "content=" in text[:match.start()]:
         return None, ""
-    content = text[match.end():].partition("content=")[2].split("\x00", 1)[0].strip()
+    tail = text[match.end():].lstrip()
+    # Older native rows put the JSON body immediately after sender.
+    content = (tail if tail.startswith("{") else tail.partition("content=")[2]).split("\x00", 1)[0].strip()
     return match[1].lower(), content
 
 
@@ -64,8 +66,8 @@ def failure(payload):
 def reconcile(directory, root, pending, first_index):
     """Read bounded native evidence only. Never infer delivery from parent success or a model draft."""
     if not directory or not UUID.fullmatch(root or ""):
-        return {}
-    found = {}
+        return {}, {}
+    messages, errors = {}, {}
     try:
         with reader(directory, root) as db:
             for idx, payload in db.execute(
@@ -75,7 +77,7 @@ def reconcile(directory, root, pending, first_index):
                     continue
                 sender, text = envelope(payload)
                 if sender in pending and idx >= pending[sender] and not COMMAND.match(text):
-                    found.setdefault(sender, ("message", idx))
+                    messages.setdefault(sender, idx)
     except (sqlite3.Error, OSError, ValueError):
         pass
     for sid in pending:
@@ -86,7 +88,7 @@ def reconcile(directory, root, pending, first_index):
                 row = db.execute("SELECT step_type,substr(step_payload,1,?) FROM steps ORDER BY idx DESC LIMIT 1",
                                  (LIMIT,)).fetchone()
                 if row and row[0] == 17:
-                    found[sid] = (failure(row[1] or b""), None)
+                    errors[sid] = failure(row[1] or b"")
         except (sqlite3.Error, OSError, ValueError):
             continue
-    return found
+    return messages, errors

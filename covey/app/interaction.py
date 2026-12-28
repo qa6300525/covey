@@ -290,12 +290,15 @@ class Interaction:
                         rec, accepted = None, True
                     if not accepted:
                         return False
-                    if isinstance(rec, dict) and "run_epoch" in rec:
-                        rec_epoch = int(rec["run_epoch"])
+                    if isinstance(rec, dict):
+                        rec_epoch = int(rec.get("run_epoch") or 0)
                         if raw_epoch is not None:
                             offsets[sid] = rec_epoch - int(raw_epoch)
                         eff_data["run_epoch"] = rec_epoch
-                        for field in ("end_reason", "returned_at", "last_activity_at"):
+                        status = rec["status"]
+                        if eff_data.get("status") != "shutdown":
+                            eff_data["status"] = {"failed": "errored", "preparing": "pendingInit"}.get(status, status)
+                        for field in ("end_reason", "returned_at", "last_activity_at", "ended_at", "started_at"):
                             if field in rec:
                                 eff_data[field] = rec[field]
                 if not trace.accept(kind, eff_data):
