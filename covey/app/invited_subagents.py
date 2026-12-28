@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait as wait_futures
-import dataclasses
 import logging
 import os
 from pathlib import Path
@@ -14,15 +13,14 @@ import uuid
 from covey.app import council_shared, project_loop
 from covey.app.runtime import supplement_target_of
 from covey.backends.claude.sessions import ClaudeSessionStore
-from covey.core import model_council as store_mc, model_health, queued_inputs, subagents as core_subagents
+from covey.core import model_council as store_mc, queued_inputs, subagents as core_subagents, subsession
 from covey.core.attachments import message_words
-from covey.core.harness import JobCancelled, RunCallbacks, RunInputs, RunRequest, TOOL_LIMIT, normalize_run_result
+from covey.core.harness import JobCancelled, RunCallbacks, normalize_run_result
 from covey.core.history_storage import append_history
 from covey.core.jobs import job_key
 from covey.core.menu_choice import harness_of
-from covey.core.process import process_identity, stop_group
+from covey.core.process import process_identity
 from covey.core.protocol import STEP_TITLES
-from covey.core.state import ensure_private_dir
 from covey.core.steer import SteerRefused, SteerUncertain
 from covey.core.topics import remember_topic_message
 
@@ -42,7 +40,7 @@ MAX_INVITED_MODELS = 6
 # Seconds stop_group waits after each signal when the owner stops a subagent (as backends/claude/process.py close).
 STOP_GRACE = 3
 # A failed subagent's ``end_reason`` (data contract v37): the error codes the page has words for, others are "error".
-END_REASONS = frozenset({"timeout", "rate_limited", "quota_exhausted", "server_fault", "authentication_error", "region_blocked"})
+END_REASONS = subsession.RETRYABLE_END_REASONS
 
 _LOCK = threading.Lock()
 _SUBAGENT_STOPS: dict[str, threading.Event] = {}
@@ -84,14 +82,8 @@ def _batch_ended(topic_id: str) -> None:
 
 
 def end_reason(code: str, status: str = "") -> str:
-    """Why a subagent failed, as the page words it: a time limit, whatever the Harness calls it (Claude Code's
-    ``background_timeout``/``settle_timeout``, a ``timed_out`` outcome), is ``timeout``; a code the page has no
-    words for is ``error``."""
-    if code in END_REASONS:
-        return code
-    if status == "timed_out" or code.endswith("_timeout"):
-        return "timeout"
-    return "error"
+    """Why a subagent failed, as the page words it: delegated to ``core/subsession.normalize_end_reason``."""
+    return subsession.normalize_end_reason(code, status)
 
 
 def _subagent_prompt(
@@ -403,7 +395,13 @@ def _run_one_invited_subagent(
 
     target_app = (getattr(env.topics, "apps", None) or {}).get(harness)
     base_timeout = int(target_app.harness.context.timeout or 0) if target_app is not None else 0
-    eff_timeout = max(base_timeout, SUBAGENT_TIMEOUT) if base_timeout > 0 else SUBAGENT_TIMEOUT
+    policy = subsession.permission_for(subsession.KIND_INVITED)
+    budget = subsession.BudgetLimits(
+        timeout_seconds=SUBAGENT_TIMEOUT,
+        wrap_up_lead_seconds=WRAP_UP_LEAD,
+        max_concurrency=MAX_INVITED_MODELS,
+    )
+    eff_timeout = subsession.effective_timeout(base_timeout, budget)
     full_prompt = _subagent_prompt(
         label, htitle, topic_title, workdir, local_facts, history_excerpt, user_prompt, peer_labels, eff_timeout
     )
@@ -448,40 +446,25 @@ def _run_one_invited_subagent(
 
     base_tctx = target_app.harness.context
     backend = target_app.harness.backend
-    norm = getattr(backend, "normalize_model_settings", None)
-    if callable(norm):
-        try:
-            model_id, effort = norm(base_tctx, model_id, effort)
-        except ValueError:
-            effort = ""
-
-    # The Harness's own permission settings hold for its subagents too (its sandbox, whether it skips permission
-    # prompts): a subagent is not given more than the Harness it runs on was set up with.
-    clean_opts = {
-        k: v for k, v in dict(base_tctx.options or {}).items()
-        if k not in (TOOL_LIMIT, "mcp_config", "fork_session", "fork_at", "resume_at")
-    }
-
-    cwd = workdir if (workdir is not None and workdir.is_dir()) else base_tctx.default_workdir
-    cwd_of[0] = cwd
-    sub_run_dir = state / "subagents" / "runs" / sub_id
-    ensure_private_dir(sub_run_dir)
-
-    sub_ctx = dataclasses.replace(
-        base_tctx,
-        workdir=cwd,
-        state_dir=state,
-        history_path=sub_run_dir / "history.jsonl",
-        session_path=sub_run_dir / "session_id",
+    spec = subsession.SubSessionSpec(
+        session_key=sub_id,
+        kind=subsession.KIND_INVITED,
+        harness=harness,
         model=model_id,
         effort=effort,
-        timeout=eff_timeout,
-        options=clean_opts,
-        topic_id="",
-        reply_to_message_id="",
-        device="",
-        remote_workdir="",
+        workdir=workdir,
+        run_dir=state / "subagents" / "runs" / sub_id,
+        permission=policy,
+        budget=subsession.BudgetLimits(
+            timeout_seconds=eff_timeout,
+            wrap_up_lead_seconds=WRAP_UP_LEAD,
+            max_concurrency=MAX_INVITED_MODELS,
+        ),
+        ownership=subsession.DeliveryOwnership(owner_topic=topic_id),
     )
+    sub_ctx, model_id, effort = council_shared.prepare_subsession_context(base_tctx, backend, state, spec)
+    cwd = sub_ctx.workdir
+    cwd_of[0] = cwd
 
     def on_session(sid: str) -> None:
         sid_s = str(sid or "").strip()
@@ -498,11 +481,8 @@ def _run_one_invited_subagent(
     def on_control(ctrl: Any) -> None:
         with _LOCK:
             _SUBAGENT_CONTROLS[sub_id] = ctrl
-        if stop_event.is_set() and ctrl is not None:
-            try:
-                ctrl.close()
-            except Exception as exc:  # The stop flag already owns cancellation; backend controls may reject close.
-                logging.getLogger(__name__).warning("subagent late control close failed: %s", type(exc).__name__)
+        if stop_event.is_set():
+            council_shared.close_subsession_control(ctrl, "subagent late")
 
     def on_process(proc: Any) -> None:
         with _LOCK:
@@ -529,16 +509,7 @@ def _run_one_invited_subagent(
     def on_event(kind: str, data: dict[str, Any], control: Any = None) -> None:
         now_ts = int(time.time())
         if kind in ("question", "user_question"):
-            req_id = data.get("request_id")
-            ctrl = control or _SUBAGENT_CONTROLS.get(sub_id)
-            if ctrl is not None and req_id is not None:
-                try:
-                    ctrl.reject_question(
-                        req_id,
-                        "当前在后台子 Agent 模式运行，无法向用户弹窗提问；请直接结合代码与日志做最合理的工程判断并继续完成任务。",
-                    )
-                except Exception as exc:  # A backend may already have retired this question; leave the read-only turn running.
-                    logging.getLogger(__name__).warning("subagent question rejection failed: %s", type(exc).__name__)
+            council_shared.reject_subsession_question(data, control, _SUBAGENT_CONTROLS.get(sub_id), policy)
             return
         try:
             force_now = False
@@ -637,20 +608,21 @@ def _run_one_invited_subagent(
             logging.getLogger(__name__).warning("subagent wrap-up steer failed: %s", type(exc).__name__)
 
     wrap_timer = None
-    if eff_timeout - WRAP_UP_LEAD > 0:
-        wrap_timer = threading.Timer(eff_timeout - WRAP_UP_LEAD, wrap_up)
+    wrap_delay = subsession.wrap_up_delay(eff_timeout, budget)
+    if wrap_delay > 0:
+        wrap_timer = threading.Timer(wrap_delay, wrap_up)
         wrap_timer.daemon = True
         wrap_timer.start()
     try:
         res = normalize_run_result(
             backend.run(
-                RunRequest(
-                    context=sub_ctx,
-                    prompt=full_prompt,
+                council_shared.build_subsession_request(
+                    sub_ctx,
+                    full_prompt,
                     session_id=None,
-                    on_progress=None,
                     callbacks=callbacks,
-                    inputs=RunInputs(cancel_event=stop_event, run_id=run_uuid),
+                    stop_event=stop_event,
+                    run_id=run_uuid,
                     instructions="",
                 )
             )
@@ -659,10 +631,9 @@ def _run_one_invited_subagent(
         outcome = res.outcome
         fail_code = str(getattr(outcome, "error_code", "") or "")
         final_text = str(res.text or "").replace("\x00", "").strip()
-        if not res.is_error:
-            model_health.observe(state, harness, model_id, status="responded", error="", cooldown=False)
-        elif fail_code in model_health.FAILOVER_CODES:
-            model_health.observe(state, harness, model_id, status="failed", error=fail_code, cooldown=True)
+        council_shared.observe_subsession_health(
+            state, harness, model_id, ok=not res.is_error, error_code=fail_code
+        )
 
         if res.session_id:
             seen_session[0] = str(res.session_id)
@@ -913,13 +884,18 @@ def _hand_over(
         council_shared.notify_sync(on_update)
         return True
 
-    queued = app.submission.enqueue_chat_job(
-        where,
-        handoff_prompt,
-        chat,
-        handoff_msg_id,
-        prompt_content=handoff_prompt,
-        sender_id=owner,
+    queued = council_shared.enqueue_topic_continuation(
+        app,
+        state,
+        council_shared.ContinuationTarget(
+            chat_id=chat,
+            topic_id=topic_id,
+            message_id=handoff_msg_id,
+            text=handoff_prompt,
+            owner=owner,
+            ownership=subsession.DeliveryOwnership(owner_topic=topic_id, chat_id=chat),
+        ),
+        where=where,
     )
     if queued is None:
         return False
@@ -1084,15 +1060,6 @@ def start_model_subagents(
     return f"已派子 Agent {names_str} 开始工作"
 
 
-def _stop_process(proc) -> None:
-    """stop_group on a stop thread. Only an OSError (the group is gone, not ours) is let be: a mistake here raised a
-    TypeError the old ``except Exception`` hid, and no stop ever signalled the process (T86 体检第 4 条)."""
-    try:
-        stop_group(proc, STOP_GRACE)
-    except OSError:
-        pass
-
-
 def _halt_one_subagent(state: Path, topic_id: str, sub_id: str) -> bool:
     with _LOCK:
         sev = _SUBAGENT_STOPS.get(sub_id)
@@ -1104,18 +1071,17 @@ def _halt_one_subagent(state: Path, topic_id: str, sub_id: str) -> bool:
             tset.discard(sub_id)
             if not tset:
                 _TOPIC_SUBAGENTS.pop(topic_id, None)
-    if sev is not None:
-        sev.set()
-    if ctrl is not None:
-        try:
-            ctrl.close()
-        except Exception as exc:  # Still signal the process group when closing its backend control fails.
-            logging.getLogger(__name__).warning("subagent control close failed: %s", type(exc).__name__)
+    subsession.trigger_stop(sev, "stop")
+    council_shared.close_subsession_control(ctrl, "subagent")
     if proc is not None:
         # Off the caller's thread (a web op stopping several): SIGTERM to the run's group, SIGKILL after STOP_GRACE.
         # The backend stops it too once it sees the stop event; this is for one that does not.
-        threading.Thread(target=_stop_process, args=(proc,), name=f"at-subagent-stop-{sub_id[:12]}",
-                         daemon=True).start()
+        threading.Thread(
+            target=council_shared.stop_subsession_process,
+            args=(proc, STOP_GRACE),
+            name=f"at-subagent-stop-{sub_id[:12]}",
+            daemon=True,
+        ).start()
     existing = next((x for x in core_subagents.list_persisted(state, topic_id) if x.get("thread_id") == sub_id), None)
     if existing is None or existing.get("status") not in core_subagents.ACTIVE_STATUSES:
         return sev is not None

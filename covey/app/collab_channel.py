@@ -23,7 +23,7 @@ import time
 from pathlib import Path
 
 from covey.app.switch_handoff import refused_session
-from covey.core import collab
+from covey.core import collab, subsession
 from covey.core.session_guard import session_is_blocked
 from covey.core.harness import backend_capabilities
 from covey.core.history_storage import recent_history
@@ -37,6 +37,7 @@ from covey.core.text import cut
 from covey.core.topics import read_topic, topic_file
 
 FIELD = "collab_channel"  # A channel's topic.json: {collab, helper, integrator, opened_at}.
+POLICY = subsession.permission_for(subsession.KIND_COLLAB_ASK)
 # The helper's binding the channel takes (app/forks.py takes the same of a fork's source).
 BINDING = ("harness_id", "model", "effort", "model_settings_snapshot", "work_mode", "workspace_name", "workdir",
            "redaction")
@@ -185,13 +186,16 @@ def fork_start(harness, log, ctx, job, history_snapshot):
         upsert_job_record(ctx.state_dir, job.message_id, **{EVIDENCE: evidence})
     except OSError as exc:
         log(f"collab evidence not recorded job=#{job.job_id}: {type(exc).__name__}")
+    harness_name = str(getattr(getattr(harness, "spec", None), "name", "") or "")
     if plan:
-        options = {key: value for key, value in plan.items() if key in ("fork_session", "fork_at")}
+        extra = {key: value for key, value in plan.items() if key in ("fork_session", "fork_at")}
+        options = subsession.build_options(ctx.options, POLICY, harness_name, extra=extra)
         log(f"collab fork job=#{job.job_id} helper={helper[:12]} at={'entry' if plan.get('fork_at') else 'end'}")
-        return dataclasses.replace(ctx, options={**ctx.options, **options}), history_snapshot
+        return dataclasses.replace(ctx, options=options), history_snapshot
     log(f"collab record only job=#{job.job_id} helper={helper[:12]} trail={len(read)}")
     rows = recent_history(topic_file(Path(ctx.state_dir), helper).parent / "history.jsonl")
-    options = {**ctx.options, RECORD_ONLY: True, **({TRAIL_TEXT: read} if read else {})}
+    extra = {RECORD_ONLY: True, **({TRAIL_TEXT: read} if read else {})}
+    options = subsession.build_options(ctx.options, POLICY, harness_name, extra=extra)
     return dataclasses.replace(ctx, options=options), [*rows, *(history_snapshot or [])]
 
 

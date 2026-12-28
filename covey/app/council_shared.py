@@ -1,20 +1,25 @@
-"""多模型讨论与受邀子 Agent 共用的只读话题事实提取、脱敏门禁与同话题发起互斥锁。"""
+"""统一子执行会话（SubSession）的共用派发、上下文构建、健康观测、停止清理与话题事实提取。"""
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import json
 import logging
 from pathlib import Path
 import threading
 from types import SimpleNamespace
+from typing import Any
 
-from covey.core import project_memory, projects
+from covey.core import model_health, project_memory, projects, subsession
 from covey.core.checkpoint import checkpoint_delivery, checkpoint_steps, read_checkpoint
-from covey.core.history_storage import history_lines
+from covey.core.harness import RunCallbacks, RunInputs, RunRequest
+from covey.core.history_storage import append_history, history_lines
 from covey.core.jobs import job_key, topic_job_records
+from covey.core.process import stop_group
 from covey.core.redaction import topic_redaction
-from covey.core.state import read_object
+from covey.core.state import ensure_private_dir, read_object
 from covey.core.statuses import ENDED
+from covey.core.topics import remember_topic_message
 
 HISTORY_TURNS = 12
 HISTORY_CHARS = 22000
@@ -23,15 +28,23 @@ _START_LOCK = threading.Lock()
 # Topics currently inside start_council / start_model_subagents validation-and-write critical section (guards TOCTOU).
 _STARTING_TOPICS: set[str] = set()
 
-_ERROR_ZH = {
-    "rate_limited": "上游限流已跳过",
-    "quota_exhausted": "额度耗尽已跳过",
-    "region_blocked": "地区受限已跳过",
-    "authentication_error": "鉴权失败已跳过",
-    "server_fault": "服务超时或故障已跳过",
-    "timeout": "响应超时已跳过",
-    "stopped": "已停止",
-}
+_ERROR_ZH = subsession.ERROR_ZH
+
+
+@dataclasses.dataclass(frozen=True)
+class ContinuationTarget:
+    """Immutable specification for enqueuing a sub-session ask or parent-topic continuation turn."""
+
+    chat_id: str
+    topic_id: str
+    message_id: str
+    text: str
+    owner: str = ""
+    ownership: subsession.DeliveryOwnership | None = None
+    write_history: bool = False
+    dedup_history: bool = False
+    check_precheck: bool = False
+    require_topic_match: bool = True
 
 
 @contextlib.contextmanager
@@ -60,13 +73,203 @@ def check_redaction(state: Path, topic_id: str, action: str) -> None:
 
 
 def human_error(code: str, detail: str = "") -> str:
-    if code in _ERROR_ZH:
-        return _ERROR_ZH[code]
-    if detail:
-        return detail[:120]
-    if code and code not in ("error", "root_failed", "unknown"):
-        return code[:120]
-    return "未能返回结果"
+    return subsession.human_error(code, detail)
+
+
+def observe_subsession_health(
+    state: Path,
+    harness: str,
+    model: str,
+    *,
+    ok: bool,
+    error_code: str = "",
+) -> None:
+    """Record sub-session outcome into ``core/model_health`` under the unified failover rule."""
+    should_observe, cooldown = subsession.health_observation(ok, error_code)
+    if not should_observe:
+        return
+    model_health.observe(
+        state,
+        harness,
+        model,
+        status="responded" if ok else "failed",
+        error="" if ok else error_code,
+        cooldown=cooldown,
+    )
+
+
+def prepare_subsession_context(
+    base_ctx: Any,
+    backend: Any,
+    state: Path,
+    spec: subsession.SubSessionSpec,
+    *,
+    extra_options: dict[str, Any] | None = None,
+) -> tuple[Any, str, str]:
+    """Build an isolated ``BridgeContext`` enforcing ``spec.permission`` and normalized model/effort."""
+    model_id, effort = spec.model, spec.effort
+    norm = getattr(backend, "normalize_model_settings", None)
+    if callable(norm):
+        try:
+            model_id, effort = norm(base_ctx, model_id, effort)
+        except ValueError:
+            effort = ""
+    opts = subsession.build_options(
+        getattr(base_ctx, "options", None),
+        spec.permission,
+        spec.harness,
+        extra=extra_options,
+    )
+    cwd = (
+        spec.workdir
+        if (spec.workdir is not None and spec.workdir.is_dir())
+        else getattr(base_ctx, "default_workdir", Path.cwd())
+    )
+    run_dir = spec.run_dir or (state / "subagents" / "runs" / spec.session_key)
+    ensure_private_dir(run_dir)
+    timeout = spec.budget.timeout_seconds if spec.budget.timeout_seconds > 0 else getattr(base_ctx, "timeout", 0)
+    sub_ctx = dataclasses.replace(
+        base_ctx,
+        workdir=cwd,
+        state_dir=state,
+        history_path=run_dir / "history.jsonl",
+        session_path=run_dir / "session_id",
+        model=model_id,
+        effort=effort,
+        timeout=timeout,
+        options=opts,
+        topic_id=spec.topic_id,
+        reply_to_message_id="",
+        device="",
+        remote_workdir="",
+    )
+    return sub_ctx, model_id, effort
+
+
+def build_subsession_request(
+    sub_ctx: Any,
+    prompt: str,
+    *,
+    session_id: str | None = None,
+    callbacks: RunCallbacks | None = None,
+    stop_event: threading.Event | None = None,
+    run_id: str = "",
+    instructions: str = "",
+) -> RunRequest:
+    """Build a canonical :class:`RunRequest` for a sub-session turn."""
+    return RunRequest(
+        context=sub_ctx,
+        prompt=prompt,
+        session_id=session_id,
+        on_progress=None,
+        callbacks=callbacks,
+        inputs=RunInputs(cancel_event=stop_event, run_id=run_id),
+        instructions=instructions,
+    )
+
+
+def reject_subsession_question(
+    data: dict[str, Any],
+    control: Any,
+    fallback_control: Any,
+    policy: subsession.PermissionPolicy,
+) -> bool:
+    """Refuse interactive question prompts inside non-interactive sub-sessions."""
+    if policy.allow_questions:
+        return False
+    req_id = data.get("request_id")
+    ctrl = control or fallback_control
+    if ctrl is None or req_id is None:
+        return False
+    try:
+        ctrl.reject_question(req_id, policy.question_refusal_note)
+        return True
+    except Exception as exc:  # A backend may already have retired this question; keep the turn running.
+        logging.getLogger(__name__).warning("subsession question rejection failed: %s", type(exc).__name__)
+        return False
+
+
+def close_subsession_control(ctrl: Any, label: str = "subsession") -> None:
+    """Best-effort close of a backend control handle during stop/cancel."""
+    if ctrl is None:
+        return
+    try:
+        ctrl.close()
+    except Exception as exc:  # The stop signal already owns cancellation; backend controls may reject close.
+        logging.getLogger(__name__).warning("%s control close failed: %s", label, type(exc).__name__)
+
+
+def stop_subsession_process(proc: Any, grace: float = 3.0) -> None:
+    """Terminate a sub-session process group with ``stop_group``, ignoring already-exited groups."""
+    try:
+        stop_group(proc, grace)
+    except OSError:
+        pass
+
+
+def history_has_message(path: Path, message_id: str) -> bool:
+    """Whether ``path`` already holds a row of ``message_id`` so a continuation writes history at most once."""
+    if not message_id:
+        return False
+    try:
+        with contextlib.closing(history_lines(path, newest_first=True)) as lines:
+            for line in lines:
+                try:
+                    item = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(item, dict) and item.get("message_id") == message_id:
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def enqueue_topic_continuation(
+    app: Any,
+    state: Path,
+    target: ContinuationTarget,
+    *,
+    where: Any = None,
+    refused_out: list[str] | None = None,
+) -> Any:
+    """Unified delivery-ownership enqueue pipeline for sub-session asks and parent continuations."""
+    if where is None:
+        remember_topic_message(Path(state), target.topic_id, target.chat_id, target.message_id)
+        where = app.submission.event_context(
+            app.harness.context,
+            {"chat_id": target.chat_id, "message_id": target.message_id},
+        )
+        if target.require_topic_match and getattr(where, "topic_id", None) != target.topic_id:
+            return None
+    source = None
+    if target.ownership is not None and target.ownership.turn_source_kind:
+        source = subsession.make_turn_source(target.ownership)
+    if target.check_precheck:
+        precheck = getattr(app.submission, "precheck", None)
+        refused = precheck(where, target.chat_id, target.message_id) if callable(precheck) else None
+        if refused:
+            if refused_out is not None:
+                refused_out.append(str(refused))
+            return None
+    if target.write_history:
+        if not target.dedup_history or not history_has_message(where.history_path, target.message_id):
+            append_history(
+                where.history_path,
+                "user",
+                target.text,
+                {"message_id": target.message_id, "chat_id": target.chat_id},
+            )
+    kwargs: dict[str, Any] = {"prompt_content": target.text, "sender_id": target.owner}
+    if source is not None:
+        kwargs["source"] = source
+    return app.submission.enqueue_chat_job(
+        where,
+        target.text,
+        target.chat_id,
+        target.message_id,
+        **kwargs,
+    )
 
 
 def notify_sync(on_update) -> None:

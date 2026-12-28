@@ -44,19 +44,17 @@ Bridge alone (rule 1: decided under the record's lock, sent outside it).
 """
 from __future__ import annotations
 
-from contextlib import closing
 import time
 from pathlib import Path
 
-from covey.app import collab_channel
+from covey.app import collab_channel, council_shared
 from covey.app.collab_cards import CollabCards
 from covey.app import collab_checks as checks
-from covey.core import collab, fast_json, projects, turn_source
+from covey.core import collab, projects, subsession, turn_source
 from covey.core import collab_records as records
 from covey.core.butler import traits
 from covey.core.checkpoint import read_checkpoint
 from covey.core.harness import backend_capabilities
-from covey.core.history_storage import append_history, history_lines
 from covey.core.jobs import context_for_record, find_job_record, harness_of, job_field, job_key, topic_job_records
 from covey.core.look import owner_stopped
 from covey.core.loops import every
@@ -64,7 +62,7 @@ from covey.core.saved_results import load_authorized_reply
 from covey.core.state import read_object
 from covey.core.statuses import ENDED
 from covey.core.text import cut
-from covey.core.topics import load_topic, remember_topic_message, topic_file
+from covey.core.topics import load_topic, topic_file
 from covey.core.web_sync import PREFIX as WEB_PREFIX
 
 FIELD = "collab_ask"  # The checkpoint's asks: [{to, question}] (or one {to, question}).
@@ -120,24 +118,6 @@ WAITING_ROWS = 3  # Collaborations the note names at most.
 
 def enabled() -> bool:
     return turn_source.enabled()
-
-
-def _history_has_message(path: Path, message_id: str) -> bool:
-    """Whether ``path`` already holds a row of ``message_id`` so a continuation writes history at most once."""
-    if not message_id:
-        return False
-    try:
-        with closing(history_lines(path, newest_first=True)) as lines:
-            for line in lines:
-                try:
-                    item = fast_json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(item, dict) and item.get("message_id") == message_id:
-                    return True
-    except OSError:
-        return False
-    return False
 
 
 def wanted(cp) -> list:
@@ -643,20 +623,32 @@ class Collaboration:
         asker = (record.get("integrator") or {}).get("label") or "汇总方"
         text = collab_channel.ask_text(record, ask, asker, again=again, view=view)
         message = ask["message_id"]
-        remember_topic_message(Path(state), channel, chat, message)
-        target = app.submission.event_context(app.harness.context, {"chat_id": chat, "message_id": message})
-        if target.topic_id != channel:
-            return None
         owner = self.runtime.owner_open_id or ""
-        source = turn_source.make(turn_source.ASK, asserted_by=(record.get("source") or {}).get("asserted_by")
-                                  or turn_source.PARTY_TOPIC,
-                                  origin={"topic": integrator, "chat": chat, **({"message_id": (record.get("root") or {})
-                                          .get("message_id")} if (record.get("source") or {}).get("asserted_by")
-                                          == turn_source.PARTY_OWNER else {})},
-                                  collab=record["id"], ask=ask["id"])
-        append_history(target.history_path, "user", text, {"message_id": message, "chat_id": chat})
-        return app.submission.enqueue_chat_job(target, text, chat, message, prompt_content=text, sender_id=owner,
-                                               source=source)
+        asserted_by = (record.get("source") or {}).get("asserted_by") or turn_source.PARTY_TOPIC
+        ownership = subsession.DeliveryOwnership(
+            owner_topic=integrator,
+            chat_id=chat,
+            turn_source_kind=turn_source.ASK,
+            direct_delivery=False,
+            asserted_by=asserted_by,
+            origin_message_id=str((record.get("root") or {}).get("message_id") or ""),
+            collab_id=record["id"],
+            ask_id=ask["id"],
+        )
+        return council_shared.enqueue_topic_continuation(
+            app,
+            Path(state),
+            council_shared.ContinuationTarget(
+                chat_id=chat,
+                topic_id=channel,
+                message_id=message,
+                text=text,
+                owner=owner,
+                ownership=ownership,
+                write_history=True,
+                check_precheck=True,
+            ),
+        )
 
     def end_ask(self, ctx, cid, ask_id, new, reason, now=None) -> None:
         """``ask_id`` ended (not taken, failed, expired) with ``reason``, its receipts written; its turn stopped when it was
@@ -1041,16 +1033,29 @@ class Collaboration:
             return None
         message = reply["message_id"]
         text = self.reply_message_text(record, reply)
-        remember_topic_message(Path(state), integrator, chat, message)
-        target = app.submission.event_context(app.harness.context, {"chat_id": chat, "message_id": message})
-        if target.topic_id != integrator:
-            return None
-        source = turn_source.make(turn_source.REPLY, asserted_by=turn_source.PARTY_BRIDGE,
-                                  origin={"topic": integrator, "chat": chat}, collab=record["id"])
-        if not _history_has_message(target.history_path, message):
-            append_history(target.history_path, "user", text, {"message_id": message, "chat_id": chat})
-        return app.submission.enqueue_chat_job(target, text, chat, message, prompt_content=text,
-                                               sender_id=self.runtime.owner_open_id or "", source=source)
+        ownership = subsession.DeliveryOwnership(
+            owner_topic=integrator,
+            chat_id=chat,
+            turn_source_kind=turn_source.REPLY,
+            direct_delivery=True,
+            asserted_by=turn_source.PARTY_BRIDGE,
+            collab_id=record["id"],
+        )
+        return council_shared.enqueue_topic_continuation(
+            app,
+            Path(state),
+            council_shared.ContinuationTarget(
+                chat_id=chat,
+                topic_id=integrator,
+                message_id=message,
+                text=text,
+                owner=self.runtime.owner_open_id or "",
+                ownership=ownership,
+                write_history=True,
+                dedup_history=True,
+                check_precheck=True,
+            ),
+        )
 
     def reply_message_text(self, record, reply) -> str:
         """What the integrator's continuation reads: why now, the owner's words of the root, each ask it has not had."""
@@ -1123,7 +1128,6 @@ class Collaboration:
         """Stop the job of ``message`` in ``topic`` if it is queued or running, as its card's 停止 would
         (app/project_clicks.py stop_task: a live task runner is told, else the Bridge cancels it)."""
         from covey.app.project_clicks import stop_task
-        from covey.core.jobs import STOP_SOURCES, harness_of
 
         if not topic or not message:
             return
@@ -1135,7 +1139,7 @@ class Collaboration:
                 return
             try:
                 stop_task(app.controls, app.harness.context, topic, chat, job, f"collab-stop-{message}",
-                          by if by in STOP_SOURCES else "card")
+                          subsession.normalize_stop_source(by))
             except Exception as exc:  # noqa: BLE001 - its own end settles it
                 self.runtime.log(f"collab job not stopped message={message[-16:]}: {type(exc).__name__}")
             return

@@ -24,9 +24,10 @@ from covey.app import council_shared, invited_subagents, model_probe
 from covey.backends.agy import bridge as agy_bridge, judge as agy_judge
 from covey.backends.codex import judge as codex_judge
 from covey.backends.gateway import connection as gateway_conn
-from covey.core import agy_home, backup, butler, butler_settings, gateways, model_council as store_mc, model_health, model_names, turn_source
+from covey.core import (agy_home, backup, butler, butler_settings, gateways, model_council as store_mc, model_health,
+                        model_names, subsession, turn_source)
 from covey.core.checkpoint import read_checkpoint
-from covey.core.harness import AskFailed, READ, RunCallbacks, RunInputs, RunRequest, TOOL_LIMIT, normalize_run_result
+from covey.core.harness import AskFailed, RunCallbacks, normalize_run_result
 from covey.core.history_storage import append_history, history_lines
 from covey.core.jobs import find_job_record, job_field, job_key
 from covey.core.menu_choice import harness_of
@@ -75,29 +76,15 @@ _REPO_READ_HINT_RE = re.compile(
 )
 
 
-class _StopSignal(threading.Event):
-    """Stop event that distinguishes explicit owner stop from handoff to host synthesis."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.reason: str = ""
-
-    def trigger(self, reason: str) -> None:
-        self.reason = str(reason or "")
-        self.set()
+_StopSignal = subsession.StopSignal
 
 
 def _trigger_signal(ev: threading.Event | None, reason: str) -> None:
-    if ev is None:
-        return
-    if isinstance(ev, _StopSignal):
-        ev.trigger(reason)
-    else:
-        ev.set()
+    subsession.trigger_stop(ev, reason)
 
 
 def _is_handed_to_decide(stop_event: threading.Event | None) -> bool:
-    return str(getattr(stop_event, "reason", "") or "") == "decide"
+    return subsession.stop_reason(stop_event) == "decide"
 
 
 def _resolve_card_ctx(env, ctx):
@@ -739,15 +726,7 @@ def _ask_council_once(
             except OSError:
                 ok, text, code = False, "", "root_failed"
 
-    if code in model_health.FAILOVER_CODES or ok:
-        model_health.observe(
-            state,
-            harness,
-            model,
-            status="responded" if ok else "failed",
-            error="" if ok else code,
-            cooldown=not ok and code in model_health.FAILOVER_CODES,
-        )
+    council_shared.observe_subsession_health(state, harness, model, ok=ok, error_code=code)
     return ok, text, code
 
 
@@ -1102,52 +1081,31 @@ def run_council_guest_turn(
             effort = "medium"
         else:
             effort = base_eff
-    norm = getattr(backend, "normalize_model_settings", None)
-    if callable(norm):
-        try:
-            model_id, effort = norm(base_tctx, model_id, effort)
-        except ValueError:
-            effort = ""
-
-    clean_opts = {
-        k: v for k, v in dict(base_tctx.options or {}).items()
-        if k not in (TOOL_LIMIT, "mcp_config", "fork_session", "fork_at", "resume_at", "council_read_only")
-    }
-    if harness == "maso":
-        opts = {**{k: v for k, v in clean_opts.items() if k == "maso_port"}, TOOL_LIMIT: READ}
-        guest_topic_id = ""
-    elif harness == "codex":
-        opts = {**clean_opts, TOOL_LIMIT: READ, "sandbox": "read-only"}
-        guest_topic_id = ""
-    elif harness == "agy":
-        opts = {**clean_opts, TOOL_LIMIT: READ, "council_read_only": True}
-        guest_topic_id = f"council-{council_id}-{slot_idx}"
-    else:
-        opts = {**clean_opts, TOOL_LIMIT: READ}
-        guest_topic_id = ""
-
-    cwd = workdir if (workdir is not None and workdir.is_dir()) else getattr(base_tctx, "default_workdir", Path.cwd())
-    guest_dir = state / "subagents" / "runs" / f"council-{council_id}-{slot_idx}"
-    ensure_private_dir(guest_dir)
+    policy = subsession.permission_for(subsession.KIND_COUNCIL)
+    guest_key = f"council-{council_id}-{slot_idx}"
+    guest_dir = state / "subagents" / "runs" / guest_key
+    spec = subsession.SubSessionSpec(
+        session_key=guest_key,
+        kind=subsession.KIND_COUNCIL,
+        harness=harness,
+        model=model_id,
+        effort=effort,
+        workdir=workdir,
+        run_dir=guest_dir,
+        permission=policy,
+        budget=subsession.BudgetLimits(
+            timeout_seconds=timeout,
+            gateway_timeout_seconds=gateway_timeout or GATEWAY_TIMEOUT,
+            max_concurrency=store_mc.MAX_PARTICIPANTS,
+        ),
+        ownership=subsession.DeliveryOwnership(owner_topic=""),
+        topic_id=guest_key if harness == "agy" else "",
+    )
+    sub_ctx, model_id, effort = council_shared.prepare_subsession_context(base_tctx, backend, state, spec)
     if harness == "agy" and not _council_needs_repo_read(f"{prompt}\n{transcript_fallback}", workdir):
         empty_cwd = guest_dir / "empty_cwd"
         ensure_private_dir(empty_cwd)
-        cwd = empty_cwd
-    sub_ctx = dataclasses.replace(
-        base_tctx,
-        workdir=cwd,
-        state_dir=state,
-        history_path=guest_dir / "history.jsonl",
-        session_path=guest_dir / "session_id",
-        model=model_id,
-        effort=effort,
-        timeout=timeout,
-        options=opts,
-        topic_id=guest_topic_id,
-        reply_to_message_id="",
-        device="",
-        remote_workdir="",
-    )
+        sub_ctx = dataclasses.replace(sub_ctx, workdir=empty_cwd)
 
     def _invoke_once(sid_in: str | None, usr_prompt: str) -> tuple[bool, str, str, str]:
         seen_sid = [sid_in or ""]
@@ -1160,24 +1118,15 @@ def run_council_guest_turn(
 
         def _on_control(ctrl: Any) -> None:
             ctrl_ref[0] = ctrl
-            if stop_ev.is_set() and ctrl is not None:
-                try:
-                    ctrl.close()
-                except Exception:  # noqa: BLE001
-                    pass
+            if stop_ev.is_set():
+                council_shared.close_subsession_control(ctrl, "council guest late")
 
         def _on_event(kind: str, data: dict[str, Any], control: Any = None) -> None:
             if kind == "token_usage":
                 meter.report(data)  # Harness events are cumulative and already include cache reads.
                 return
             if kind in ("question", "user_question"):
-                req_id = data.get("request_id")
-                c = control or ctrl_ref[0]
-                if c is not None and req_id is not None:
-                    try:
-                        c.reject_question(req_id, "当前在多模型讨论聊天室只读模式发言，无需弹窗提问，请直接给出你的观点。")
-                    except Exception:  # noqa: BLE001
-                        pass
+                council_shared.reject_subsession_question(data, control, ctrl_ref[0], policy)
                 return
             if kind == "answer_snapshot":
                 atext = str(data.get("text") or "").replace("\x00", "").strip()
@@ -1190,13 +1139,13 @@ def run_council_guest_turn(
         with background_usage.call(state, "model_council", harness, model_id) as meter:
             res = normalize_run_result(
                 backend.run(
-                    RunRequest(
-                        context=sub_ctx,
-                        prompt=usr_prompt,
+                    council_shared.build_subsession_request(
+                        sub_ctx,
+                        usr_prompt,
                         session_id=sid_in or None,
-                        on_progress=None,
                         callbacks=RunCallbacks(event=_on_event, session=_on_session, control=_on_control),
-                        inputs=RunInputs(cancel_event=stop_ev, run_id=str(uuid.uuid4())),
+                        stop_event=stop_ev,
+                        run_id=str(uuid.uuid4()),
                         instructions=ro_system,
                     )
                 )
@@ -1209,10 +1158,9 @@ def run_council_guest_turn(
         backend_said = str(getattr(res, "backend_said", "") or "").strip()
         final_text = str(res.text or streamed[0] or "").replace("\x00", "").strip()
         if not res.is_error and final_text:
-            model_health.observe(state, harness, model_id, status="responded", error="", cooldown=False)
+            council_shared.observe_subsession_health(state, harness, model_id, ok=True)
             return True, final_text, "", seen_sid[0]
-        if fail_code in model_health.FAILOVER_CODES:
-            model_health.observe(state, harness, model_id, status="failed", error=fail_code, cooldown=True)
+        council_shared.observe_subsession_health(state, harness, model_id, ok=False, error_code=fail_code)
         if fail_code in council_shared._ERROR_ZH:
             return False, "", fail_code, seen_sid[0]
         if backend_said:
@@ -1487,19 +1435,24 @@ def _enqueue_council_synthesis(
     queued = None
     enqueue_err = ""
     try:
-        remember_topic_message(state, topic_id, chat, synth_msg_id)
-        where = app.submission.event_context(app.harness.context, {"chat_id": chat, "message_id": synth_msg_id})
-        queued = app.submission.enqueue_chat_job(
-            where,
-            synth_prompt,
-            chat,
-            synth_msg_id,
-            prompt_content=synth_prompt,
-            sender_id=owner,
-            source=turn_source.make(
-                turn_source.COUNCIL_SYNTH,
-                asserted_by=turn_source.PARTY_BRIDGE,
-                origin={"topic": topic_id, "chat": chat},
+        ownership = subsession.DeliveryOwnership(
+            owner_topic=topic_id,
+            chat_id=chat,
+            turn_source_kind=turn_source.COUNCIL_SYNTH,
+            direct_delivery=True,
+            asserted_by=turn_source.PARTY_BRIDGE,
+        )
+        queued = council_shared.enqueue_topic_continuation(
+            app,
+            state,
+            council_shared.ContinuationTarget(
+                chat_id=chat,
+                topic_id=topic_id,
+                message_id=synth_msg_id,
+                text=synth_prompt,
+                owner=owner,
+                ownership=ownership,
+                require_topic_match=False,
             ),
         )
     except Exception as exc:  # noqa: BLE001 - never leave council stuck in orphan synthesizing

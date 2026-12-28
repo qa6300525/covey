@@ -52,7 +52,7 @@
 | `app/compact_runner.py` | The butler's idle compaction runner: `bin/covey_runner.py --compact-only` |
 | `app/compaction.py` | The butler's compaction requests: its next turn compacts its native session first |
 | `app/council_cards.py` | 讨论聊天室串内实况卡控制器（cards/council_card.py）：单张原位更新话题串内讨论卡，承接飞书串内插话、决断与停止点击，不向私聊顶层刷屏。 |
-| `app/council_shared.py` | 多模型讨论与受邀子 Agent 共用的只读话题事实提取、脱敏门禁与同话题发起互斥锁。 |
+| `app/council_shared.py` | 统一子执行会话（SubSession）的共用派发、上下文构建、健康观测、停止清理与话题事实提取。 |
 | `app/detached.py` | Run each task in its own process so a bridge restart or deploy does not stop it |
 | `app/device_files.py` | Files between the hub and a device's topic, always through the device program |
 | `app/devices.py` | Devices at the app's edge |
@@ -427,6 +427,7 @@
 | `core/steps.py` | The steps an adapter publishes as `tool` events (a tool call, a command, a compaction) and the words a model … |
 | `core/store.py` | Indexed JSON records with legacy-compatible reads and isolated invalid files |
 | `core/subagents.py` | Persistent subagent tracker for Codex sub-agents (and grandchildren) |
+| `core/subsession.py` | 统一子执行会话契约（core/subsession.py）：收敛多模型讨论室、话题内受邀子 Agent 与跨话题只读咨询的底层边界与不变量。 |
 | `core/switches.py` | The optional switches: what a new service starts with, the 演示套餐, and which a service has set |
 | `core/task_processes.py` | What a task's commands leave running once its Harness has closed, found by the marker its runner puts in its … |
 | `core/task_stop.py` | The owner's stop of a task in its task runner |

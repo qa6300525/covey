@@ -881,7 +881,7 @@ class InvitedSubagentOrphanProcessRecoveryTest(unittest.TestCase):
                 "last_activity_at": now,
             }
             part = {"harness": "codex", "model": "gpt", "label": "GPT", "harness_title": "Codex", "effort": ""}
-            with patch.object(app_sub.dataclasses, "replace", side_effect=lambda obj, **kw: SimpleNamespace(**{**vars(obj), **kw})):
+            with patch.object(council_shared.dataclasses, "replace", side_effect=lambda obj, **kw: SimpleNamespace(**{**vars(obj), **kw})):
                 app_sub._run_one_invited_subagent(
                     env, state, "t_pid", "测试", workdir, "", "", "查代码", part, ["GPT"], rec, threading.Event(), None
                 )
