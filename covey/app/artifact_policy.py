@@ -80,7 +80,7 @@ def device_policy():
 
 def config_path(record, raw):
     """A configuration or credential path: never published, and left off the card."""
-    if raw in {record.get("diff_artifact_path"), record.get("result_file_path")}:
+    if raw in {record.get("diff_artifact_path"), record.get("result_file_path"), record.get("delivery_page_path")}:
         return False
     try:
         path = _local_path(record, raw)  # Resolved first, so ../ and links are judged where they lead.

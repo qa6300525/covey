@@ -400,6 +400,9 @@ def _question_form(record, token, tags="", headed=False, compact=0):
                      "content": f"**{tags + ' · ' if tags else ''}{look.word('waiting')} · {waiting_state(record)}**"}]
     if triage.state(record) == triage.ESCALATED and triage.of(record).get("why"):
         elements.extend(lead_notes(record))
+    brief_line = decision_page_element(record)
+    if brief_line is not None:
+        elements.append(brief_line)
     draft = record.get(DRAFT) if isinstance(record.get(DRAFT), dict) else {}
     if compact >= BRIEF:
         elements.append(brief_questions(record))
@@ -458,6 +461,27 @@ def lead_notes(record):
             line += f"\n不选它的代价：{literal(compact_text(found['if_not'], CONTEXT_CHARS))}"
         elements.append({"tag": "markdown", "content": line})
     return elements
+
+
+def decision_page_element(record):
+    """Compact link row to the 1-minute decision background page when attached on ``record``; None otherwise."""
+    page = record.get("decision_page") if isinstance(record, dict) else None
+    if not isinstance(page, dict) or not (page.get("path") or page.get("url") or page.get("web_url")):
+        return None
+    url = str(page.get("url") or "").strip()
+    web_url = str(page.get("web_url") or "").strip()
+    if url.startswith("https://"):
+        text = f"**1 分钟决策背景页**：[查看完整现状、证据与各选项代价]({url})"
+        if web_url.startswith(("https://", "http://")):
+            text += f" · [网页工作台]({web_url})"
+        return {"tag": "markdown", "text_size": "notation", "content": text}
+    if web_url.startswith(("https://", "http://")):
+        suffix = "（云空间上传中…）" if page.get("uploading") else ""
+        return {"tag": "markdown", "text_size": "notation",
+                "content": f"**1 分钟决策背景页**：[在网页工作台查看完整背景]({web_url}){suffix}"}
+    if page.get("uploading"):
+        return note("1 分钟决策背景页已生成，正在上传云空间（稍后刷新为可点链接）…")
+    return note("1 分钟决策背景页已生成，可在网页工作台打开查看完整现状、证据与各选项代价。")
 
 
 def question_context(q):

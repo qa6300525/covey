@@ -5,6 +5,7 @@ import type { SnapshotTopic, TurnRanWith, TurnView } from '@shared/api.interface
 import { turnPlace } from './workspaceView';
 import { fmtDur, fmtTok, turnStats } from './lib';
 import { criteriaSummary, deliveryBits } from './v34';
+import { openFilePreview } from './filePreview';
 
 /* 回答下面的输入、输出两行和「复制」（T645 + W50 UI-B5 独立状态索引 + React.memo 稳态）：
  * 话题页、大厅的回答和大厅里展开的话题结论（回带）共用，和飞书答案卡、回带卡一样。 */
@@ -208,6 +209,7 @@ const AnswerFootInner: React.FC<AnswerFootProps> = ({ turn, copy: what }) => {
   }, [turn]);
   // v34：完成标准一行：几条满足，点开是每一条和它的依据
   const crit = useMemo(() => criteriaSummary(turn.criteria), [turn.criteria]);
+  const reviewPage = turn.review_page;
   const handedBack: string = handedBackText(turn);
   const canCopy: boolean = Boolean(what?.text ?? turn.body);
   const copy = (): void => {
@@ -226,7 +228,7 @@ const AnswerFootInner: React.FC<AnswerFootProps> = ({ turn, copy: what }) => {
       <span>{done ? '已复制' : '复制'}</span>
     </button>
   ) : null;
-  if (!rows.length && !button && !crit.text && !handedBack) return null;
+  if (!rows.length && !button && !crit.text && !reviewPage && !handedBack) return null;
   return (
     <div className="afoot">
       {rows.map((r, i: number) => (
@@ -260,6 +262,31 @@ const AnswerFootInner: React.FC<AnswerFootProps> = ({ turn, copy: what }) => {
           {(turn.criteria ?? []).map((c, i: number) => (
             <span key={i}><span className={`st${c.state === '满足' ? '' : ' no'}`}>{c.state}</span>{c.item}{c.evidence ? `（${c.evidence}）` : ''}</span>
           ))}
+        </div>
+      ) : null}
+      {reviewPage ? (
+        <div className="afoot-row" data-testid="turn-review-page">
+          <b>核对页</b>
+          <span className="afoot-bits">
+            {reviewPage.path ? (
+              <button
+                type="button"
+                className="afoot-crit"
+                onClick={() => openFilePreview({ path: reviewPage.path!, label: reviewPage.name })}
+              >
+                打开 1 分钟交付核对页
+              </button>
+            ) : reviewPage.link ? (
+              <a href={reviewPage.link} target="_blank" rel="noreferrer">
+                打开 1 分钟交付核对页
+              </a>
+            ) : null}
+            {reviewPage.path && reviewPage.link ? (
+              <a href={reviewPage.link} target="_blank" rel="noreferrer">
+                云空间打开
+              </a>
+            ) : null}
+          </span>
         </div>
       ) : null}
       {handedBack ? (

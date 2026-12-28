@@ -117,7 +117,7 @@ export function artifactsOf(v: unknown): ArtifactItem[] {
     if (
       typeof o.path === 'string' &&
       o.path.length <= 1024 &&
-      (o.path.startsWith('/Users/') || o.path.startsWith('/tmp/') || o.path.startsWith('/private/tmp/') || o.path.startsWith('~/'))
+      (o.path.startsWith('/Users/') || o.path.startsWith('/home/') || o.path.startsWith('/tmp/') || o.path.startsWith('/private/tmp/') || o.path.startsWith('~/'))
     ) {
       item.path = o.path;
     }
@@ -128,6 +128,36 @@ export function artifactsOf(v: unknown): ArtifactItem[] {
     out.push(item);
   }
   return out;
+}
+
+/** v63 兼容可选字段：1 分钟静态页引用（决策前背景页 / 交付后核对页） */
+export interface OneMinPageRef {
+  name: string;
+  kind?: 'decision' | 'delivery';
+  path?: string;
+  link?: string;
+  size?: number;
+  uploading?: boolean;
+}
+
+export function oneMinPageOf(v: unknown): OneMinPageRef | undefined {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return undefined;
+  const o: Record<string, unknown> = v as Record<string, unknown>;
+  const name: string = typeof o.name === 'string' ? o.name.trim().slice(0, 200) : '';
+  if (!name) return undefined;
+  const item: OneMinPageRef = { name };
+  if (o.kind === 'decision' || o.kind === 'delivery') item.kind = o.kind;
+  if (
+    typeof o.path === 'string' &&
+    o.path.length <= 1024 &&
+    (o.path.startsWith('/Users/') || o.path.startsWith('/home/') || o.path.startsWith('/tmp/') || o.path.startsWith('/private/tmp/') || o.path.startsWith('~/'))
+  ) {
+    item.path = o.path;
+  }
+  if (typeof o.link === 'string' && /^https:\/\/[^\s]+$/u.test(o.link) && o.link.length <= 2000) item.link = o.link;
+  if (typeof o.size === 'number' && Number.isFinite(o.size) && o.size >= 0) item.size = Math.round(o.size);
+  if (o.uploading === true && !item.link) item.uploading = true;
+  return item.path || item.link || item.uploading ? item : undefined;
 }
 export const QUESTION_SUMMARY_MAX_CHARS = 300;
 export const QUESTION_SOURCE_TOPICS_MAX = 6;
@@ -225,6 +255,8 @@ export interface QuestionView {
   source_topic_key?: string;
   source_topics?: QuestionSourceRef[];
   source_topics_omitted?: number;
+  /** v63 兼容可选字段：1 分钟决策背景静态页入口 */
+  decision_page?: OneMinPageRef;
   /** “不处理”能不能点（Covey v20，同飞书问题卡；v29 去掉了先问一句） */
   extras?: boolean;
   /** 点了“不处理”、话题下一轮还没带走：还能撤销（这时 state 不是 open） */
@@ -585,6 +617,8 @@ export interface TurnView {
   /** 管家并行支线（1..4）折回主线时的轨号与轨内序号（可选，保持 v63 契约兼容） */
   track?: number;
   track_seq?: number;
+  /** v63 兼容可选字段：1 分钟交付核对静态页入口 */
+  review_page?: OneMinPageRef;
   key: string;
   seq: number;
   role: string;

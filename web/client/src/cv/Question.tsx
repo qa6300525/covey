@@ -9,6 +9,7 @@ import { newOpId, useSendOutbox, useSnapshot } from '@client/src/hooks/use-workb
 import { errorText } from '@client/src/lib/workbench-format';
 import { useAttachments } from './attachments';
 import { NEWLINE_KEY, SEND_KEY } from './composerText';
+import { openFilePreview } from './filePreview';
 import { opWords } from './opWords';
 import {
   buildRestRecommendedPayload,
@@ -1361,18 +1362,49 @@ export const QuestionPanel: React.FC<{
   );
 };
 
-/** W52 FEAT-054：整张问题卡的总背景与多来源话题胶囊条（纯 Web 端，旧卡无字段时零渲染） */
+/** W52 FEAT-054：整张问题卡的总背景、1 分钟决策背景页入口与多来源话题胶囊条（纯 Web 端，旧卡无字段时零渲染） */
 const QuestionProvenance: React.FC<{ question: QuestionView }> = ({ question }) => {
   const summary: string = question.summary?.trim() ?? '';
   const sources = question.source_topics ?? [];
   const omitted: number = question.source_topics_omitted ?? 0;
-  if (!summary && !sources.length) return null;
+  const decisionPage = question.decision_page;
+  if (!summary && !sources.length && !decisionPage) return null;
   return (
     <>
       {summary ? (
         <div className="q-summary" data-testid="question-summary">
           <div className="q-summary-hd">背景说明</div>
           <div><TopicText text={summary} /></div>
+        </div>
+      ) : null}
+      {decisionPage ? (
+        <div className="q-summary" data-testid="question-decision-page">
+          <div className="q-summary-hd">1 分钟决策背景页</div>
+          <div>
+            {decisionPage.path ? (
+              <button
+                type="button"
+                className="afoot-crit"
+                onClick={() => openFilePreview({ path: decisionPage.path!, label: decisionPage.name })}
+              >
+                查看完整现状、证据与各选项代价
+              </button>
+            ) : decisionPage.link ? (
+              <a href={decisionPage.link} target="_blank" rel="noreferrer">
+                查看完整现状、证据与各选项代价
+              </a>
+            ) : (
+              <span>正在生成或上传背景页…</span>
+            )}
+            {decisionPage.path && decisionPage.link ? (
+              <>
+                {' · '}
+                <a href={decisionPage.link} target="_blank" rel="noreferrer">
+                  云空间打开
+                </a>
+              </>
+            ) : null}
+          </div>
         </div>
       ) : null}
       {sources.length ? (

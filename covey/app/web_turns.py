@@ -272,6 +272,41 @@ def artifacts_of(state, record, now=None) -> list:
     return out
 
 
+def review_page_of(state, record, now=None) -> dict | None:
+    """The 1-minute delivery review HTML page of job ``record``, sanitized for web_sync; None when absent."""
+    if not isinstance(record, dict):
+        return None
+    page = record.get("delivery_page") if isinstance(record.get("delivery_page"), dict) else {}
+    raw_path = str(record.get("delivery_page_path") or page.get("path") or "").strip()
+    if not raw_path and not page:
+        return None
+    name = str(page.get("name") or (Path(raw_path).name if raw_path else "") or "1分钟交付核对.html")[:NAME_CHARS]
+    out = {"name": name, "kind": "delivery"}
+    if raw_path:
+        try:
+            lp = Path(raw_path).expanduser().resolve()
+            roots = (Path.home().resolve(), Path("/tmp").resolve(), Path("/private/tmp").resolve())
+            if lp.is_file() and any(lp == root or root in lp.parents for root in roots):
+                out["path"] = str(lp)
+                out["size"] = lp.stat().st_size
+        except OSError:
+            pass
+    link = str(page.get("url") or "").strip()
+    if not link.startswith("https://") and raw_path and record.get("key"):
+        try:
+            ledger = upload_ledger(state, record["key"])
+            up = (ledger.get("files") or {}).get(artifact_key(raw_path))
+            if isinstance(up, dict):
+                link = str(up.get("url") or ledger.get("folder_url") or "")
+        except (OSError, ValueError, KeyError, TypeError):
+            link = ""
+    if link.startswith("https://"):
+        out["link"] = link[:2000]
+    if "size" not in out and type(page.get("size")) is int and page["size"] >= 0:
+        out["size"] = page["size"]
+    return out if ("path" in out or "link" in out) else None
+
+
 def _has_open_trace(snapshot: dict) -> bool:
     """Whether ``snapshot`` (or any nested child trace) still lacks ``ended_at`` or has live steps/agents."""
     stack = [snapshot]

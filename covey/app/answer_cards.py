@@ -24,8 +24,8 @@ import time
 from pathlib import Path
 
 from covey.cards.relay_card import HINT_ID
-from covey.cards.answer_card import (ARTIFACTS_ID, MEMORY_ID, NOT_FOUND, acceptance_element, criteria_element,
-                                     input_parts, output_parts)
+from covey.cards.answer_card import (ARTIFACTS_ID, MEMORY_ID, NOT_FOUND, REVIEW_PAGE_ID, acceptance_element,
+                                     criteria_element, input_parts, output_parts)
 from covey.cards.elements import replace_element
 from covey.cards.review import answer_card, answer_lead, answer_summary, bare_answer_summary
 from covey.core import collab, criteria
@@ -516,6 +516,56 @@ def put_memory(state_dir, profile, messenger, key, element, log, answer_message_
                 log(f"answer card memory lines not written job={key[-10:]} where={entry.get('where')}")
     except Exception as exc:  # noqa: BLE001 - the memory is noted whether or not the card says so
         log(f"answer card memory lines failed: {type(exc).__name__}")
+    return written
+
+
+def put_review_page(state_dir, profile, messenger, key, element, log, answer_message_id="") -> int:
+    """Attach or replace the 1-minute delivery review link ``element`` (REVIEW_PAGE_ID) on job ``key``'s answer cards.
+
+    Used asynchronously after delivery when the answer card did not already carry an 产物 panel; never raises.
+    """
+    path = record_path(state_dir, key)
+    written = 0
+    try:
+        with resource_lock("answer-cards", str(path)):
+            saved = read_object(path)
+            entries = [dict(entry) for entry in saved.get("cards") or []]
+            sent = saved.get("outgoing") if isinstance(saved.get("outgoing"), dict) else {}
+            if (answer_message_id and isinstance(sent.get("answer"), dict) and not sent.get("pages") and not sent.get("tail")
+                    and not any(entry.get("message_id") == answer_message_id for entry in entries)):
+                entries.append({"where": "answer", "message_id": answer_message_id, "card": copy.deepcopy(sent["answer"])})
+        for entry in entries:
+            built = entry.get("card")
+            if entry.get("where") == COPY or not isinstance(built, dict):
+                continue
+            if not replace_element(built, REVIEW_PAGE_ID, element):
+                elements = built.setdefault("body", {}).setdefault("elements", [])
+                insert_at = len(elements)
+                for idx, existing in enumerate(elements):
+                    if isinstance(existing, dict) and existing.get("element_id") in (MEMORY_ID, HINT_ID):
+                        insert_at = idx
+                        break
+                elements.insert(insert_at, element)
+            if messenger.patch_card(profile, entry["message_id"], built):
+                written += 1
+                with resource_lock("answer-cards", str(path)):
+                    saved = read_object(path)
+                    updated_any = False
+                    for kept in saved.get("cards") or []:
+                        if kept.get("message_id") == entry["message_id"]:
+                            kept.update(card=built)
+                            updated_any = True
+                    if not updated_any and entry.get("message_id"):
+                        saved.setdefault("cards", []).append({
+                            "where": entry.get("where") or "answer",
+                            "message_id": entry["message_id"],
+                            "card": built,
+                        })
+                    write_json(path, saved, ensure_ascii=False)
+            else:
+                log(f"answer card review page not written job={key[-10:]} where={entry.get('where')}")
+    except Exception as exc:  # noqa: BLE001 - the delivery page stays on disk and in web_sync
+        log(f"answer card review page failed: {type(exc).__name__}")
     return written
 
 
