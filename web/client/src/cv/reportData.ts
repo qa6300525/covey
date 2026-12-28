@@ -78,13 +78,19 @@ export interface ReportModel {
 const BUCKETS = 12;
 /** 你自己答的（答了、只发补充说明、每题都选了不回答）：画成“你交代或拍板” */
 const BY_OWNER = new Set(['owner', 'feedback', 'skipped']);
+/** 负责人打回原话题自查补齐：未流向主人，也不算负责人代答 */
+const BY_LEAD_BOUNCE = new Set(['lead_bounce', 'bounced']);
 
+/** 谁关的：旧推送没有 closed_by，有答题时间的当作你答的 */
+export const closedBy = (q: ReportQuestion): string => q.closed_by || (q.state === 'answered' || (!q.state && q.answered_at) ? 'owner' : '');
+/** 是否由主人亲自回复/处理（含旧推送缺 closed_by 但有答题时间的记录） */
+export const isOwnerClosed = (q: ReportQuestion): boolean => BY_OWNER.has(closedBy(q));
+/** 是否为负责人打回原话题（独立归属，不计入主人等待、主人答题或负责人代答） */
+export const isLeadBounce = (q: ReportQuestion): boolean => BY_LEAD_BOUNCE.has(closedBy(q));
 /** 题目现在还等不等你：Covey 推的 state 为准（open 才算）；没有 state 的旧数据按有没有答题时间算 */
-export const isWaiting = (q: ReportQuestion): boolean => (q.state ? q.state === 'open' : !q.answered_at);
+export const isWaiting = (q: ReportQuestion): boolean => (isLeadBounce(q) ? false : q.state ? q.state === 'open' : !q.answered_at);
 /** 题目不再等的时刻：Covey 推的 closed_at，旧推送退回 answered_at；不知道为 null */
 export const closedAt = (q: ReportQuestion): number | null => q.closed_at ?? q.answered_at ?? null;
-/** 谁关的：旧推送没有 closed_by，有答题时间的当作你答的 */
-const closedBy = (q: ReportQuestion): string => q.closed_by || (q.state === 'answered' || (!q.state && q.answered_at) ? 'owner' : '');
 
 /** 缓存命中：缓存读 ÷ 输入。Covey 推的 input 已经含缓存读，和任务卡的“缓存命中”、看板的本周用量同一个公式 */
 export function cacheShare(cache: number, input: number): number | null {
@@ -122,8 +128,9 @@ export function buildReport(rep: ReportResponse | undefined, topics: SnapshotTop
   const turns: ReportTurn[] = [...(rep?.turns ?? [])].sort((a, b) => (a.started_at ?? 0) - (b.started_at ?? 0) || a.seq - b.seq);
   const topicSince = new Map<string, number | null>(topics.map((t: SnapshotTopic) => [t.key, sinceOf(since, t)]));
   const laneSince = (key: string): number | null => (topicSince.has(key) ? (topicSince.get(key) ?? null) : since);
-  // 话题算进专项以前就不等了的题不算（挂进来的话题带着以前的题）
+  // 话题算进专项以前就不等了的题不算（挂进来的话题带着以前的题）；负责人打回原话题的题未触达主人也不计入
   const questions: ReportQuestion[] = (rep?.questions ?? []).filter((q: ReportQuestion) => {
+    if (isLeadBounce(q)) return false;
     const from: number | null = laneSince(q.topic_key);
     if (!from || isWaiting(q)) return true;
     const end: number | null = closedAt(q) ?? q.asked_at;
@@ -171,7 +178,7 @@ export function buildReport(rep: ReportResponse | undefined, topics: SnapshotTop
     if (t.artifacts > 0 && !live && !hold) lane.delivered.push({ at: e, text: t.artifact ? `交付 ${t.artifact}` : `交付 ${t.artifacts} 个产物` });
     if (live && t.estimate_seconds) lane.due = t.started_at + t.estimate_seconds;
   }
-  // 等你：只有还开着的题等到现在；关掉的题等到关掉那一刻。负责人先接手（held）、替你答（lead）的题没等过你
+  // 等你：只有还开着的题等到现在；关掉的题等到关掉那一刻。负责人先接手（held）、替你答（lead）和打回原话题（lead_bounce）的题没等过你
   const answeredWaits: number[] = [];
   let leadAnswered = 0;
   for (const q of questions) {
@@ -181,6 +188,9 @@ export function buildReport(rep: ReportResponse | undefined, topics: SnapshotTop
     if (by === 'lead') {
       leadAnswered += 1;
       if (lane && end) lane.leadSaid.push(end);
+      continue;
+    }
+    if (BY_LEAD_BOUNCE.has(by)) {
       continue;
     }
     if (!lane || !q.asked_at || q.state === 'held') continue;

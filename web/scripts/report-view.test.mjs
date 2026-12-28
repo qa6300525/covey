@@ -80,3 +80,56 @@ test('第一句：去掉 Markdown 记号，太长截到 60 字', () => {
   assert.equal(firstSentence(null), '');
   assert.equal(firstSentence('字'.repeat(80)).length, 60);
 });
+
+test('P1-3：负责人打回原话题（lead_bounce / bounced）排除出主人等待、主人答题量与负责人代答量，且兼容旧记录', () => {
+  const q = (over) => ({
+    token: 'q1',
+    topic_key: 'a',
+    state: 'answered',
+    asked_at: NOW - 300,
+    answered_at: NOW - 270,
+    closed_at: NOW - 270,
+    closed_by: 'lead_bounce',
+    ...over,
+  });
+  const topics = [topic('a', 1, '在做')];
+
+  // 1. 仅存在负责人打回时：主人等待、主人答题、负责人代答、问题总数均为 0
+  const onlyBounce = {
+    project_key: 'p',
+    turns: [turn('a', 1, { e: NOW - 100, seconds: 60 })],
+    questions: [
+      q({ token: 'qb1', closed_by: 'lead_bounce', asked_at: NOW - 300, closed_at: NOW - 270, answered_at: NOW - 270 }),
+      q({ token: 'qb2', closed_by: 'bounced', asked_at: NOW - 200, closed_at: NOW - 155, answered_at: NOW - 155 }),
+    ],
+  };
+  const mOnly = buildReport(onlyBounce, topics, undefined, NOW, NOW - 3600);
+  const laneOnly = mOnly.lanes.find((l) => l.key === 'a');
+  assert.deepEqual(mOnly.answeredWaits, []);
+  assert.equal(mOnly.leadAnswered, 0);
+  assert.equal(mOnly.questions.length, 0);
+  assert.equal(mOnly.waiting.length, 0);
+  assert.deepEqual(laneOnly.waits, []);
+  assert.deepEqual(laneOnly.said, []);
+  assert.deepEqual(laneOnly.leadSaid, []);
+
+  // 2. 混合场景：打回排除，旧记录（feedback、无 closed_by 旧答题）与负责人代答（lead）按原有口径统计
+  const mixed = {
+    project_key: 'p',
+    turns: [turn('a', 1, { e: NOW - 100, seconds: 60 })],
+    questions: [
+      q({ token: 'qb', closed_by: 'lead_bounce', asked_at: NOW - 500, closed_at: NOW - 470, answered_at: NOW - 470 }),
+      q({ token: 'ql', closed_by: 'lead', asked_at: NOW - 450, closed_at: NOW - 430, answered_at: NOW - 430 }),
+      q({ token: 'qo', closed_by: 'owner', asked_at: NOW - 400, closed_at: NOW - 340, answered_at: NOW - 340 }),
+      q({ token: 'qf', closed_by: 'feedback', asked_at: NOW - 300, closed_at: NOW - 180, answered_at: NOW - 180 }),
+      q({ token: 'qleg', closed_by: '', state: '', asked_at: NOW - 250, closed_at: null, answered_at: NOW - 70 }),
+    ],
+  };
+  const mMix = buildReport(mixed, topics, undefined, NOW, NOW - 3600);
+  const laneMix = mMix.lanes.find((l) => l.key === 'a');
+  assert.equal(mMix.leadAnswered, 1);
+  assert.deepEqual(mMix.answeredWaits, [60, 120, 180]);
+  assert.equal(laneMix.said.length, 3);
+  assert.equal(laneMix.waits.length, 3);
+  assert.equal(mMix.questions.length, 4);
+});

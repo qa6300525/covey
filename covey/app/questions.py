@@ -150,7 +150,7 @@ class Questions:
                                                                        status="submitting"))
 
     def paint_question_state(self, ctx, record):
-        if isinstance(record, dict) and record.get("steward") and record.get("status", "pending") != "pending":
+        if isinstance(record, dict) and (record.get("steward") or record.get("triage")) and record.get("status", "pending") != "pending":
             settled_review(ctx.state_dir, record)
         return self.display.paint(ctx, record)
 

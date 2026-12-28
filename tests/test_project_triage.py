@@ -1099,11 +1099,20 @@ class ForwardedAnswerTest(Held):
         self.assertEqual(self.reload()["triage"][-1]["kind"], "escalated")
 
     def test_an_answer_that_landed_makes_the_state_answered_by_the_lead(self):
+        # 提交中（submitting）不得提前进入终态或写入成功分流记录
         write_json(self.path, {**self.saved(), "status": "submitting", "answers": {"0": {"answers": ["新版"]}}}, ensure_ascii=False)
         flow.sweep(self.env, self.sent + 1)
+        self.assertEqual(triage.state(self.saved()), triage.HELD)
+        self.assertEqual([r for r in self.reload().get("triage") or () if r.get("kind") == "answered"], [])
+        # 确认续接已排入（status=answered, delivery_state=queued）后才推进到 answered_by_lead 并只记一次
+        write_json(self.path, {**self.saved(), "status": "answered", "delivery_state": "queued",
+                               "answers": {"0": {"answers": ["新版"]}}}, ensure_ascii=False)
+        flow.sweep(self.env, self.sent + 2)
         self.assertEqual((triage.state(self.saved()), self.saved()["triage"]["by"]), (triage.ANSWERED, "lead"))
+        self.assertEqual(len([r for r in self.reload().get("triage") or () if r.get("kind") == "answered"]), 1)
         flow.sweep(self.env, self.sent + 10000)
         self.show.assert_not_called()
+        self.assertEqual(len([r for r in self.reload().get("triage") or () if r.get("kind") == "answered"]), 1)
 
     def test_the_lead_is_told_the_answer_is_not_confirmed(self):
         from covey.app import project_tools
@@ -1463,28 +1472,40 @@ class ReversibleFirewallTest(ToolsCase):
         self.assertEqual(r_bad_mode["data"]["refused"], "mode")
         self.assertEqual(triage.state(read_object(path)), triage.HELD)
 
-        # 方向/目标/习惯取舍允许进负责人，但严禁按可逆原则代答
-        q_tradeoff = [{"id": "0", "header": "方向", "question": "核心目标和日常习惯取舍选 A 还是 B？",
-                       "options": [{"label": "新版"}, {"label": "旧版"}]}]
-        p2, route2 = self._hold(token="d" * 16, questions=q_tradeoff)
+        # 核心目标/日常习惯允许进负责人补充背景或打回，但严禁代答（两种模式均统一拒答）
+        q_goal = [{"id": "0", "header": "方向", "question": "核心目标和日常习惯取舍选 A 还是 B？",
+                   "options": [{"label": "新版"}, {"label": "旧版"}]}]
+        p2, route2 = self._hold(token="d" * 16, questions=q_goal)
         self.assertEqual(route2, flow.LEAD)
+        r_goal = self.tool("project_answer", thread=self.label, answers={"0": "新版"},
+                           mode="reversible", reason="想先试一下")
+        self.assertFalse(r_goal["ok"])
+        self.assertIn("严禁代答", r_goal["text"])
+        self.assertEqual(triage.state(read_object(p2)), triage.HELD)
+
+        # 方向/排期取舍（非核心目标/习惯）仍禁止可逆代答，并提示有主人依据可走 evidence
+        q_tradeoff = [{"id": "0", "header": "排期", "question": "这周先做 A 还是先保 B 的排期？",
+                       "options": [{"label": "新版"}, {"label": "旧版"}]}]
+        p2b, route2b = self._hold(token="f" * 16, questions=q_tradeoff)
+        self.assertEqual(route2b, flow.LEAD)
         r_trade = self.tool("project_answer", thread=self.label, answers={"0": "新版"},
-                            mode="reversible", reason="想先试一下")
+                            mode="reversible", reason="先试一下")
         self.assertFalse(r_trade["ok"])
         self.assertIn("不能按可逆原则代答", r_trade["text"])
-        self.assertEqual(triage.state(read_object(p2)), triage.HELD)
+        self.assertEqual(triage.state(read_object(p2b)), triage.HELD)
 
         # 即使手工写入含红线词的 held 问题，代答也会被二次硬闸拦住
         p3 = self.state / "questions" / ("e" * 16 + ".json")
         write_json(p3, {**question(topic=self.topic, token="e" * 16, job_key="x-e",
                                    questions=[{"id": "0", "question": "要部署到线上吗？",
                                                "options": [{"label": "新版"}, {"label": "旧版"}]}]),
+                        "created_at": NOW + 1,
                         "triage": {"state": triage.HELD, "at": NOW, "deadline": NOW + 180, "project": PID}},
                    ensure_ascii=False)
         r_red = self.tool("project_answer", thread=self.label, answers={"0": "新版"},
                           mode="reversible", reason="先上试试")
         self.assertFalse(r_red["ok"])
-        self.assertIn("不能按可逆原则代答", r_red["text"])
+        self.assertIn("严禁代答", r_red["text"])
         self.assertEqual(triage.state(read_object(p3)), triage.HELD)
         self.submit.assert_not_called()
 
@@ -1810,6 +1831,381 @@ class BounceEndToEndTest(HeldFixture):
         self.assertFalse((self.state / "one-min-pages").exists())
         self.app.questions.publish_question_card.assert_not_called()
         self.assertEqual(board_read.pending_questions(self.state, "oc_chat"), [])
+
+
+class T603ReviewLineARegressionTest(ToolsCase):
+    """T603 线 A 阻断项复现回归：P0 双模式目标/习惯拒答、P1-1 原生题送达确认、P1-2 持久化打回计数、P1-3 网页打回归属。"""
+
+    def setUp(self):
+        super().setUp()
+        mock.patch.dict(os.environ, {**SWITCH, "COVEY_COLLAB": "1", projects.MEMORY_ENV: "1"}).start()
+        self.addCleanup(mock.patch.stopall)
+        self.topic = self.tool("project_topic_start", request_id="m1", title="核对规则", prompt="核对规则并修复",
+                               workspace="project", readonly=True, why="复现测试")["data"]["topic_id"]
+        self.label = "T" + str(json.loads((self.state / "topics" / self.topic / "topic.json").read_text())["topic_number"])
+        self.app = self.env.topics.target(self.state, self.topic, CHAT)[0]
+        self.ctx_topic = SimpleNamespace(
+            state_dir=self.state, topic_id=self.topic, reply_to_message_id="root",
+            history_path=self.state / "topics" / self.topic / "history.jsonl",
+        )
+        self.entry, _ = project_memory.add(
+            self.state, PID, "实现细节统一选新版方案", "rule", "owner",
+            origin={"message_id": "om_owner_rule_1", "topic": self.topic},
+        )
+
+    def _hold(self, token, questions, *, extra=None):
+        path = self.state / "questions" / (token + ".json")
+        data = question(topic=self.topic, token=token, job_key="j-" + token[:4], questions=questions)
+        if extra:
+            data.update(extra)
+        write_json(path, data, ensure_ascii=False)
+        route = flow.Triage(runtime=SimpleNamespace(log=print), cards=mock.Mock())._route(
+            SimpleNamespace(state_dir=self.state), read_object(path),
+        )
+        return path, route
+
+    def test_p0_goal_and_habit_refused_in_both_evidence_and_reversible_modes_while_allowing_bounce_and_escalate(self):
+        cases = [
+            ("a1" * 8, [{"id": "0", "header": "目标", "question": "是否把专项目标调整为只做单平台？",
+                         "options": [{"label": "新版"}, {"label": "旧版"}]}]),
+            ("a2" * 8, [{"id": "0", "header": "习惯", "question": "是否改变日常工作习惯，改为每次改动自动弹审批卡？",
+                         "options": [{"label": "新版"}, {"label": "旧版"}]}]),
+        ]
+        submitted = []
+        with mock.patch.object(self.app.questions, "submit_answer", side_effect=lambda *a: submitted.append(a)):
+            for tok, qs in cases:
+                path, route = self._hold(tok, qs)
+                # 路由仍交负责人先补背景或打回，不绕过负责人
+                self.assertEqual(route, flow.LEAD)
+                self.assertEqual(project_gates.lead_risk(qs), "")
+                self.assertTrue(project_gates.goal_habit_risk(qs))
+                self.assertTrue(project_gates.answer_risk(qs))
+                self.assertTrue(project_gates.reversible_risk(qs))
+
+                # 证据模式（即使带有效主人记忆）统一拒答
+                res_ev = self.tool("project_answer", thread=self.label, answers={"0": "新版"},
+                                   mode="evidence", evidence=[self.entry["id"]])
+                self.assertFalse(res_ev["ok"])
+                self.assertIn("严禁代答", res_ev["text"])
+                self.assertEqual(triage.state(read_object(path)), triage.HELD)
+
+                # 可逆模式同样统一拒答
+                res_rev = self.tool("project_answer", thread=self.label, answers={"0": "新版"},
+                                    mode="reversible", reason="先试一下可随时改回")
+                self.assertFalse(res_rev["ok"])
+                self.assertIn("严禁代答", res_rev["text"])
+                self.assertEqual(triage.state(read_object(path)), triage.HELD)
+                self.assertEqual(submitted, [])
+
+                # 仍允许负责人补背景转主人（project_escalate）
+                with mock.patch.object(flow, "show", return_value=True):
+                    res_esc = self.tool("project_escalate", thread=self.label, why="涉及核心目标或日常习惯，需主人拍板",
+                                        context="已核对现状", recommend="新版", if_not="旧版需额外维护")
+                self.assertTrue(res_esc["ok"], res_esc)
+                self.assertEqual(triage.state(read_object(path)), triage.ESCALATED)
+
+        # 也保留对核心目标/习惯题先打回补背景的能力
+        p_bnc, _ = self._hold("a3" * 8, cases[0][1])
+        with mock.patch.object(self.app.questions, "submit_answer", side_effect=lambda c, ch, tk, f, ev: write_json(
+            p_bnc, {**read_object(p_bnc), "status": "answered", "delivery_state": "queued",
+                    "response_kind": "feedback", "feedback": f.get("_question_feedback", ""), "answer_event": ev},
+            ensure_ascii=False,
+        )):
+            res_bnc = self.tool("project_bounce", thread=self.label, reason="缺少选项后果和影响面，补齐后再转主人")
+        self.assertTrue(res_bnc["ok"], res_bnc)
+        self.assertEqual(triage.state(read_object(p_bnc)), triage.BOUNCED)
+
+        # 普通命名/局部可逆细节不被误升，证据模式与可逆模式均正常通过
+        q_local = [{"id": "0", "header": "命名", "question": "内部解析辅助函数叫 parse_item 还是 read_item？",
+                    "options": [{"label": "parse_item"}, {"label": "read_item"}]}]
+        self.assertEqual(project_gates.answer_risk(q_local), "")
+        self.assertEqual(project_gates.reversible_risk(q_local), "")
+        p_ok, route_ok = self._hold("a4" * 8, q_local)
+        self.assertEqual(route_ok, flow.LEAD)
+        with mock.patch.object(self.app.questions, "submit_answer", side_effect=lambda c, ch, tk, f, ev: write_json(
+            p_ok, {**read_object(p_ok), "status": "answered", "delivery_state": "queued",
+                   "answers": {"0": {"answers": ["parse_item"]}}, "answer_event": ev},
+            ensure_ascii=False,
+        )):
+            res_ok = self.tool("project_answer", thread=self.label, answers={"0": "parse_item"},
+                               mode="reversible", reason="局部命名细节，可随时一键重命名")
+        self.assertTrue(res_ok["ok"], res_ok)
+        self.assertEqual(triage.state(read_object(p_ok)), triage.ANSWERED)
+
+    def test_p1_2_bounce_limit_survives_40_other_topic_rows_and_resets_only_on_done_or_reset_event(self):
+        def fake_submit(ctx, chat, tok, fields, ev):
+            p = self.state / "questions" / (tok + ".json")
+            write_json(p, {**read_object(p), "status": "answered", "delivery_state": "queued",
+                           "response_kind": "feedback", "feedback": fields.get("_question_feedback", ""),
+                           "answer_event": ev}, ensure_ascii=False)
+
+        with mock.patch.object(self.app.questions, "submit_answer", side_effect=fake_submit):
+            for idx, tok in enumerate(("b1" * 8, "b2" * 8), 1):
+                write_job(self.state, f"lead-wake-p12-{idx}", topic_id=LEAD, chat_id=CHAT, job_id=10 + idx,
+                          status="running", message_id=f"lead-p12-{idx}", user_text="收件箱")
+                self._hold(tok, [{"id": "0", "question": f"第 {idx} 题？", "options": [{"label": "A"}, {"label": "B"}]}])
+                res = self.tool("project_bounce", thread=self.label, reason=f"先自查第 {idx} 项", request_id=f"rb-{idx}")
+                self.assertTrue(res["ok"], res)
+                self.assertEqual(res["data"]["count"], idx)
+
+        # 用真实 log_row 追加 45 条其他话题的记录，把原话题的 2 条打回记录挤出 40 条展示窗口
+        for i in range(45):
+            flow.log_row(self.state, PID, f"其他话题记录 {i}", topic=f"other-topic-{i}", kind="answered")
+        proj_after = self.reload()
+        self.assertEqual(len(proj_after["triage"]), flow.LOG_KEPT)
+        self.assertFalse(any(r.get("topic") == self.topic for r in proj_after["triage"]))
+
+        # 独立持久化计数仍在，且幂等去重不会重复递增
+        self.assertEqual(flow.consecutive_bounces(self.state, proj_after, self.topic), 2)
+        self.assertEqual(flow.record_bounce_settled(self.state, PID, self.topic, "b2" * 8), 2)
+        self.assertEqual(flow.consecutive_bounces(self.state, self.reload(), self.topic), 2)
+
+        # 第 3 次连续打回仍被硬拦住
+        write_job(self.state, "lead-wake-p12-3", topic_id=LEAD, chat_id=CHAT, job_id=13,
+                  status="running", message_id="lead-p12-3", user_text="收件箱")
+        self._hold("b3" * 8, [{"id": "0", "question": "第 3 题？", "options": [{"label": "A"}, {"label": "B"}]}])
+        res3 = self.tool("project_bounce", thread=self.label, reason="还想打回", request_id="rb-3")
+        self.assertFalse(res3["ok"])
+        self.assertEqual(res3["data"].get("refused"), "bounce_limit")
+
+        # 仅在该话题真实完成一轮 done 后清零计数
+        streak_at = float(self.reload()["bounce_streaks"][self.topic]["at"])
+        write_job(self.state, "topic-done-after-bounce", topic_id=self.topic, chat_id=CHAT, job_id=99,
+                  status="done", message_id="msg-done-99", timings={"execution_finished": streak_at + 10})
+        self.assertEqual(flow.consecutive_bounces(self.state, self.reload(), self.topic), 0)
+
+        # 再次打回后，通过 escalate / answered 重置事件也会清零且不回退读旧展示记录
+        with mock.patch.object(self.app.questions, "submit_answer", side_effect=fake_submit):
+            res_after_done = self.tool("project_bounce", thread=self.label, reason="完成后新问题先自查", request_id="rb-4")
+        self.assertTrue(res_after_done["ok"], res_after_done)
+        self.assertEqual(res_after_done["data"]["count"], 1)
+
+        p_esc, _ = self._hold("b4" * 8, [{"id": "0", "question": "升级题？", "options": [{"label": "A"}, {"label": "B"}]}])
+        with mock.patch.object(flow, "show", return_value=True):
+            res_esc = self.tool("project_escalate", thread=self.label, why="转给主人定")
+        self.assertTrue(res_esc["ok"], res_esc)
+        self.assertEqual(triage.state(read_object(p_esc)), triage.ESCALATED)
+        self.assertEqual(flow.consecutive_bounces(self.state, self.reload(), self.topic), 0)
+
+    def test_p1_3_web_pairing_attributes_lead_bounce_separately_and_keeps_legacy_feedback(self):
+        from covey.app import web_pairing
+
+        # 1. 负责人打回（已确认终态）：导出 closed_by="lead_bounce"，不归为 feedback/owner/lead
+        bounced = {
+            **question(topic=self.topic, token="c1" * 8, job_key="j-c1"),
+            "status": "answered",
+            "response_kind": "feedback",
+            "feedback": "打回理由（第 1/2 次）：先跑单测",
+            "answer_event": "lead-bounce-r1",
+            "created_at": 1000.0,
+            "answered_at": 1030.0,
+            "triage": {"state": triage.BOUNCED, "by": "lead", "at": 1030.0, "project": PID, "action": "bounce"},
+        }
+        view_bounced = web_pairing.question(bounced, self.topic, 0, PID, 1)
+        self.assertEqual(view_bounced["closed_by"], "lead_bounce")
+        self.assertIn("打回原话题", web_pairing.settled_words(bounced))
+
+        # 2. 在途原生打回（awaiting_ack，未确认送达）：导出为 held，不提前关闭也不计主人等待
+        inflight = {
+            **question(topic=self.topic, token="c2" * 8, job_key="j-c2"),
+            "status": "answered",
+            "native_live_question": True,
+            "delivery_state": "awaiting_ack",
+            "response_kind": "feedback",
+            "answer_event": "lead-bounce-r2",
+            "created_at": 1000.0,
+            "answered_at": 1020.0,
+            "triage": {"state": triage.HELD, "answering": 1015.0, "project": PID, "action": "bounce"},
+        }
+        view_inflight = web_pairing.question(inflight, self.topic, 0, PID, 1)
+        self.assertEqual(view_inflight["state"], "held")
+        self.assertEqual(view_inflight["closed_by"], "")
+        self.assertIsNone(view_inflight["answered_at"])
+
+        # 3. 兼容旧记录：普通主人补充说明仍归为 closed_by="feedback"
+        owner_fb = {
+            **question(topic=self.topic, token="c3" * 8, job_key="j-c3"),
+            "status": "answered",
+            "response_kind": "feedback",
+            "feedback": "我先补充一条上下文",
+            "answer_event": "ev-owner-1",
+            "created_at": 1000.0,
+            "answered_at": 1050.0,
+        }
+        view_fb = web_pairing.question(owner_fb, self.topic, 0, PID, 1)
+        self.assertEqual(view_fb["closed_by"], "feedback")
+
+
+class NativeLiveTriageDeliveryTest(HeldFixture):
+    """P1-1 真实原生题夹具：awaiting_ack / uncertain / 迟到回执 / 取消与折叠不得提前记成功或重发。"""
+
+    def setUp(self):
+        super().setUp()
+        self.env = SimpleNamespace(
+            state_dir=self.state,
+            runtime=self.app.runtime,
+            topics=SimpleNamespace(target=lambda state, topic, chat: (self.app, self.ctx_topic, None)),
+        )
+        self.answer_calls = []
+
+        class FakeControl:
+            def __init__(self, calls):
+                import threading
+                self.control_lock = threading.Lock()
+                self.user_requests = {}
+                self._calls = calls
+                self.fail_on_answer = None
+
+            def answer(self, request_id, delivered):
+                self._calls.append((request_id, delivered))
+                if self.fail_on_answer is not None:
+                    raise self.fail_on_answer
+
+        self.control = FakeControl(self.answer_calls)
+        self.job.backend_control = self.control
+        self.live_patch = mock.patch.object(self.app.questions.native, "live_control", return_value=None).start()
+        self.addCleanup(self.live_patch.stop)
+        self.paint_patch = mock.patch.object(self.app.questions, "paint_later", return_value=True).start()
+        self.addCleanup(self.paint_patch.stop)
+        self.addCleanup(lambda: self.job.card_updates.close() if self.job.card_updates else None)
+        upsert_job_record(self.state, self.job.message_id, status="running", execution_status="running")
+
+    def _make_live_held(self, token, req_id, questions):
+        path = self.state / "questions" / f"{token}.json"
+        rec = {
+            **self.record,
+            "token": token,
+            "request_id": req_id,
+            "status": "pending",
+            "blocking": True,
+            "native_live_question": True,
+            "display_pending": True,
+            "body_delivery_required": False,
+            "questions": questions,
+            "triage": {"state": triage.HELD, "at": time.time(), "deadline": time.time() + 180,
+                       "project": PID, "receipt": True},
+        }
+        write_json(path, rec, ensure_ascii=False)
+        self.control.user_requests[req_id] = True
+        return path
+
+    def test_native_bounce_and_reversible_answer_stay_held_during_awaiting_ack_and_settle_once_on_late_ack(self):
+        from covey.app.interaction import _resolve_live_question
+
+        # 1. 原生题打回：后端收下一次写入但不立即发 ack -> 保持 held、不记分流成功、不递增计数
+        p_bnc = self._make_live_held("d1" * 8, "req-bnc", [
+            {"id": "0", "header": "细节", "question": "这个临时变量叫 foo 还是 bar？",
+             "options": [{"label": "foo"}, {"label": "bar"}]},
+        ])
+        res_bnc = flow.bounce(
+            self.env, self.app, self.ctx_topic, "oc_chat", projects.read_record(self.state, PID),
+            "请先自己核对命名规范", "lead-bounce-live1", require="跑完单测",
+        )
+        self.assertEqual(res_bnc["status"], "pending")
+        self.assertEqual(len(self.answer_calls), 1)
+        rec_bnc = read_object(p_bnc)
+        self.assertEqual(rec_bnc["status"], "answered")
+        self.assertEqual(rec_bnc["delivery_state"], "awaiting_ack")
+        self.assertEqual(triage.state(rec_bnc), triage.HELD)
+        self.assertEqual(projects.read_record(self.state, PID).get("triage") or [], [])
+        self.assertEqual(flow.consecutive_bounces(self.state, projects.read_record(self.state, PID), self.job.topic_id), 0)
+
+        # 清扫在等待确认窗口内保持 held 且不重发
+        flow.sweep(self.env, time.time() + 5)
+        self.assertEqual(triage.state(read_object(p_bnc)), triage.HELD)
+        self.assertEqual(len(self.answer_calls), 1)
+
+        # 迟到回执到达：只对账一次、推进到 bounced、记录 1 条日志、计数增至 1，不重发
+        _resolve_live_question(self.app.cards, self.app.questions, self.ctx_topic, self.job, {"requestId": "req-bnc"})
+        rec_bnc_after = read_object(p_bnc)
+        self.assertEqual(rec_bnc_after["delivery_state"], "delivered")
+        self.assertEqual(triage.state(rec_bnc_after), triage.BOUNCED)
+        self.assertEqual(len(self.answer_calls), 1)
+        proj = projects.read_record(self.state, PID)
+        bounced_rows = [r for r in proj.get("triage") or () if r.get("kind") == "bounced"]
+        self.assertEqual(len(bounced_rows), 1)
+        self.assertEqual(flow.consecutive_bounces(self.state, proj, self.job.topic_id), 1)
+
+        # 重复迟到回执与清扫均幂等
+        _resolve_live_question(self.app.cards, self.app.questions, self.ctx_topic, self.job, {"requestId": "req-bnc"})
+        flow.sweep(self.env, time.time() + 20)
+        self.assertEqual(len([r for r in projects.read_record(self.state, PID).get("triage") or () if r.get("kind") == "bounced"]), 1)
+        self.assertEqual(flow.consecutive_bounces(self.state, projects.read_record(self.state, PID), self.job.topic_id), 1)
+
+        # 2. 原生题可逆代答：同样在 awaiting_ack 期间保持 held，迟到回执后才推进到 answered_by_lead 并重置打回计数
+        p_rev = self._make_live_held("d2" * 8, "req-rev", [
+            {"id": "0", "header": "细节", "question": "局部辅助变量用 snake 还是 camel？",
+             "options": [{"label": "snake"}, {"label": "camel"}]},
+        ])
+        res_rev = flow.answer(
+            self.env, self.app, self.ctx_topic, "oc_chat", projects.read_record(self.state, PID),
+            {"0": "snake"}, "lead-rev-live1", mode=triage.MODE_REVERSIBLE, reason="纯内部变量命名，随时可改回",
+        )
+        self.assertEqual(res_rev["status"], "pending")
+        self.assertEqual(len(self.answer_calls), 2)
+        rec_rev = read_object(p_rev)
+        self.assertEqual(rec_rev["delivery_state"], "awaiting_ack")
+        self.assertEqual(triage.state(rec_rev), triage.HELD)
+        self.assertEqual([r for r in projects.read_record(self.state, PID).get("triage") or () if r.get("kind") == "answered"], [])
+
+        _resolve_live_question(self.app.cards, self.app.questions, self.ctx_topic, self.job, {"requestId": "req-rev"})
+        rec_rev_after = read_object(p_rev)
+        self.assertEqual(rec_rev_after["delivery_state"], "delivered")
+        self.assertEqual(triage.state(rec_rev_after), triage.ANSWERED)
+        self.assertEqual(len(self.answer_calls), 2)
+        proj_after = projects.read_record(self.state, PID)
+        self.assertEqual(len([r for r in proj_after.get("triage") or () if r.get("kind") == "answered"]), 1)
+        self.assertEqual(flow.consecutive_bounces(self.state, proj_after, self.job.topic_id), 0)
+
+    def test_native_uncertain_never_becomes_bounced_after_sweep_and_late_ack_only_reconciles(self):
+        from covey.app.interaction import _resolve_live_question
+
+        p_unc = self._make_live_held("d3" * 8, "req-unc", [
+            {"id": "0", "header": "细节", "question": "日志级别用 info 还是 debug？",
+             "options": [{"label": "info"}, {"label": "debug"}]},
+        ])
+        self.control.fail_on_answer = RuntimeError("pipe interrupted after write")
+        with self.assertRaisesRegex(ValueError, "送达未确认"):
+            flow.bounce(
+                self.env, self.app, self.ctx_topic, "oc_chat", projects.read_record(self.state, PID),
+                "先核对默认级别", "lead-bounce-unc",
+            )
+        self.assertEqual(len(self.answer_calls), 1)
+        rec_unc = read_object(p_unc)
+        self.assertEqual(rec_unc["status"], "uncertain")
+        # 绝不可推进成 bounced，应转待核查（escalated / error），不计成功、不递增计数
+        self.assertEqual(triage.state(rec_unc), triage.ESCALATED)
+        self.assertNotEqual(triage.state(rec_unc), triage.BOUNCED)
+        flow.sweep(self.env, time.time() + 10)
+        self.assertEqual(triage.state(read_object(p_unc)), triage.ESCALATED)
+        proj = projects.read_record(self.state, PID)
+        self.assertEqual([r for r in proj.get("triage") or () if r.get("kind") == "bounced"], [])
+        self.assertEqual(flow.consecutive_bounces(self.state, proj, self.job.topic_id), 0)
+
+        # 迟到回执只对账 question 记录，不重发也不破坏终态
+        _resolve_live_question(self.app.cards, self.app.questions, self.ctx_topic, self.job, {"requestId": "req-unc"})
+        rec_final = read_object(p_unc)
+        self.assertEqual((rec_final["status"], rec_final["delivery_state"]), ("answered", "delivered"))
+        self.assertEqual(triage.state(rec_final), triage.ESCALATED)
+        self.assertEqual(len(self.answer_calls), 1)
+
+    def test_cancelled_and_superseded_held_questions_never_log_success_or_increment_bounce(self):
+        for tok, closed_status in (("d4" * 8, "cancelled"), ("d5" * 8, "superseded")):
+            path = self._make_live_held(tok, "req-" + closed_status, [
+                {"id": "0", "header": "细节", "question": "测试选项？", "options": [{"label": "A"}, {"label": "B"}]},
+            ])
+            write_json(path, {
+                **read_object(path),
+                "status": closed_status,
+                "triage": {**triage.of(read_object(path)), "answering": time.time(), "action": "bounce", "reason": "自查"},
+            }, ensure_ascii=False)
+            flow.sweep(self.env, time.time() + 1)
+            rec = read_object(path)
+            self.assertEqual(triage.state(rec), triage.ESCALATED)
+            self.assertEqual(rec["triage"]["by"], "system")
+        proj = projects.read_record(self.state, PID)
+        self.assertEqual([r for r in proj.get("triage") or () if r.get("kind") in {"bounced", "answered"}], [])
+        self.assertEqual(flow.consecutive_bounces(self.state, proj, self.job.topic_id), 0)
 
 
 if __name__ == "__main__":

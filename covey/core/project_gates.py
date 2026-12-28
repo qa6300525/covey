@@ -118,9 +118,11 @@ _OPS_EXTRA = re.compile(
 )
 
 
-_GOAL_HABIT = re.compile(
-    r"核心目标|专项目标|日常习惯|工作习惯|交互习惯|使用习惯|验收习惯|长期约定|"
-    r"技术路线|路线选择|大方向|整体架构|架构选型|立项|砍需求|缩水|扩大范围|范围变更|排期|延期|截止时间"
+_CORE_GOAL_HABIT = re.compile(
+    r"(?:核心|专项|项目)目标|(?:日常|工作|交互|使用|验收)习惯|改变(?:你|主人)?的?(?:日常|工作|交互|使用|验收)?习惯"
+)
+_DIRECTION_SCOPE = re.compile(
+    r"长期约定|技术路线|路线选择|大方向|整体架构|架构选型|立项|砍需求|缩水|扩大范围|范围变更|排期|延期|截止时间"
 )
 
 
@@ -157,22 +159,38 @@ def lead_risk(questions) -> str:
     return _question_risk(questions, include_blocked=False)
 
 
+def goal_habit_risk(questions) -> str:
+    """核心目标与日常习惯检查：涉及核心目标或日常习惯决定时返回阻断原因，空串代表未命中。"""
+    for q in questions if isinstance(questions, (list, tuple)) else ():
+        if not isinstance(q, dict):
+            continue
+        combined = "\n".join([*texts([q]), str(q.get("context") or "")])
+        if _CORE_GOAL_HABIT.search(combined):
+            return "核心目标或日常习惯"
+    return ""
+
+
+def answer_risk(questions) -> str:
+    """负责人提交代答前的共同硬校验（证据模式与可逆模式共用）：红线层与核心目标/日常习惯均严禁代答。"""
+    return lead_risk(questions) or goal_habit_risk(questions)
+
+
 def tradeoff(questions) -> bool:
     return any(re.search("方向|承诺|优先级|取舍|优先做|先做哪|优先哪|先保|改期", text)
                for text in [*texts(questions), *(str(q.get("context") or "") for q in questions)])
 
 
 def reversible_risk(questions) -> str:
-    """低风险可逆代拍板的阻断检查：命中红线层，或涉及方向/核心目标/日常习惯/优先级取舍时返回阻断原因，空串代表可按可逆原则代答。"""
-    red = lead_risk(questions)
-    if red:
-        return red
+    """低风险可逆代拍板的阻断检查：先过共同硬校验，再拦截方向/范围/排期/优先级取舍，空串代表可按可逆原则代答。"""
+    hard = answer_risk(questions)
+    if hard:
+        return hard
     if tradeoff(questions):
         return "方向或优先级取舍"
     for q in questions if isinstance(questions, (list, tuple)) else ():
         if not isinstance(q, dict):
             continue
         combined = "\n".join([*texts([q]), str(q.get("context") or "")])
-        if _GOAL_HABIT.search(combined):
-            return "核心目标、日常习惯或高代价方向选择"
+        if _DIRECTION_SCOPE.search(combined):
+            return "长期约定或高代价方向/范围选择"
     return ""
