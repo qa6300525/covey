@@ -735,16 +735,18 @@ class ListingTest(Case):
 
     def test_off_the_leads_tools_are_as_they_were(self):
         self.assertEqual([tool["name"] for tool in butler_tool_specs.lead_tools({})], LEAD_NAMES)
-        self.assertEqual(butler_tool_specs.lead_tools({**TRIAGE})[-2:], butler_tool_specs.TRIAGE_TOOLS)
+        self.assertEqual(butler_tool_specs.lead_tools({**TRIAGE})[-3:], butler_tool_specs.TRIAGE_TOOLS)
         self.assertEqual(butler_tool_specs.lead_tools({turn_source.SWITCH: "0", **TRIAGE}), butler_tool_specs.lead_tools(TRIAGE))
         self.assertNotIn("project_checklist", [tool["name"] for tool in butler_mcp.tool_list({butler.LEAD_ENV: PID})])
 
     def test_on_the_lead_has_project_checklist_and_project_answer_asks_for_evidence(self):
         tools = butler_tool_specs.lead_tools({**COLLAB, **TRIAGE})
-        self.assertEqual([tool["name"] for tool in tools], [*LEAD_NAMES, "project_checklist", "project_answer", "project_escalate"])
+        self.assertEqual([tool["name"] for tool in tools], [*LEAD_NAMES, "project_checklist", "project_answer", "project_bounce", "project_escalate"])
         answer = next(tool for tool in tools if tool["name"] == "project_answer")
-        self.assertEqual(answer["input_schema"]["required"], ["thread", "answers", "evidence"])
+        self.assertEqual(answer["input_schema"]["required"], ["thread", "answers"])
         self.assertIn("evidence", answer["input_schema"]["properties"])
+        self.assertIn("mode", answer["input_schema"]["properties"])
+        self.assertIn("reason", answer["input_schema"]["properties"])
         self.assertIn(butler_tool_specs.EVIDENCE_NOTE, answer["description"])
         self.assertNotIn("evidence", butler_tool_specs.TRIAGE_TOOLS[0]["input_schema"]["properties"])  # Not changed in place.
         self.assertEqual([tool["name"] for tool in butler_tool_specs.lead_tools(COLLAB)], [*LEAD_NAMES, "project_checklist"])

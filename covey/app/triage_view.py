@@ -5,10 +5,38 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
-from covey.core import memory, project_memory, projects, triage, turn_source
+from covey.core import board_read, memory, project_memory, projects, triage, turn_source
+from covey.core.jobs import topic_job_records
 from covey.core.text import cut
 from covey.core.store import directory_store
 from covey.core.topics import topic_label
+
+
+def consecutive_bounces(state_dir, project, topic_id) -> int:
+    """Consecutive trailing ``bounced`` triage rows for ``topic_id`` in ``project`` since its last non-bounce triage row
+    or its last cleanly finished (``done``) turn."""
+    rows = project.get("triage") if isinstance(project, dict) and isinstance(project.get("triage"), list) else []
+    topic = str(topic_id or "")
+    if not topic or not rows:
+        return 0
+    last_done_at = 0.0
+    if state_dir:
+        for job in topic_job_records(Path(state_dir), topic):
+            if job.get("status") == "done":
+                at = float(board_read.ended_at(job) or 0.0)
+                if at > last_done_at:
+                    last_done_at = at
+    count = 0
+    for row in reversed(rows):
+        if not isinstance(row, dict) or str(row.get("topic") or "") != topic:
+            continue
+        if row.get("kind") != "bounced":
+            break
+        row_at = float(row.get("at") or 0.0)
+        if last_done_at and row_at and row_at < last_done_at:
+            break
+        count += 1
+    return count
 
 
 def held_questions(state_dir, topics=None) -> list:
@@ -71,7 +99,11 @@ def pack_block(state_dir, project) -> str:
     now, out = time.time(), []
     for _, row in rows:
         left = max(0, int(float(triage.of(row).get("deadline") or 0) - now))
-        out.append(f"- {topic_label(Path(state_dir), row.get('topic_id')) or str(row.get('topic_id'))[:8]}（还剩 {left} 秒转给主人）\n"
+        tid = str(row.get("topic_id") or "")
+        bounces = consecutive_bounces(state_dir, project, tid)
+        bounce_hint = (f"；已达打回上限 {bounces}/{triage.BOUNCE_MAX} 次，请代答或转主人" if bounces >= triage.BOUNCE_MAX
+                       else f"；已连续打回 {bounces}/{triage.BOUNCE_MAX} 次" if bounces > 0 else "")
+        out.append(f"- {topic_label(Path(state_dir), tid) or tid[:8]}（还剩 {left} 秒转给主人{bounce_hint}）\n"
                    + "\n".join("  " + line for line in question_lines(row)))
-    return ("交给你的话题问题（能依据专项记忆和主人定过的事回答的，用 project_answer 替主人答；答不了用 project_escalate 转给主人）：\n"
+    return ("交给你的话题问题（有依据或低风险可逆实现细节用 project_answer；可自查自修或缺背景用 project_bounce 打回；红线或高代价用 project_escalate 转主人）：\n"
             + "\n".join(out))

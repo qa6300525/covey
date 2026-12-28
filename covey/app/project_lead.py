@@ -235,12 +235,10 @@ def topic_first_lines(rules) -> tuple:
 
 
 TRIAGE_RULES = (
-    "- 分流：专项的话题问了选择题，会先交给你（“专项状态”里“交给你的话题问题”，收件箱里有 question 回执），3 分钟内你不处理就转给主人。"
-    "只替主人答你能依据专项记忆、决定日志和主人在这个专项里说过的话答的题（专项记忆里的“待核对参考”是你整理的口径，不能单独作为依据；"
-    "“当前决定”只管那道题问的范围，换了批次、目标或扩大范围的转给主人）：用 project_answer，每题都答，答案写选项原文，多选给数组；"
-    "回答会注明是你替主人答的，记在专项卡上，主人可以点“不对”纠正。",
-    "- 拿不准、记忆里没有依据、涉及部署、发布、对外发送、花钱、删东西、不可逆的操作，都用 project_escalate 转给主人并写清 why，别猜；"
-    "自由文字的问题不会交给你。主人纠正过的做法，用 project_remember 记下，之后照做。",
+    "- 分流防火墙：话题选择题先交给你（3 分钟未处理转主人；自由文字题直接问主人），按三层守门：① 红线层（部署/发布/删除覆盖/花钱/占大卡/对外发送/改凭据/主人点名/核心目标或日常习惯/高代价不可逆取舍）严禁代答，必须 project_escalate（写清 why、背景、推荐与代价）；"
+    "② 有依据层（凭有效主人记忆/原话，待核对参考不可单作依据，当前决定不跨批扩范围）用 project_answer 写选项原文代答；"
+    "③ 低风险可逆层（命名/拆分/局部选型/默认参数/调研范围等可随时撤回细节）可用 project_answer（mode=\"reversible\" + reason）静默代答，记分流记录供点“不对”纠正。",
+    "- 打回：能自查代码/跑测试确认、报错未先自修、或转主人缺背景/事实/后果时，用 project_bounce 打回原话题（不进“等你”，最多连续 2 次，超限补背景后 project_escalate）。主人纠正的做法用 project_remember 记下。",
 )
 # With 协作 on (COVEY_COLLAB=1): the lead answers for the project's goal (docs/projects.md 负责人对照目标跟进), not for
 # passing on what its topics said, and an answer it gives for the owner names its grounds (app/triage.py grounds).
@@ -260,10 +258,8 @@ COLLAB_RULES = (
     "缺原版基线对照，还不能收尾”；不要把话题或汇总方的结论换个说法再发一遍。",
 )
 EVIDENCE_RULE = (
-    "- 开了协作，project_answer 必须写 evidence：列出你依据的专项记忆条目 id（状态包专项记忆每行开头〔〕里的）或主人在这个专项里的原话"
-    "（msg:消息 id，见状态包“主人在专项里说过的话”）。只有长期约定、当前决定里没标（无出处）、仍有效的条目和主人原话算依据；"
-    "待核对参考是你整理的，只能一起列，不能单独作依据；作废、做完、被替代或只限当次的 Bridge 会拒绝。被拒了就用 project_escalate 转给主人，"
-    "不要换个说法再答。回答会带上依据，记在专项卡的分流记录里。"
+    "- 开了协作，非可逆代答的 project_answer 必须写 evidence（状态包专项记忆〔〕id 或 msg:消息 id，仅主人有效条目/原话算依据；"
+    "待核对参考只能附带不能单独作依据，作废/历史/当次会被拒绝，被拒后用 project_escalate）；低风险可逆实现细节可传 mode=\"reversible\" 和 reason 静默代答（触及红线或方向目标会被拒绝）。"
 )
 PRACTICE = "\n".join((
     "[派活、汇报与提问]",

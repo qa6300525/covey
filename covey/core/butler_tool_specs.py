@@ -430,23 +430,29 @@ PROJECT_TOOLS = (
 TRIAGE_ENV = "COVEY_PROJECT_TRIAGE"
 TRIAGE_TOOLS = (
     {"name": "project_answer",
-     "description": "替主人答专项里一个话题交给你的选择题（题目在“专项状态”的“交给你的话题问题”里）。只答能依据专项记忆和主人定过的事回答的"
-                    "（专项记忆里的“待核对参考”是你整理的，不能单独作为依据）；"
-                    "每题都要答，答案必须是选项原文，多选的给数组。拿不准就用 project_escalate，不要猜。回答会注明是负责人替主人答的，话题照常往下做，"
-                    "也会记进专项卡的分流记录，主人看得到、可以点“不对”。",
+     "description": "代答话题选择题：默认 evidence 凭主人有效依据；非红线低风险可逆细节可传 mode=\"reversible\" 和 reason 静默代答（记分流记录可点“不对”）。每题写选项原文。",
      "input_schema": {"type": "object", "required": ["thread", "answers"], "properties": {
          "thread": THREAD,
-         "answers": {"type": "object", "description": "题目 id（或题目原文）→ 选项原文；多选的给数组",
-                     "additionalProperties": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]}}}}},
+         "answers": {"type": "object", "description": "题目 id→选项原文（多选数组）",
+                     "additionalProperties": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]}},
+         "mode": {"type": "string", "enum": ["evidence", "reversible"], "description": "evidence（默认）或 reversible（低风险可逆，须填 reason）"},
+         "reason": {"type": "string", "description": "可逆理由与改回方式（≤160字）"}}}},
+    {"name": "project_bounce",
+     "description": "将可自查自修或缺决策背景的提问打回原话题（不进“等你”，记分流记录，最多连续 2 次，超限补背景转主人）。",
+     "input_schema": {"type": "object", "required": ["thread", "reason"], "properties": {
+         "thread": THREAD,
+         "reason": {"type": "string", "description": "打回理由（≤200字）"},
+         "require": {"type": "string", "description": "可选：需自查/修复/补齐项（≤300字）"}}}},
     {"name": "project_escalate",
-     "description": "专项里一个话题交给你的问题，你答不了或不该替主人答，转给主人：问题卡马上发给主人，卡上带上你写的 why。"
-                    f"拿不准、涉及{ASK_SHORT}或别的撤不回的操作，都转。3 分钟没人处理也会自动转给主人。"
-                    "手机上主人只看得到这张卡：能写就写 context（这题在改什么）和 recommend（你推荐哪个选项，原文）、if_not（不选它的代价）。",
+     "description": f"转给主人：红线（{ASK_SHORT}、改凭据、亲定、核心目标/习惯或高代价取舍）必转；尽量附背景、推荐选项原文和不选代价。3 分钟未处理自动转。",
      "input_schema": {"type": "object", "required": ["thread", "why"], "properties": {
-         "thread": THREAD, "why": {"type": "string", "description": "一句话：为什么要主人定"},
-         "context": {"type": "string", "description": "可选，背景一句话：这题在改什么、为什么现在问（最多 120 字）"},
-         "recommend": {"type": "string", "description": "可选，你推荐的选项（写选项原文）"},
-         "if_not": {"type": "string", "description": "可选，一句话：不选推荐项的代价（写了 recommend 才有用）"}}}},
+         "thread": THREAD, "why": {"type": "string", "description": "转主人理由"},
+         "context": {"type": "string", "description": "可选：背景（≤120字）"},
+         "recommend": {"type": "string", "description": "可选：推荐选项原文"},
+         "if_not": {"type": "string", "description": "可选：不选推荐代价"},
+         "background": {"type": "string", "description": "兼容 context"},
+         "evidence": {"type": "string", "description": "兼容实测依据"},
+         "cost": {"type": "string", "description": "兼容 if_not"}}}},
 )
 COLLAB_ENV = "COVEY_COLLAB"
 CHECKLIST_ITEM = {"type": "object", "properties": {
@@ -493,11 +499,8 @@ CHECKLIST_TOOLS = (
              "how": {"type": "string", "description": "一句话：怎么处理的（谁补了、证据在哪，或主人说不用补）"}}}}}}},
 )
 EVIDENCE = {"type": "array", "minItems": 1, "maxItems": 6, "items": {"type": "string"},
-            "description": "替主人答题的依据：专项记忆条目的 id（状态包专项记忆每行开头〔〕里的，如 0123456789abcdef-2），"
-                           "或主人在这个专项里的原话 msg:<消息 id>（状态包“主人在专项里说过的话”里的）。"
-                           "只有主人说的、仍有效的才算依据；待核对参考、作废、做完、被替代或只限当次的会被拒绝，"
-                           "被拒了就用 project_escalate 转给主人。"}
-EVIDENCE_NOTE = "开了协作，要写 evidence：Bridge 核对每条依据，没有主人说的、仍有效的依据就拒绝，回答记着依据，主人核对得到。"
+            "description": "主人有效依据：专项记忆〔〕id 或 msg:<消息 id>（待核对参考/作废/历史/当次会被拒）。"}
+EVIDENCE_NOTE = "协作开：默认 evidence 须核对主人依据；低风险可逆细节改传 mode=\"reversible\" 和 reason。"
 DOWNGRADE_TOOL = {
     "name": "project_downgrade",
     "description": "拆下来只有一条线、一个话题就能做完时，把这个专项降为普通话题（和主人在专项卡上点「不要专项」一样）："
@@ -520,20 +523,22 @@ LEAD_ASK_TOOL = "project_ask"
 
 
 def with_evidence(tool) -> dict:
-    """project_answer as the lead sees it with 协作 on: ``evidence`` required, its description saying so; others as they are."""
+    """project_answer as the lead sees it with 协作 on: ``evidence`` property added (required in evidence mode, optional when
+    ``mode='reversible'``); others as they are."""
     if tool["name"] != "project_answer":
         return tool
     schema = tool["input_schema"]
     return {**tool, "description": tool["description"] + EVIDENCE_NOTE,
-            "input_schema": {**schema, "required": [*schema["required"], "evidence"],
+            "input_schema": {**schema, "required": list(schema["required"]),
                              "properties": {**schema["properties"], "evidence": EVIDENCE}}}
 
 
 def review_tool(tool):
     answering = tool["name"] == "project_answer"
     fields = with_evidence(tool)["input_schema"]["properties"]
+    drop = {"thread", "mode", "reason"} if answering else {"thread", "background", "evidence", "cost"}
     params = {"token": {"type": "string", "description": "交给你审阅的原题编号"},
-              **{k: v for k, v in fields.items() if k != "thread"}}
+              **{k: v for k, v in fields.items() if k not in drop}}
     if not answering:
         params["context"] = {"type": "string", "description": "你的跨专项判断"}
         params["recommend"] = {"type": "string", "description": "推荐选项的原文"}
@@ -661,7 +666,8 @@ def lead_tools(environ=None) -> tuple:
         pid = cenv.get(LEAD_ENV, "", environ)
         if state and pid and "coordinating" in projects.read_record(state, pid):
             allowed = PROJECT_TOOLS + (CHECKLIST_TOOLS if collab else ())
-            return STEWARD_TOOLS + tuple(map(review_tool, TRIAGE_TOOLS)) + tuple(tool for tool in allowed if tool["name"] in STEWARD_NAMES)
+            return (STEWARD_TOOLS + tuple(review_tool(tool) for tool in TRIAGE_TOOLS if tool["name"] in STEWARD_NAMES)
+                    + tuple(tool for tool in allowed if tool["name"] in STEWARD_NAMES))
     tools = PROJECT_TOOLS
     if environ is not None and str(cenv.get("COVEY_PROJECT_PROGRESS", "", environ)).strip() == "1":
         tools += PROGRESS_TOOLS

@@ -139,7 +139,7 @@ def asked(state_dir, since, now) -> int:
 
     found = directory_store(Path(state_dir) / "questions").query(
         lambda record: (at := when(record)) is not None and since <= at <= now and bool(record.get("question_message_id"))
-        and triage.state(record) != triage.ANSWERED, narrow=fresh)
+        and triage.state(record) not in {triage.ANSWERED, triage.BOUNCED}, narrow=fresh)
     return len(found)
 
 

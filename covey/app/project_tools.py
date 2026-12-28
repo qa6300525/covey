@@ -1067,7 +1067,7 @@ def _goal_change_authorized(env, state: Path, record: dict, request, locked_at: 
             ans_at = _ts_of(qrec.get("answered_at")) or _ts_of(qrec.get("updated_at")) or _ts_of(qrec.get("created_at"))
             by_party = (qrec.get("answer_by") or {}).get("party") if isinstance(qrec.get("answer_by"), dict) else ""
             if (qrec.get("topic_id") in project_topics and qrec.get("status") == "answered"
-                    and by_party in ("", "owner") and triage.state(qrec) != triage.ANSWERED and ans_at > locked_at):
+                    and by_party in ("", "owner") and triage.state(qrec) not in {triage.ANSWERED, triage.BOUNCED} and ans_at > locked_at):
                 return True
     return False
 
@@ -1356,30 +1356,40 @@ def held_topic(env, request, record):
 
 
 def project_answer(env, request):
-    """Answer the member topic's held choice question for the owner (app/triage.py answer). With 协作 on (COVEY_COLLAB=1),
-    or ``evidence`` given, its grounds are checked first (app/triage.py grounds): none of the owner's that still holds, and
-    nothing is answered (the question stays held; the refusal says to escalate)."""
+    """Answer the member topic's held choice question for the owner (app/triage.py answer).
+    Supports two modes for a project lead:
+    - ``evidence`` (default): with 协作 on (COVEY_COLLAB=1) or ``evidence`` given, checks owner grounds first.
+    - ``reversible``: low-risk reversible implementation details without binding historical owner words, with required
+      ``reason``; strictly refused on red-line / direction / goal / habit questions and always refused for steward."""
     pid, record = lead(env, request)
     reviewing = "coordinating" in record
     if not reviewing and not triage.enabled():
         return reply(False, TRIAGE_OFF)
     active(record, "替主人答题")
+    mode = str(request.args.get("mode") or triage.MODE_EVIDENCE).strip().lower()
+    reason = str(request.args.get("reason") or "").strip()
+    if reviewing and mode != triage.MODE_EVIDENCE:
+        return reply(False, "幕僚长不能按可逆原则代答，只能凭来源专项有效的主人依据代答。", refused="mode")
+    if not reviewing and mode not in triage.MODES:
+        return reply(False, "mode 只能是 evidence（凭主人依据）或 reversible（低风险可逆代拍板）。", refused="mode")
+    if not reviewing and mode == triage.MODE_REVERSIBLE and not reason:
+        return reply(False, "按可逆原则代答必须写清 reason（为什么属于低风险可逆实现细节、如需改回怎么处理）。", refused="reason")
     try:
         app, ctx, chat = held_topic(env, request, record)
     except ValueError as exc:
         return reply(False, str(exc))
     found = []
-    if not reviewing and (turn_source.enabled() or "evidence" in request.args):
+    if not reviewing and mode == triage.MODE_EVIDENCE and (turn_source.enabled() or "evidence" in request.args):
         try:
             found = triage_flow.grounds(env, record, request.args.get("evidence"))
         except ValueError as exc:
             return reply(False, f"没有替主人答：{exc}", refused="evidence")
     try:
-        extra = {"token": request.args["token"], "evidence": request.args.get("evidence")} if reviewing else {}
+        extra = {"token": request.args["token"], "evidence": request.args.get("evidence")} if reviewing else {"mode": mode, "reason": reason}
         done = triage_flow.answer(env, app, ctx, chat, record, request.args.get("answers"), f"lead-{request.id}", found, **extra)
     except ValueError as exc:
         return reply(False, str(exc))
-    acted(env, pid, request, "answer")
+    acted(env, pid, request, "answer_reversible" if (not reviewing and mode == triage.MODE_REVERSIBLE) else "answer")
     if reviewing:
         if done["status"] == "pending":
             return reply(True, "已提交代答并等待原任务确认送达，请勿重复提交。", status="pending")
@@ -1391,7 +1401,40 @@ def project_answer(env, request):
     if done["status"] == "pending":
         return reply(True, f"已把回答交给 {done['label']} 的任务进程：{done['line']}。它还没确认收到；"
                      f"{triage.ANSWERING} 秒内没送到，问题会转给主人（专项卡的分流记录会写）。先别再答一次。", status="pending")
+    if mode == triage.MODE_REVERSIBLE:
+        return reply(True, f"已按可逆原则静默代答 {done['line']}（不弹窗打扰主人，已记在专项卡的分流记录里，主人可点“不对”一键纠正）。",
+                     status=done["status"], mode=mode)
     return reply(True, f"已替主人答了 {done['line']}（话题照常往下做，记在专项卡的分流记录里，主人可以点“不对”纠正）。", status=done["status"])
+
+
+def project_bounce(env, request):
+    """Bounce a member topic's held question back to the topic itself (never into the owner's 等你), injecting the bounce
+    reason and requirements so the topic self-checks, self-fixes, or fills in missing decision background."""
+    pid, record = lead(env, request)
+    if "coordinating" in record:
+        return reply(False, "幕僚长不能打回原话题问题，请凭依据代答或转给主人。")
+    if not triage.enabled():
+        return reply(False, TRIAGE_OFF)
+    active(record, "打回话题问题")
+    reason = str(request.args.get("reason") or "").strip()
+    if not reason:
+        return reply(False, "reason 不能为空：请写清打回理由与需要话题自行排查或补齐的内容。")
+    require = str(request.args.get("require") or "").strip()
+    try:
+        app, ctx, chat = held_topic(env, request, record)
+    except ValueError as exc:
+        return reply(False, str(exc))
+    try:
+        done = triage_flow.bounce(env, app, ctx, chat, record, reason, f"lead-bounce-{request.id}", require=require)
+    except ValueError as exc:
+        msg = str(exc)
+        return reply(False, msg, **({"refused": "bounce_limit"} if "连续被打回" in msg else {}))
+    acted(env, pid, request, "bounce")
+    if done["status"] == "pending":
+        return reply(True, f"已把打回要求（第 {done['count']}/{done['limit']} 次）交给 {done['label']} 的任务进程，正在等它确认收到；"
+                     "已记在专项卡分流记录，未转给主人。", status="pending", count=done["count"], limit=done["limit"])
+    return reply(True, f"已打回给 {done['label']}（第 {done['count']}/{done['limit']} 次，未转给主人，已记在专项卡分流记录）："
+                 "原话题将按要求自查、修复或补齐背景后继续推进。", status=done["status"], count=done["count"], limit=done["limit"])
 
 
 def project_escalate(env, request):
@@ -1404,6 +1447,14 @@ def project_escalate(env, request):
     # Optional, for the card the owner reads on a phone (cards/question_cards.py ``lead_notes``); absent: the card as before.
     extra = {key: " ".join(str(request.args.get(key) or "").split())[:limit]
              for key, limit in (("context", 120), ("recommend", 100), ("if_not", 120))}
+    if not reviewing:
+        # Backward-compatible aliases for structured decision-context fields (background/evidence/cost).
+        if not extra["context"] and request.args.get("background"):
+            extra["context"] = " ".join(str(request.args.get("background") or "").split())[:120]
+        if not extra["if_not"] and request.args.get("cost"):
+            extra["if_not"] = " ".join(str(request.args.get("cost") or "").split())[:120]
+        if request.args.get("evidence"):
+            extra["evidence"] = " ".join(str(request.args.get("evidence") or "").split())[:120]
     extra = {key: value for key, value in extra.items() if value}
     if reviewing:
         try:
@@ -1513,5 +1564,6 @@ TOOLS = {"project_topic_start": project_topic_start, "project_topic_add": projec
          "project_note": project_note, "project_ask": project_ask, "project_ask_close": project_ask_close,
          "project_goal": project_goal, "project_remember": project_remember, "project_memory_revise": project_memory_revise,
          "project_style": project_style, "project_finish": project_finish, "project_answer": project_answer,
-         "project_escalate": project_escalate, "project_checklist": project_checklist, "project_progress": project_progress,
+         "project_bounce": project_bounce, "project_escalate": project_escalate, "project_checklist": project_checklist,
+         "project_progress": project_progress,
          "project_downgrade": project_downgrade, "project_branch": project_branch}

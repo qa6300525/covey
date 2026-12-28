@@ -850,7 +850,7 @@ class Ops:
         topic = str(record.get("topic_id") or "")
         if op_id and record.get("status") in ("answered", "submitting") and record.get("answer_event") == PREFIX + op_id:
             return "这题你已经答过同样的答案，已经交给任务，这次没有重复发送"
-        if record.get("status") == "answered" and triage.of(record).get("state") != triage.ANSWERED \
+        if record.get("status") == "answered" and triage.of(record).get("state") not in {triage.ANSWERED, triage.BOUNCED} \
                 and record.get("response_kind") != "feedback" and payload.get("skip") is not True:
             try:
                 files = web_files.listed(payload.get("files"))
