@@ -15,7 +15,7 @@ from covey.core.checkpoint import QUESTION_ONLY_REPLY, checkpoint_reply_display,
 from covey.core.diff import append_diff_summary_note, finalize_job_diff
 from covey.core.saved_results import display_saved_reply, saved_delivery_kind, paused_question_delivery_key
 from covey.core.jobs import job_key, quick_held
-from covey.core import background, failure, placement, turn_source
+from covey.core import background, failure, placement, timing, turn_source
 from covey.core.metrics import mark
 from covey.core.trace import changed_nothing
 from covey.feishu.outgoing_images import prepare_outgoing_markdown_images
@@ -116,6 +116,7 @@ class TurnDelivery(AnswerParts, QuietDelivery):
         mark(job, 'execution_finished')
         # The original public reply is authoritative for history, retry and files.
         # Display-only decoration must never replace that durable result.
+        timing.cancel_phase(job, "record_start")
         record_job_state(ctx, job, "running", "正在发送本轮结果", final_text=turn.final_text,
                              execution_status=turn.status, delivery_ok=False, native_resume_allowed=turn.allow_resume,
                              checkpoint_question_deferred=job.checkpoint_question_deferred,
@@ -127,6 +128,7 @@ class TurnDelivery(AnswerParts, QuietDelivery):
                              **({"policy_stop": turn.outcome.policy_event, "auto_retry_state": "cancelled"}
                                 if turn.outcome and turn.outcome.policy_event else {}),
                              **self.failure_fields())
+        timing.cancel_phase(job, "record")
         display_text, delivery_text, question_omitted = self.texts(snapshot)
         # Above a 话题区's question copied to the top level (butler_relay.after_turn); none for a question alone.
         self.display_text = "" if display_text == QUESTION_ONLY_REPLY else display_text
@@ -195,6 +197,7 @@ class TurnDelivery(AnswerParts, QuietDelivery):
             execution_status = "done"
         awaiting_form = delivered and execution_status == "waiting_user" and job.checkpoint_question_deferred
         settled_runtime = {} if awaiting_form else {"process_alive": False, "command_since": None}
+        timing.cancel_phase(job, "terminal_start")
         record_job_state(ctx, job, "running" if awaiting_form else turn.status,
                              "正文已送达，正在发送问题控件" if awaiting_form else turn.status_message,
                              final_text=turn.final_text, execution_status=execution_status, delivery_ok=bool(delivered),
@@ -203,6 +206,7 @@ class TurnDelivery(AnswerParts, QuietDelivery):
                              **({"answer_message_id": self.answer_message} if self.answer_message else {}),
                              **auto_retry.schedule_fields(self.retry),
                              **settled_runtime)
+        timing.cancel_phase(job, "terminal")
         if standalone_verified and (execution_status != 'waiting_user' or not delivered):
             try:
                 record_attempt(ctx.state_dir, job_key(job.message_id, job.job_id), delivery_failure, delivered=bool(delivered))

@@ -1162,6 +1162,10 @@ class RunnerTests(UnifiedCase):
         self.assertEqual((registered["pid"], registered["key"], registered["job_id"]), (os.getpid(), "task", 7))
         self.assertEqual(list((directory / rd.INBOX).glob("*.json")), [])
         self.assertTrue(any("停止" in text for text in sent))
+        lines = [line for line in logs if "flow=cancel " in line]
+        self.assertEqual(len(lines), 1, lines)
+        self.assertRegex(lines[0], r"requested:.*trace_start:.*trace:.*record_start:.*record:.*terminal_start:"
+                                   r".*terminal:.*done_start:.*done:.*exit_start:.*exit:")
 
     def test_a_sigterm_interrupts_the_job_and_leaves_it_to_the_bridge(self):
         # T331 #2407: a container's shutdown SIGTERMs every process. Read as the stop button, the task ended

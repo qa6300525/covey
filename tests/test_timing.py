@@ -292,6 +292,32 @@ class LiveFlowsTest(unittest.TestCase):
 
 
 class TimingTest(unittest.TestCase):
+    def test_slow_cancel_cleanup_has_its_own_monotonic_interval(self):
+        from covey.core.harness import JobCancelled
+        from covey.core.jobs import BridgeReplyJob
+        from support import make_context
+        from support.fake_backends import FakeBackend
+        from support.world import build_claude_app
+
+        sink = Sink(self)
+        job = BridgeReplyJob(job_id=3, user_text="x", chat_id="oc", message_id="om3", timeout=0, history_snapshot=[])
+
+        class CancelBackend(FakeBackend):
+            def run(self, request):
+                timing.cancel_phase(job, "requested")
+                request.inputs.cancel_event.set()
+                raise JobCancelled("停止")
+
+        app = build_claude_app(CancelBackend())
+        with tempfile.TemporaryDirectory() as root, mock.patch("covey.app.runs.stop_task_leftovers",
+                                                              side_effect=lambda *args: time.sleep(0.04)):
+            with self.assertRaises(JobCancelled):
+                app.runs.generate_reply_for_worker(make_context(Path(root)), job, None, None)
+        timing.cancel_phase(job, "exit")
+        line, = sink.flows("cancel")
+        marks = dict(phases(line))
+        self.assertGreaterEqual(marks["leftovers"] - marks["backend_return"], 35)
+
     def call(self, argv, runner=None, **kwargs):
         return transport.call(argv, runner=runner or (lambda argv, **_: subprocess.CompletedProcess(
             argv, 0, json.dumps({"code": 0, "data": {"ok": 1}}), "")), **kwargs)

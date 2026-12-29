@@ -304,7 +304,9 @@ class StreamSubprocessTimeoutTest(unittest.TestCase):
             script = (
                 "import subprocess, sys, pathlib\n"
                 "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(15)'])\n"
-                f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid))\n"
+                "independent = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(5)'], "
+                "start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)\n"
+                f"pathlib.Path({str(pid_file)!r}).write_text(f'{{p.pid}} {{independent.pid}}')\n"
                 "print('ready', flush=True)\n"
             )
             cancel = threading.Event()
@@ -323,7 +325,10 @@ class StreamSubprocessTimeoutTest(unittest.TestCase):
                     cancel_event=cancel,
                 )
             self.assertLess(time.monotonic() - t0, 2.5)
-            gc_pid = int(pid_file.read_text().strip())
+            gc_pid, independent = map(int, pid_file.read_text().split())
+            self.assertTrue(alive(independent))
+            self.assertEqual(os.getsid(independent), independent)
+            os.kill(independent, signal.SIGTERM)
             deadline = time.monotonic() + 1.0
             while alive(gc_pid) and time.monotonic() < deadline:
                 time.sleep(0.05)

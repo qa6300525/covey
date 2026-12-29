@@ -44,7 +44,7 @@ from covey.core.harness import (CONSULT, LEAD, TOOL_LIMIT, BridgeContext, JobCan
                                          backend_capabilities, normalize_run_result)
 from covey.core.jobs import BridgeReplyJob as ReplyJob
 from covey.core.jobs import job_key, topic_job_records, upsert_job_record
-from covey.core import memory
+from covey.core import memory, timing
 from covey.core import principles as owner_principles
 from covey.core.butler import is_butler_topic, is_lead, traits
 from covey.core.butler_tracks import track_of
@@ -941,7 +941,9 @@ class Runs:
                         system_rules, user_message=user_message)))
                 finally:
                     # The backend has closed its Harness: what the turn's commands left running (app/leftovers.py).
+                    timing.cancel_phase(job, "backend_return")
                     stop_task_leftovers(self.runtime, self.interaction, ctx, job)
+                    timing.cancel_phase(job, "leftovers")
                 outcome = result.outcome
                 if outcome is not None and getattr(outcome, "session_untouched", False) is True:
                     job.session_touched = False

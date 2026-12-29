@@ -17,12 +17,16 @@ nothing when it comes. A response without tool calls may be the answer and waits
 cannot parse, a file it cannot read or one rewritten shorter is left to the stream, as before."""
 from __future__ import annotations
 
+from datetime import datetime
 import json
 import logging
 from pathlib import Path
 import threading
 import time
 
+from covey.core.checkpoint import read_checkpoint
+
+BLOCKED_SECONDS = 30.0
 TRANSCRIPT = Path(".gemini") / "antigravity-cli" / "brain"  # <HOME>/TRANSCRIPT/<conversation>/LOG
 LOG = Path(".system_generated") / "logs" / "transcript.jsonl"
 QUIET = 3.0  # Seconds without a printed line, a step under way, before the transcript is read.
@@ -64,6 +68,7 @@ class NoteWatch:
         self.path = None  # The transcript of the conversation the process said (``rows.sid``).
         self.offset = None  # Where the next read starts; None: at the end, ``READ_BYTES`` back.
         self.mid_line = False  # The bytes at ``offset`` are the rest of a line: skipped to the next one.
+        self.candidate = None  # Only step numbers and a monotonic timestamp, never the answer.
         self.told = False  # Whether the log said once that this process's rows were held back.
 
     def start(self):
@@ -98,6 +103,7 @@ class NoteWatch:
         if self.path is None:
             self.path = Path(self.adapter.home) / TRANSCRIPT / self.rows.sid / LOG
         rows = self.read()
+        self.check_blockage(rows)
         notes = [note for note in map(note_of, rows) if note is not None]
         thinking_texts = [t for t in map(thinking_of, rows) if t]
         if thinking_texts:
@@ -115,6 +121,63 @@ class NoteWatch:
             self.told = True
             logging.getLogger(__name__).info("agy held its rows back behind a step under way; the notes of steps %s on "
                                              "were read from its transcript", published[0])
+
+    def blocker(self):
+        rows = self.rows
+        if rows.user_index is None or not rows.commands:
+            return None
+        command = min(rows.commands, default=None)
+        if command is not None and rows.user_index < command and (rows.sid, command) in rows.under_way:
+            return command
+        return None
+
+    def check_blockage(self, batch):
+        """A later transcript row supersedes the candidate. Never settle a turn from the transcript."""
+        rows = self.rows
+        if self.adapter.blockage_reported:
+            return
+        now = time.monotonic()
+        command = self.blocker()
+        if command is None:
+            self.candidate = None
+            return
+        if batch:
+            self.candidate = None
+            row = batch[-1]
+            if (not isinstance(row, dict) or row.get("type") != "PLANNER_RESPONSE" or row.get("status") != "DONE"
+                    or row.get("tool_calls") not in (None, []) or "tool_calls" in (row.get("truncated_fields") or [])
+                    or not isinstance(row.get("content"), str) or not row["content"].strip()
+                    or type(row.get("step_index")) is not int or row["step_index"] <= command):
+                return
+            # A resumed transcript can still contain an older turn, including after a rewind.
+            try:
+                created = datetime.fromisoformat(row["created_at"].replace("Z", "+00:00"))
+                if created.timestamp() < rows.started_wall:
+                    return
+            except (AttributeError, KeyError, ValueError, OverflowError, OSError):
+                return
+            self.candidate = (command, row["step_index"], now)
+        if not self.candidate or self.candidate[0] != command:
+            return
+        _, response, since = self.candidate
+        elapsed = int(now - max(since, rows.last))
+        if elapsed < BLOCKED_SECONDS:
+            return
+        inputs = rows.request.inputs
+        path = inputs.checkpoint_path
+        revisit = bool(path and read_checkpoint(Path(path)).get("revisit"))
+        with self.adapter.lock:
+            if (self.done.is_set() or self.adapter.blockage_reported or inputs.cancel_event.is_set()
+                    or not self.held(time.monotonic()) or command != self.blocker()
+                    or (rows.control and (rows.control.closing or rows.control.stopping))):
+                return
+            self.adapter.blockage_reported = True
+            text = f"模型已写出答复，第 {command} 步命令还未结束，已等待 {elapsed} 秒。"
+            if revisit:
+                text += "自动回看尚未登记。"
+            self.adapter.emit("progress_note", {"id": "agy-blocked", "received_at": time.time(), "text": text})
+        logging.getLogger(__name__).warning("agy stream blocked command=%d response=%d waited_s=%d revisit=%s",
+                                           command, response, elapsed, revisit)
 
     def read(self):
         """The transcript's rows in the lines completed since the last read, in order."""

@@ -1040,6 +1040,15 @@ class AntigravityTests(unittest.TestCase):
         self.assertNotIn("agy-lost-1", [d.get("id") for k, d in events if k == "progress_note"])
         self.assertIn(("steer_read", {"event_id": "ev-1"}), events)
 
+    def test_detach_guidance_is_local_and_ordinary_only(self):
+        from covey.core.harness import CONSULT, LEAD, TOOL_LIMIT
+        notes = "".join(self.backend.prompt_notes(self.ctx))
+        for word in ("限定目录", "超时", "start_new_session=True", "DEVNULL", "STDOUT", "PID", "日志"):
+            self.assertIn(word, notes)
+        for mode in (LEAD, CONSULT):
+            ctx = dataclasses.replace(self.ctx, options={TOOL_LIMIT: mode})
+            self.assertNotIn("start_new_session", "".join(self.backend.prompt_notes(ctx)))
+
     def test_agys_rules_ask_for_a_large_file_in_parts_only_for_ordinary_topic_turns(self):
         """FEAT-026 (2ef17dea7 + f2cc79740): WRITE_IN_PARTS is injected only on ordinary topic turns, never on
         butler, lead/steward, consult, proxy, read/look, council guest, or remote read-only turns."""
@@ -1637,6 +1646,9 @@ class AgyNoteWatchTests(unittest.TestCase):
     """NoteWatch (backends/agy/transcript.py): notes held back behind a background command read from transcript."""
 
     def setUp(self):
+        self.reset_watch()
+
+    def reset_watch(self):
         from covey.backends.agy import transcript as agy_transcript
         from covey.backends.agy.bridge import StreamRows
         temp = tempfile.TemporaryDirectory()
@@ -1669,6 +1681,82 @@ class AgyNoteWatchTests(unittest.TestCase):
 
     def published(self):
         return [(data["id"], data["text"]) for kind, data in self.events if kind == "progress_note"]
+
+    def blocked_turn(self, command, response, *, revisit=False, tool="run_command", kind="tool", sid=SID):
+        from types import SimpleNamespace
+        checkpoint = self.path.parent / "checkpoint.json"
+        checkpoint.write_text(json.dumps({"revisit": {"minutes": 25}} if revisit else {}))
+        self.rows.request = SimpleNamespace(inputs=RunInputs(threading.Event(), str(checkpoint)))
+        for step in (dict(step_index=command - 2, step_type="user_input", state="DONE"),
+                     dict(step_index=command, step_type=kind, state="ACTIVE", tool_name=tool, conversation_id=sid,
+                          tool_info={"name": tool, "parameters": {"CommandLine": "sleep 60"}})):
+            self.rows.on_line(json.dumps({"event": "step_update", "step_update": step}))
+        return dict(self.note(response, "PRIVATE_ANSWER", calls=False),
+                    created_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+
+    def test_command_68_truncated_121_is_only_a_notice(self):
+        row = self.blocked_turn(68, 121)
+        self.write(dict(row, truncated_fields=["content"]))
+        start = self.rows.last
+        with mock.patch("time.monotonic", return_value=start + 4) as clock:
+            self.watch.look()
+            clock.return_value += 29.9
+            self.watch.look()
+            self.assertFalse(self.published())
+            clock.return_value += 0.1
+            with self.assertLogs("covey.backends.agy.transcript", level="WARNING") as logs:
+                self.watch.look()
+                self.watch.look()
+            self.assertIn("command=68 response=121", logs.output[0])
+        self.assertEqual(len(self.published()), 1)
+        text = self.published()[0][1]
+        self.assertIn("68", text)
+        self.assertIn("30 秒", text)
+        self.assertNotIn("回看", text)
+        self.assertNotIn("PRIVATE_ANSWER", str(self.events))
+        self.assertIsNone(self.rows.result)
+
+    def test_command_471_requires_current_501_and_live_step(self):
+        row = self.blocked_turn(471, 501, revisit=True)
+        with mock.patch("time.monotonic", return_value=self.rows.last + 4) as clock:
+            for old in (dict(row, step_index=468), dict(row, created_at="2020-01-01T00:00:00Z"),
+                        dict(row, tool_calls=[{}]), dict(row, truncated_fields=["tool_calls"])):
+                self.write(old)
+                self.watch.look()
+                clock.return_value += 40
+                self.watch.look()
+                self.assertNotIn("agy-blocked", dict(self.published()))
+            self.write(row)
+            self.watch.look()
+            clock.return_value += 31
+            self.watch.look()
+            self.assertIn("自动回看尚未登记", dict(self.published())["agy-blocked"])
+            self.assertIn("471", dict(self.published())["agy-blocked"])
+            self.rows.on_line(json.dumps({"event": "result", "result": {"status": "SUCCESS"}}))
+            self.watch.look()
+            self.assertEqual([k for k, _ in self.published()].count("agy-blocked"), 1)
+
+    def test_blocked_notice_suppressed_on_stop_result_subagent_and_new_activity(self):
+        for case in ("stop", "result", "child", "agent", "slow", "new", "ended"):
+            with self.subTest(case=case):
+                self.reset_watch()
+                row = self.blocked_turn(68, 121, kind="subagent" if case == "agent" else "tool",
+                                        sid="other" if case == "child" else SID)
+                if case != "slow":
+                    self.write(row)
+                with mock.patch("time.monotonic", return_value=self.rows.last + 4) as clock:
+                    self.watch.look()
+                    if case == "stop":
+                        self.rows.request.inputs.cancel_event.set()
+                    if case == "result":
+                        self.rows.on_line(json.dumps({"event": "result", "result": {"status": "SUCCESS"}}))
+                    if case == "new":
+                        self.write(self.note(122, "还在继续"))
+                    if case == "ended":
+                        self.rows.track(dict(step_type="tool", step_index=68, state="DONE"))
+                    clock.return_value += 35
+                    self.watch.look()
+                    self.assertNotIn("agy-blocked", dict(self.published()))
 
     def test_only_notes_after_what_the_stream_printed_go_out_and_the_streams_rows_add_nothing(self):
         self.stream(1, "agent_response", text_delta="先跑测试")
@@ -1775,6 +1863,7 @@ class AgyNoteWatchTests(unittest.TestCase):
                 "FAKE_AGY_TEXT": "完成",
             }
             with mock.patch.dict(os.environ, env_patch), \
+                    mock.patch.object(agy_transcript, "BLOCKED_SECONDS", 0, create=True), \
                     mock.patch.object(agy_transcript, "QUIET", 0.2), \
                     mock.patch.object(agy_transcript, "LOOK", 0.05):
                 result = AntigravityBackend().run(RunRequest(
@@ -1785,7 +1874,9 @@ class AgyNoteWatchTests(unittest.TestCase):
             self.assertFalse(result.is_error, result.text)
             self.assertEqual(result.text, "完成")
             notes = [(data["id"], data["text"]) for kind, data in events if kind == "progress_note"]
-            self.assertEqual(notes, [("step-1", "先看一下目录"), ("step-3", "后台还在跑，先看日志")])
+            self.assertEqual([n for n in notes if n[0] != "agy-blocked"],
+                             [("step-1", "先看一下目录"), ("step-3", "后台还在跑，先看日志")])
+            self.assertEqual([k for k, _ in notes].count("agy-blocked"), 1)
             order = [(kind, data["id"], data.get("status")) for kind, data in events if kind in ("progress_note", "tool")]
             self.assertLess(order.index(("progress_note", "step-3", None)), order.index(("tool", "step-2", "done")))
             self.assertFalse([t for t in threading.enumerate() if t.name == agy_transcript.NoteWatch.name])

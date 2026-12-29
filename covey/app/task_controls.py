@@ -520,6 +520,7 @@ class TaskControls(Redelivery):
                 if others > 0:
                     # A task with a card gets no text reply: its stopped text says it (app/worker.py ``_others_note``).
                     job.stop_others = others
+                timing.cancel_phase(job, "requested")
                 job.cancel_event.set()
         if not stopping and not queued_cancel:
             hard_stop_later(job, self.runtime.log)  # Before any record or card write: those may wait on the disk.

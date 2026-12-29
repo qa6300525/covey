@@ -658,7 +658,9 @@ def _deliver_turn(job, ctx, turn, snapshot, *, harness, runtime, messenger, card
     show_outcome(cards, ctx, job, turn.status, runtime)
     # Close and persist the trace on disk before TurnDelivery records terminal status, so cardless turns
     # (project leads, fast butler replies, pure-web and silent wake-ups) never leave running steps on disk.
+    timing.cancel_phase(job, "trace_start")
     finalize_turn_trace(ctx, job, stopped=turn.status == "cancelled", log=runtime.log)
+    timing.cancel_phase(job, "trace")
 
     retry = _sym("auto_retry").plan(harness, ctx, job, turn)
     delivery = TurnDelivery(job, ctx, turn, prefix=harness.spec.idempotency_prefix, cards=cards, runtime=runtime,
@@ -675,7 +677,9 @@ def _deliver_turn(job, ctx, turn, snapshot, *, harness, runtime, messenger, card
         updates = getattr(job, "trace_card_updates", None)
         if updates is not None and callable(getattr(updates, "close", None)):
             try:
+                timing.cancel_phase(job, "queue_start")
                 updates.close()
+                timing.cancel_phase(job, "queue")
             except Exception as exc:  # noqa: BLE001 - best-effort trace worker shutdown
                 runtime.log(f"trace queue close failed job=#{job.job_id}: {type(exc).__name__}")
         job.supplements_listed = delivery.listed  # Those still held at its end too (settle_held_at_end).

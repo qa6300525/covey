@@ -145,7 +145,8 @@ if scenario == "background":
                     {"step_index": 3, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "后台还在跑，先看日志",
                      "tool_calls": call},
                     {"step_index": 4, "type": "GENERIC", "status": "DONE", "content": "PRIVATE_OUTPUT"},
-                    {"step_index": 5, "type": "PLANNER_RESPONSE", "status": "DONE", "content": text}):
+                    {"step_index": 5, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "PRIVATE_ANSWER",
+                     "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}):
             transcript.write(json.dumps(row, ensure_ascii=False) + "\n")
         transcript.write('{"step_index": 6, "type": "PLANNER_RESPONSE", "status": "DO')  # Still being written.
     waited = time.monotonic() + 30

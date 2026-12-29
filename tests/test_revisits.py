@@ -192,6 +192,7 @@ class FlowTest(RevisitCase):
         self.assertTrue(self.app.runtime.jobs.queue.empty())  # Not yet.
         self.tick(after=31 * MINUTE)
         turn = self.app.runtime.jobs.queue.get_nowait()
+        self.assertTrue(self.app.runtime.jobs.queue.empty())
         fired = self.record()
         self.assertEqual((fired["state"], fired["message"], turn.message_id, turn.topic_id),
                          (records.FIRED, turn.message_id, fired["message"], self.topic))
@@ -242,7 +243,7 @@ class FlowTest(RevisitCase):
         self.assertEqual(self.record()["round"], 1)
         self.tick(after=6 * MINUTE)
         turn = self.app.runtime.jobs.queue.get_nowait()
-        self.end(turn, status="cancelled")
+        self.end(turn, status="cancelled", revisit={"minutes": 25})
         self.assertEqual(self.record(), {})
 
     def test_trigger_now_on_a_busy_topic_survives_the_in_flight_owner_turn_and_fires_after_it(self):

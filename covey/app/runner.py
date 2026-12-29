@@ -108,6 +108,7 @@ def apply_emergency_stop(job, log) -> bool:
             if not job.cancel_requested_at:
                 job.cancel_requested_at = utc_now_iso()
             job.runtime.signal_stopped = True
+            timing.cancel_phase(job, "requested")
             job.cancel_event.set()
     log(f"task runner emergency stop signal job=#{job.job_id}")
     return True
@@ -365,7 +366,9 @@ def _finish(setup, directory, inbox, status) -> None:
             # The journal has this turn's record writes before the Bridge frees the topic: the next runner of the topic
             # catches up from it (core/store.py note_change appends them on a thread of its own).
             flush_notes,
+            lambda: timing.cancel_phase(job, "done_start"),
             lambda: mark_done(directory, status),
+            lambda: timing.cancel_phase(job, "done"),
             lambda: _wait_background(before),
             inbox.stop.set,
             lambda: getattr(inbox, "inbox_trigger", None).set() if getattr(inbox, "inbox_trigger", None) is not None else None,
@@ -381,7 +384,9 @@ def _finish(setup, directory, inbox, status) -> None:
             lambda: app.steering.settle_held_at_end(context_for_job(app.harness.context, job), job),
             lambda: _wait_background(before),
             flush_notes,
+            lambda: timing.cancel_phase(job, "exit_start"),
             lambda: mark_exit(directory, status),
+            lambda: timing.cancel_phase(job, "exit"),
             lambda: timing.end(setup.started),
             timing.flush,
             lambda: timing.configure(setup.previous_timing),

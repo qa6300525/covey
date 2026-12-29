@@ -33,6 +33,7 @@ class RunState:
     answer_finalized: bool = False
     # Set by the runner's SIGUSR2 emergency stop handler until a forwarded stop click refines cancel_requested_by/why and paints the card.
     signal_stopped: bool = False
+    cancel_flow: Any = field(default=None, repr=False, compare=False)
 
 
 EXTRA = {"extra": True}

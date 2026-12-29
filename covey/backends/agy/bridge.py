@@ -192,6 +192,11 @@ UNSAID = ("root_failed", "process_exit", "root_incomplete", "output_missing")  #
 RETRIED = ("rate_limited", "server_fault")  # What app/auto_retry.py retries, of what error_code says.
 # A whole page written in one tool call takes the model minutes to generate and can hit a model stream cut off that
 # agy takes for whole (StreamRows.truncated). Added only to ordinary topic turns on agy.
+BACKGROUND_JOBS = (
+    "递归检索限定目录并设超时。跨轮长作业用短脚本通过 subprocess.Popen 启动，设 start_new_session=True、"
+    "stdin=DEVNULL、stdout 指向日志、stderr=STDOUT。记录 PID，确认存活和日志后立即退出脚本，"
+    "别让长作业留在 run_command 后台，否则会挡住答复和自动回看登记。"
+)
 WRITE_IN_PARTS = "超过约 300 行或 20 KB 的文件，先写骨架，再分几次追加或编辑，不要在一次工具调用里写完。"
 NOT_LOGGED_IN = ("Antigravity 还没有登录：在运行机器人的账号下执行一次 agy，选 Google OAuth 登录"
                  "（远程机器上打开它给的链接、把授权码贴回终端），再重试本轮。")
@@ -879,6 +884,7 @@ class AntigravityEventAdapter:
         self.open = set()  # The step keys the control was told are running (``step_started``) and not yet ended.
         self.lock = threading.Lock()  # Serializes stream rows with NoteWatch's early progress notes.
         self.top = None  # Highest root step_index printed by the running agy process; None until the first step_update.
+        self.blockage_reported = False  # Once per turn, even when the CLI is resumed.
         self.early = set()  # Step keys whose progress note NoteWatch already published before stream-json caught up.
         self.subagents = {}  # confirmed subagent conversation_id -> agent_state dict
         self.segment_children = set()  # Includes linked progress even when the child's execution epoch is unknown.
@@ -1760,6 +1766,8 @@ class AntigravityBackend(BackendRuntime):
         if ctx.options.get(TOOL_LIMIT) == LEAD:
             return ("跨轮等待或定时回看只通过检查点或负责人下一轮交接处理，禁止调用原生 schedule 工具。",)
         parts = (WRITE_IN_PARTS,) if _is_ordinary_topic_turn(ctx) else ()
+        if parts and not device_of(ctx):
+            parts += (BACKGROUND_JOBS,)
         return ("调 invoke_subagent 派发只读子代理后，不要循环调 manage_subagents 忙轮询，等系统异步唤醒交回结果；"
                 "跨轮等待只写检查点 revisit，不要调用原生 schedule 工具。", *parts)
 
@@ -2152,6 +2160,9 @@ class StreamRows:
         # For StallWatch: when the process last printed a line (time.monotonic), the tool and subagent steps of any
         # conversation under way, until when a timer (schedule) of its waits, and whether a background subagent is out.
         self.last = time.monotonic()
+        self.started_wall = int(time.time())
+        self.user_index = None
+        self.commands = frozenset()  # Immutable snapshot for the transcript reader.
         self.under_way = set()
         self.quiet_until = 0.0
         self.subagents_out = False
@@ -2253,6 +2264,12 @@ class StreamRows:
             self.under_way.add(key)
         info = step.get("tool_info") if isinstance(step.get("tool_info"), dict) else {}
         parameters = info.get("parameters") if isinstance(info.get("parameters"), dict) else {}
+        index = step.get("step_index")
+        if conversation == self.sid and kind == "tool" and type(index) is int:
+            if ended(step.get("state")):
+                self.commands -= {index}
+            elif (step.get("tool_name") or info.get("name")) == "run_command":
+                self.commands |= {index}
         seconds = parameters.get("DurationSeconds")
         if (str(step.get("tool_name") or info.get("name") or "") == "schedule" and isinstance(seconds, (int, float))
                 and not isinstance(seconds, bool) and seconds > 0):
@@ -2321,6 +2338,7 @@ class StreamRows:
             if type(index) is int:
                 self.kinds[index] = str(step.get("step_type") or "")
                 if self.kinds[index] == "user_input":
+                    self.user_index = index
                     if self.control is not None:
                         # Only now has agy taken this process's words into the conversation: a supplement's SIGINT
                         # between init and user_input aborts the initial send and loses the turn's original message.

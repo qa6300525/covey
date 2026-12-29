@@ -156,6 +156,20 @@ class Flow:
                 f"api_ms={round(self.api_ms)} calls={self.calls} phases={phases}")
 
 
+def cancel_phase(job, phase: str) -> None:
+    """Separate from thread-local click and startup flows. Off the wire, written only after exit.json."""
+    runtime = getattr(job, "runtime", None)
+    if runtime is None or not enabled():
+        return
+    flow = getattr(runtime, "cancel_flow", None)
+    if phase == "requested" and flow is None:
+        flow = runtime.cancel_flow = Flow("cancel", job=f"#{job.job_id}")
+    if isinstance(flow, Flow):
+        flow.mark(phase)
+        if phase == "exit":
+            flow.release()
+
+
 def current():
     """This thread's open flow, else the process's; None when there is none."""
     flow = getattr(_local, "flow", None)
