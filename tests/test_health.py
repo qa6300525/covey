@@ -272,5 +272,337 @@ class HealthTests(unittest.TestCase):
                               err.getvalue())
 
 
+class BridgeSnapshotWaterlineTests(unittest.TestCase):
+    FAKE_CONSUMERS = {
+        'im.message.receive_v1': {'ready': True, 'handling_seconds': 0},
+        'card.action.trigger': {'ready': True, 'handling_seconds': 0},
+    }
+
+    def setUp(self):
+        self._shutdowns = []
+        self._states = []
+
+    def tearDown(self):
+        from covey.app import health
+        for ev in self._shutdowns:
+            if hasattr(ev, 'set'):
+                ev.set()
+        stop = getattr(health, 'stop_waterline_refreshers', None)
+        if callable(stop):
+            for state in self._states:
+                stop(state, timeout=2.0)
+
+    def _runtime(self, state_dir, *, shutdown=None, omit_shutdown=False):
+        from types import SimpleNamespace
+        if not omit_shutdown and shutdown is None:
+            shutdown = threading.Event()
+        if shutdown is not None:
+            self._shutdowns.append(shutdown)
+        if state_dir is not None:
+            self._states.append(state_dir)
+        attrs = {
+            'state_dir': state_dir,
+            'connection_health': {'status': 'connected'},
+            'availability_health': 'configured',
+            'jobs': SimpleNamespace(queue=SimpleNamespace(qsize=lambda: 0)),
+            'worker_health': {},
+        }
+        if not omit_shutdown:
+            attrs['shutdown'] = shutdown
+        return SimpleNamespace(**attrs)
+
+    def _wait_for(self, predicate, timeout=3.0):
+        until = time.monotonic() + timeout
+        while time.monotonic() < until:
+            value = predicate()
+            if value:
+                return value
+            time.sleep(0.01)
+        self.fail('condition timed out')
+
+    def test_cold_start_and_slow_disk_never_block_or_scan_synchronously(self):
+        from covey.app import health
+
+        entered = threading.Event()
+        release = threading.Event()
+        caller_tids = set()
+        diag_tids = []
+        diag_payload = {
+            'thresholds': {'active_entries': 50, 'paused_days': 7.0},
+            'scanned': 3,
+            'over_waterline_count': 1,
+            'needs_archive_count': 1,
+            'flagged_count': 2,
+            'over_waterline': [{'project_id': 'p00010', 'name': 'A', 'active_entries': 55}],
+            'needs_archive': [{'project_id': 'p00011', 'name': 'B', 'active_entries': 2}],
+        }
+
+        def slow_diag(_state):
+            diag_tids.append(threading.get_ident())
+            entered.set()
+            release.wait(0.15)
+            return dict(diag_payload)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            rt = self._runtime(state)
+            with mock.patch('covey.app.health.consumers_snapshot', return_value=self.FAKE_CONSUMERS), \
+                 mock.patch('covey.app.health.project_memory.diagnose_waterline', side_effect=slow_diag):
+                try:
+                    # Cold start: concurrent probes must return immediately without scanning on caller thread
+                    # or spawning duplicate background refreshers.
+                    barrier = threading.Barrier(4)
+                    concurrent_results = []
+
+                    def probe_worker():
+                        caller_tids.add(threading.get_ident())
+                        barrier.wait(2.0)
+                        t0 = time.perf_counter()
+                        snap = health.bridge_snapshot(rt, {})
+                        concurrent_results.append((snap, (time.perf_counter() - t0) * 1000.0))
+
+                    probe_threads = [threading.Thread(target=probe_worker) for _ in range(4)]
+                    for t in probe_threads:
+                        t.start()
+                    for t in probe_threads:
+                        t.join(2.0)
+                        self.assertFalse(t.is_alive())
+                    self.assertEqual(len(concurrent_results), 4)
+                    for first, first_ms in concurrent_results:
+                        self.assertEqual(first['status'], 'ready')
+                        self.assertNotIn('project_memory', first)
+                        self.assertLess(first_ms, 5.0)
+                    self.assertTrue(entered.wait(2.0))
+
+                    # Repeated probes while background refresh is blocked: single instance, pure memory read, <5ms.
+                    for _ in range(5):
+                        t0 = time.perf_counter()
+                        snap = health.bridge_snapshot(rt, {})
+                        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                        self.assertEqual(snap['status'], 'ready')
+                        self.assertNotIn('project_memory', snap)
+                        self.assertLess(elapsed_ms, 5.0)
+
+                    self.assertEqual(len(diag_tids), 1)
+                    self.assertTrue(caller_tids.isdisjoint(diag_tids))
+
+                    # Once background scan finishes, subsequent probes expose the exact contract purely from memory.
+                    release.set()
+                    ready = self._wait_for(
+                        lambda: (s if 'project_memory' in (s := health.bridge_snapshot(rt, {})) else None)
+                    )
+                    self.assertEqual(ready['status'], 'ready')
+                    self.assertEqual(ready['project_memory'], diag_payload)
+                    t0 = time.perf_counter()
+                    cached = health.bridge_snapshot(rt, {})
+                    cached_ms = (time.perf_counter() - t0) * 1000.0
+                    self.assertEqual(cached['project_memory'], diag_payload)
+                    self.assertLess(cached_ms, 5.0)
+                    self.assertEqual(len(diag_tids), 1)
+                finally:
+                    release.set()
+
+    def test_expired_snapshot_and_refresh_errors_preserve_safe_value_without_sync_scan(self):
+        from covey.app import health
+
+        v1 = {
+            'thresholds': {'active_entries': 50, 'paused_days': 7.0},
+            'scanned': 2,
+            'over_waterline_count': 1,
+            'needs_archive_count': 0,
+            'flagged_count': 1,
+            'over_waterline': [{'project_id': 'p00001', 'name': 'Big', 'active_entries': 60}],
+            'needs_archive': [],
+        }
+        clean = {
+            'thresholds': {'active_entries': 50, 'paused_days': 7.0},
+            'scanned': 2,
+            'over_waterline_count': 0,
+            'needs_archive_count': 0,
+            'flagged_count': 0,
+            'over_waterline': [],
+            'needs_archive': [],
+        }
+        call_count = 0
+        error_happened = threading.Event()
+        third_entered = threading.Event()
+        third_release = threading.Event()
+        third_done = threading.Event()
+        diag_tids = []
+
+        def flaky_diag(_state):
+            nonlocal call_count
+            diag_tids.append(threading.get_ident())
+            call_count += 1
+            if call_count == 1:
+                return dict(v1)
+            if call_count == 2:
+                error_happened.set()
+                raise OSError('simulated storage hiccup')
+            if call_count == 3:
+                third_entered.set()
+                third_release.wait(0.15)
+                third_done.set()
+                return dict(clean)
+            return dict(clean)
+
+        with tempfile.TemporaryDirectory() as tmp1, tempfile.TemporaryDirectory() as tmp2:
+            state_ok = Path(tmp1)
+            state_err = Path(tmp2)
+            rt_ok = self._runtime(state_ok)
+            rt_err = self._runtime(state_err)
+            caller_tid = threading.get_ident()
+
+            with mock.patch('covey.app.health.consumers_snapshot', return_value=self.FAKE_CONSUMERS), \
+                 mock.patch.object(health, 'WATERLINE_REFRESH_SECONDS', 0.02, create=True), \
+                 mock.patch('covey.app.health.project_memory.diagnose_waterline', side_effect=flaky_diag):
+                try:
+                    health.bridge_snapshot(rt_ok, {})
+                    warmed = self._wait_for(
+                        lambda: (s if 'project_memory' in (s := health.bridge_snapshot(rt_ok, {})) else None)
+                    )
+                    self.assertEqual(warmed['project_memory']['flagged_count'], 1)
+
+                    # 2nd refresh raises OSError; 3rd refresh enters and blocks past the 20ms refresh window (expired).
+                    self.assertTrue(error_happened.wait(2.0))
+                    self.assertTrue(third_entered.wait(2.0))
+                    time.sleep(0.03)  # Snapshot is now older than WATERLINE_REFRESH_SECONDS while refresh is stalled.
+
+                    t0 = time.perf_counter()
+                    stale = health.bridge_snapshot(rt_ok, {})
+                    stale_ms = (time.perf_counter() - t0) * 1000.0
+                    self.assertEqual(stale['status'], 'ready')
+                    self.assertEqual(stale['project_memory'], v1)
+                    self.assertLess(stale_ms, 5.0)
+                    self.assertNotIn(caller_tid, diag_tids)
+
+                    # Once 3rd refresh returns flagged_count=0, project_memory is omitted again.
+                    third_release.set()
+                    self.assertTrue(third_done.wait(2.0))
+                    cleared = self._wait_for(
+                        lambda: (s if 'project_memory' not in (s := health.bridge_snapshot(rt_ok, {})) else None)
+                    )
+                    self.assertEqual(cleared['status'], 'ready')
+                    self.assertNotIn('project_memory', cleared)
+                finally:
+                    third_release.set()
+                    rt_ok.shutdown.set()
+
+            # Cold-start refresh failure must keep status ready, omit project_memory, and never scan synchronously.
+            err_seen = threading.Event()
+
+            def always_fail(_state):
+                err_seen.set()
+                raise RuntimeError('corrupt state')
+
+            with mock.patch('covey.app.health.consumers_snapshot', return_value=self.FAKE_CONSUMERS), \
+                 mock.patch('covey.app.health.project_memory.diagnose_waterline', side_effect=always_fail):
+                t0 = time.perf_counter()
+                snap = health.bridge_snapshot(rt_err, {})
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                self.assertEqual(snap['status'], 'ready')
+                self.assertNotIn('project_memory', snap)
+                self.assertLess(elapsed_ms, 5.0)
+                self.assertTrue(err_seen.wait(2.0))
+                after = health.bridge_snapshot(rt_err, {})
+                self.assertEqual(after['status'], 'ready')
+                self.assertNotIn('project_memory', after)
+
+    def test_state_dir_isolation_and_shutdown_lifecycle_for_lightweight_mocks(self):
+        from covey.app import health
+
+        done_a = threading.Event()
+        done_b = threading.Event()
+        calls_by_dir = {}
+
+        def per_dir_diag(state):
+            key = os.path.normpath(os.fspath(state))
+            calls_by_dir[key] = calls_by_dir.get(key, 0) + 1
+            if key.endswith('state-a'):
+                done_a.set()
+                return {'flagged_count': 1, 'scanned': 1, 'over_waterline_count': 1, 'needs_archive_count': 0,
+                        'over_waterline': [{'project_id': 'p1'}], 'needs_archive': []}
+            done_b.set()
+            return {'flagged_count': 3, 'scanned': 2, 'over_waterline_count': 2, 'needs_archive_count': 1,
+                    'over_waterline': [{'project_id': 'p2'}], 'needs_archive': [{'project_id': 'p3'}]}
+
+        with tempfile.TemporaryDirectory() as root:
+            state_a = Path(root) / 'state-a'
+            state_b = Path(root) / 'state-b'
+            state_c = Path(root) / 'state-c'
+            state_d = Path(root) / 'state-d'
+            for path in (state_a, state_b, state_c, state_d):
+                path.mkdir()
+
+            rt_a = self._runtime(state_a)
+            rt_b = self._runtime(state_b)
+            with mock.patch('covey.app.health.consumers_snapshot', return_value=self.FAKE_CONSUMERS), \
+                 mock.patch('covey.app.health.project_memory.diagnose_waterline', side_effect=per_dir_diag):
+                health.bridge_snapshot(rt_a, {})
+                health.bridge_snapshot(rt_b, {})
+                self.assertTrue(done_a.wait(2.0))
+                self.assertTrue(done_b.wait(2.0))
+
+                snap_a = self._wait_for(
+                    lambda: (s if 'project_memory' in (s := health.bridge_snapshot(rt_a, {}, state_dir=str(state_a) + '/.')) else None)
+                )
+                snap_b = self._wait_for(
+                    lambda: (s if 'project_memory' in (s := health.bridge_snapshot(rt_b, {})) else None)
+                )
+                self.assertEqual(snap_a['project_memory']['flagged_count'], 1)
+                self.assertEqual(snap_b['project_memory']['flagged_count'], 3)
+                # Normalized alias for state-a reuses the single background instance.
+                self.assertEqual(calls_by_dir[os.path.normpath(os.fspath(state_a))], 1)
+
+                # Shutdown wakes and terminates the background daemon thread promptly; no new thread after shutdown.
+                entry_a = health._WATERLINE_CACHE[os.path.normpath(os.fspath(state_a))]
+                thread_a = entry_a.thread
+                self.assertIsNotNone(thread_a)
+                self.assertTrue(thread_a.daemon)
+                rt_a.shutdown.set()
+                thread_a.join(2.0)
+                self.assertFalse(thread_a.is_alive())
+                snap_after_stop = health.bridge_snapshot(rt_a, {})
+                self.assertEqual(snap_after_stop['status'], 'degraded')
+                self.assertFalse(entry_a.active)
+
+            # Mock runtime with non-blocking mock shutdown.wait() must not busy-loop, and mock without shutdown works.
+            mock_calls = 0
+            mock_done = threading.Event()
+
+            def count_diag(_state):
+                nonlocal mock_calls
+                mock_calls += 1
+                mock_done.set()
+                return {'flagged_count': 0, 'scanned': 0}
+
+            fake_shutdown = mock.Mock()
+            fake_shutdown.is_set.return_value = False
+            rt_mock_wait = self._runtime(state_c, shutdown=fake_shutdown)
+            rt_no_shutdown = self._runtime(state_d, omit_shutdown=True)
+            with mock.patch('covey.app.health.consumers_snapshot', return_value=self.FAKE_CONSUMERS), \
+                 mock.patch('covey.app.health.project_memory.diagnose_waterline', side_effect=count_diag):
+                health.bridge_snapshot(rt_mock_wait, {})
+                self.assertTrue(mock_done.wait(2.0))
+                time.sleep(0.08)
+                self.assertEqual(mock_calls, 1)
+                fake_shutdown.is_set.return_value = False
+                entry_c = health._WATERLINE_CACHE[os.path.normpath(os.fspath(state_c))]
+                thread_c = entry_c.thread
+                self.assertIsNotNone(thread_c)
+                fake_shutdown.is_set.return_value = True
+                thread_c.join(2.0)
+                self.assertFalse(thread_c.is_alive())
+
+                no_sd_snap = health.bridge_snapshot(rt_no_shutdown, {})
+                self.assertEqual(no_sd_snap['status'], 'ready')
+                entry_d = health._WATERLINE_CACHE[os.path.normpath(os.fspath(state_d))]
+                thread_d = entry_d.thread
+                self.assertIsNotNone(thread_d)
+                self.assertTrue(thread_d.daemon)
+                health.stop_waterline_refreshers(state_d, timeout=2.0)
+                self.assertFalse(thread_d.is_alive())
+
+
 if __name__ == '__main__':
     unittest.main()
