@@ -12,19 +12,29 @@ from covey.core.loops import degraded_workers
 from covey.core.process import process_identity
 
 WATERLINE_REFRESH_SECONDS = 60.0
-_WAIT_SLICE_SECONDS = 0.1
 _WATERLINE_LOCK = threading.Lock()
 _WATERLINE_CACHE: dict[str, _WaterlineEntry] = {}
 
 
 class _WaterlineEntry:
-    __slots__ = ('key', 'state_dir', 'value', 'refreshed_at', 'last_error', 'active', 'thread', 'stop')
+    __slots__ = (
+        'key',
+        'state_dir',
+        'value',
+        'refreshed_at',
+        'last_attempt_at',
+        'last_error',
+        'active',
+        'thread',
+        'stop',
+    )
 
     def __init__(self, key: str, state_dir):
         self.key = key
         self.state_dir = state_dir
         self.value = None
         self.refreshed_at = None
+        self.last_attempt_at = None
         self.last_error = None
         self.active = False
         self.thread = None
@@ -55,42 +65,34 @@ def _shutdown_is_set(shutdown) -> bool:
     return bool(shutdown)
 
 
-def _wait_waterline_interval(entry: _WaterlineEntry, shutdown, interval: float) -> None:
-    if interval <= 0:
-        return
-    deadline = time.monotonic() + interval
-    while not entry.stop.is_set() and not _shutdown_is_set(shutdown):
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return
-        entry.stop.wait(min(remaining, _WAIT_SLICE_SECONDS))
-
-
-def _waterline_loop(entry: _WaterlineEntry, shutdown) -> None:
+def _refresh_waterline_once(entry: _WaterlineEntry) -> None:
+    """One-shot background waterline scan (no resident loop thread)."""
     try:
-        while not entry.stop.is_set() and not _shutdown_is_set(shutdown):
-            if not os.path.isdir(entry.key):
+        if entry.stop.is_set():
+            return
+        if not os.path.isdir(entry.key):
+            with _WATERLINE_LOCK:
                 entry.stop.set()
-                break
-            try:
-                diag = project_memory.diagnose_waterline(entry.state_dir)
-                next_value = diag if isinstance(diag, dict) and diag.get('flagged_count') else None
-                with _WATERLINE_LOCK:
-                    if not entry.stop.is_set():
-                        entry.value = next_value
-                        entry.refreshed_at = time.monotonic()
-                        entry.last_error = None
-            except Exception as exc:
-                with _WATERLINE_LOCK:
-                    if not entry.stop.is_set():
-                        entry.last_error = type(exc).__name__
-            if entry.stop.is_set() or _shutdown_is_set(shutdown):
-                break
-            _wait_waterline_interval(entry, shutdown, max(0.0, float(WATERLINE_REFRESH_SECONDS)))
+                entry.value = None
+            return
+        diag = project_memory.diagnose_waterline(entry.state_dir)
+        next_value = diag if isinstance(diag, dict) and diag.get('flagged_count') else None
+        now = time.monotonic()
+        with _WATERLINE_LOCK:
+            if not entry.stop.is_set():
+                entry.value = next_value
+                entry.refreshed_at = now
+                entry.last_error = None
+    except Exception as exc:
+        with _WATERLINE_LOCK:
+            if not entry.stop.is_set():
+                entry.last_error = type(exc).__name__
     finally:
+        done_at = time.monotonic()
         with _WATERLINE_LOCK:
             entry.active = False
             entry.thread = None
+            entry.last_attempt_at = done_at
             if entry.stop.is_set() and _WATERLINE_CACHE.get(entry.key) is entry:
                 _WATERLINE_CACHE.pop(entry.key, None)
 
@@ -100,6 +102,8 @@ def _waterline_snapshot(resolved_state, runtime):
     if not key:
         return None
     shutdown = getattr(runtime, 'shutdown', None)
+    interval = max(0.0, float(WATERLINE_REFRESH_SECONDS))
+    now = time.monotonic()
     to_start = None
     with _WATERLINE_LOCK:
         entry = _WATERLINE_CACHE.get(key)
@@ -107,11 +111,13 @@ def _waterline_snapshot(resolved_state, runtime):
             entry = _WaterlineEntry(key, resolved_state)
             _WATERLINE_CACHE[key] = entry
         value = entry.value
-        if not entry.active and not _shutdown_is_set(shutdown):
+        due = entry.last_attempt_at is None or (now - entry.last_attempt_at) >= interval
+        if due and not entry.active and not _shutdown_is_set(shutdown):
             entry.active = True
+            entry.last_attempt_at = now
             thread = threading.Thread(
-                target=_waterline_loop,
-                args=(entry, shutdown),
+                target=_refresh_waterline_once,
+                args=(entry,),
                 name='bridge-waterline',
                 daemon=True,
             )

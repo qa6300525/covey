@@ -464,8 +464,8 @@ class BridgeSnapshotWaterlineTests(unittest.TestCase):
                     self.assertEqual(warmed['project_memory']['flagged_count'], 1)
 
                     # 2nd refresh raises OSError; 3rd refresh enters and blocks past the 20ms refresh window (expired).
-                    self.assertTrue(error_happened.wait(2.0))
-                    self.assertTrue(third_entered.wait(2.0))
+                    self._wait_for(lambda: (health.bridge_snapshot(rt_ok, {}), error_happened.is_set())[1])
+                    self._wait_for(lambda: (health.bridge_snapshot(rt_ok, {}), third_entered.is_set())[1])
                     time.sleep(0.03)  # Snapshot is now older than WATERLINE_REFRESH_SECONDS while refresh is stalled.
 
                     t0 = time.perf_counter()
@@ -551,20 +551,21 @@ class BridgeSnapshotWaterlineTests(unittest.TestCase):
                 )
                 self.assertEqual(snap_a['project_memory']['flagged_count'], 1)
                 self.assertEqual(snap_b['project_memory']['flagged_count'], 3)
-                # Normalized alias for state-a reuses the single background instance.
-                self.assertEqual(calls_by_dir[os.path.normpath(os.fspath(state_a))], 1)
+                # Normalized alias for state-a reuses the single cached snapshot within TTL.
+                key_a = os.path.normpath(os.fspath(state_a))
+                self.assertEqual(calls_by_dir[key_a], 1)
 
-                # Shutdown wakes and terminates the background daemon thread promptly; no new thread after shutdown.
-                entry_a = health._WATERLINE_CACHE[os.path.normpath(os.fspath(state_a))]
-                thread_a = entry_a.thread
-                self.assertIsNotNone(thread_a)
-                self.assertTrue(thread_a.daemon)
+                # One-shot background thread exits cleanly after refreshing (zero resident daemon thread).
+                entry_a = health._WATERLINE_CACHE[key_a]
+                self._wait_for(lambda: not entry_a.active and entry_a.thread is None)
+
+                # After shutdown, even when TTL expires, no new background refresh thread is started.
                 rt_a.shutdown.set()
-                thread_a.join(2.0)
-                self.assertFalse(thread_a.is_alive())
-                snap_after_stop = health.bridge_snapshot(rt_a, {})
+                with mock.patch.object(health, 'WATERLINE_REFRESH_SECONDS', 0.0, create=True):
+                    snap_after_stop = health.bridge_snapshot(rt_a, {})
                 self.assertEqual(snap_after_stop['status'], 'degraded')
                 self.assertFalse(entry_a.active)
+                self.assertEqual(calls_by_dir[key_a], 1)
 
             # Mock runtime with non-blocking mock shutdown.wait() must not busy-loop, and mock without shutdown works.
             mock_calls = 0
@@ -584,37 +585,34 @@ class BridgeSnapshotWaterlineTests(unittest.TestCase):
                  mock.patch('covey.app.health.project_memory.diagnose_waterline', side_effect=count_diag):
                 health.bridge_snapshot(rt_mock_wait, {})
                 self.assertTrue(mock_done.wait(2.0))
-                time.sleep(0.08)
+                key_c = os.path.normpath(os.fspath(state_c))
+                entry_c = health._WATERLINE_CACHE[key_c]
+                self._wait_for(lambda: not entry_c.active and entry_c.thread is None)
+                time.sleep(0.05)
                 self.assertEqual(mock_calls, 1)
-                fake_shutdown.is_set.return_value = False
-                entry_c = health._WATERLINE_CACHE[os.path.normpath(os.fspath(state_c))]
-                thread_c = entry_c.thread
-                self.assertIsNotNone(thread_c)
-                fake_shutdown.is_set.return_value = True
-                thread_c.join(2.0)
-                self.assertFalse(thread_c.is_alive())
 
                 no_sd_snap = health.bridge_snapshot(rt_no_shutdown, {})
                 self.assertEqual(no_sd_snap['status'], 'ready')
-                entry_d = health._WATERLINE_CACHE[os.path.normpath(os.fspath(state_d))]
-                thread_d = entry_d.thread
-                self.assertIsNotNone(thread_d)
-                self.assertTrue(thread_d.daemon)
+                key_d = os.path.normpath(os.fspath(state_d))
+                entry_d = health._WATERLINE_CACHE[key_d]
+                self._wait_for(lambda: not entry_d.active and entry_d.thread is None)
                 health.stop_waterline_refreshers(state_d, timeout=2.0)
-                self.assertFalse(thread_d.is_alive())
+                self.assertNotIn(key_d, health._WATERLINE_CACHE)
 
     def test_stop_refresher_wakes_without_shutdown_and_missing_state_dir_auto_exits(self):
         from covey.app import health
 
-        done_a = threading.Event()
+        entered_a = threading.Event()
+        release_a = threading.Event()
         done_b = threading.Event()
 
-        def fast_diag(state):
+        def diag_for_stop(state):
             if os.path.normpath(os.fspath(state)).endswith('state-a'):
-                done_a.set()
-            else:
-                done_b.set()
-            return {'flagged_count': 0, 'scanned': 0}
+                entered_a.set()
+                release_a.wait(0.5)
+                return {'flagged_count': 1, 'scanned': 1}
+            done_b.set()
+            return {'flagged_count': 1, 'scanned': 1}
 
         with tempfile.TemporaryDirectory() as root:
             state_a = Path(root) / 'state-a'
@@ -626,31 +624,36 @@ class BridgeSnapshotWaterlineTests(unittest.TestCase):
 
             rt_a = self._runtime(state_a)
             with mock.patch('covey.app.health.consumers_snapshot', return_value=self.FAKE_CONSUMERS), \
-                 mock.patch('covey.app.health.project_memory.diagnose_waterline', side_effect=fast_diag):
-                health.bridge_snapshot(rt_a, {})
-                self.assertTrue(done_a.wait(2.0))
-                thread_a = health._WATERLINE_CACHE[key_a].thread
-                self.assertIsNotNone(thread_a)
-                # Even without rt_a.shutdown.set(), stop_waterline_refreshers wakes and joins immediately.
-                t0 = time.perf_counter()
-                health.stop_waterline_refreshers(state_a, timeout=1.0)
-                stop_ms = (time.perf_counter() - t0) * 1000.0
-                self.assertFalse(thread_a.is_alive())
-                self.assertLess(stop_ms, 300.0)
-                self.assertNotIn(key_a, health._WATERLINE_CACHE)
+                 mock.patch('covey.app.health.project_memory.diagnose_waterline', side_effect=diag_for_stop):
+                try:
+                    health.bridge_snapshot(rt_a, {})
+                    self.assertTrue(entered_a.wait(2.0))
+                    thread_a = health._WATERLINE_CACHE[key_a].thread
+                    self.assertIsNotNone(thread_a)
+                    self.assertTrue(thread_a.daemon)
+                    release_a.set()
+                    # Even without rt_a.shutdown.set(), stop_waterline_refreshers evicts cache and joins promptly.
+                    t0 = time.perf_counter()
+                    health.stop_waterline_refreshers(state_a, timeout=1.0)
+                    stop_ms = (time.perf_counter() - t0) * 1000.0
+                    self.assertFalse(thread_a.is_alive())
+                    self.assertLess(stop_ms, 300.0)
+                    self.assertNotIn(key_a, health._WATERLINE_CACHE)
+                finally:
+                    release_a.set()
 
             rt_b = self._runtime(state_b)
             with mock.patch('covey.app.health.consumers_snapshot', return_value=self.FAKE_CONSUMERS), \
-                 mock.patch.object(health, 'WATERLINE_REFRESH_SECONDS', 0.02, create=True), \
-                 mock.patch('covey.app.health.project_memory.diagnose_waterline', side_effect=fast_diag):
+                 mock.patch.object(health, 'WATERLINE_REFRESH_SECONDS', 0.01, create=True), \
+                 mock.patch('covey.app.health.project_memory.diagnose_waterline', side_effect=diag_for_stop):
                 health.bridge_snapshot(rt_b, {})
                 self.assertTrue(done_b.wait(2.0))
-                thread_b = health._WATERLINE_CACHE[key_b].thread
-                self.assertIsNotNone(thread_b)
-                # Removing state_dir causes the background refresher to self-exit and evict its cache entry.
+                entry_b = health._WATERLINE_CACHE[key_b]
+                self._wait_for(lambda: not entry_b.active and entry_b.thread is None)
+                # Removing state_dir causes the next triggered refresh to self-exit and evict its cache entry.
                 state_b.rmdir()
-                thread_b.join(2.0)
-                self.assertFalse(thread_b.is_alive())
+                time.sleep(0.02)
+                self._wait_for(lambda: (health.bridge_snapshot(rt_b, {}), key_b not in health._WATERLINE_CACHE)[1])
                 self.assertNotIn(key_b, health._WATERLINE_CACHE)
 
 
