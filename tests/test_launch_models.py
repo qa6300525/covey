@@ -782,6 +782,42 @@ class BinaryFingerprintCatalogRefreshTest(unittest.TestCase):
         self.assertFalse(stopped)
         self.assertTrue(any("fingerprint changed" in m for m in logs))
 
+    def test_transient_backoff_caps_at_30m_and_blocks_non_credential_fingerprint_wake(self):
+        from types import SimpleNamespace
+        from covey.app import launch_models
+
+        self.assertEqual(launch_models.CATALOG_BACKOFF_MAX_SECONDS, 1800)
+        self.assertEqual(
+            [launch_models._refresh_wait_seconds(n) for n in range(6)],
+            [300, 600, 1200, 1800, 1800, 1800],
+        )
+
+        # Backends without catalog_credential_fingerprint (e.g. codex/claude/dsh) sleep the full backoff window.
+        waits = []
+
+        class FakeShutdown:
+            def is_set(self_inner):
+                return False
+
+            def wait(self_inner, seconds):
+                waits.append(seconds)
+                return False
+
+        fp_calls = []
+        app = SimpleNamespace(
+            spec=SimpleNamespace(name="codex"),
+            backend=SimpleNamespace(catalog_fingerprint=lambda _ctx: (fp_calls.append(1) or ("changed",))),
+            _catalog_transient_failures=3,
+        )
+        topics = SimpleNamespace(
+            apps={"codex": app},
+            runtime=SimpleNamespace(shutdown=FakeShutdown(), log=lambda _m: None),
+        )
+        stopped = launch_models._wait_for_next_refresh(topics, "codex", app, None, ("old",), 0.0)
+        self.assertFalse(stopped)
+        self.assertEqual(waits, [1800])
+        self.assertEqual(fp_calls, [])
+
     def test_codex_refresh_local_models_cache_runs_app_server_only_when_version_stale(self):
         import os
         import subprocess

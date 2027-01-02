@@ -308,8 +308,10 @@ def refresh_once(topics, app, ctx):
     """One background refresh of ``app``'s catalog; a failure is logged with its reason, none while the Bridge
     stops (its helper dies with it: <Backend>Catalog_helper_failed). An unexpected one is
     logged too: raised, it would end the refresh and the Harness would leave the launch card until a restart."""
-    skip = getattr(app.backend, 'catalog_refresh_skip', None)
+    skip = getattr(getattr(app, 'backend', None), 'catalog_refresh_skip', None)
     if callable(skip) and skip(ctx):
+        app._catalog_transient_failures = 0
+        _record_valid_credential_fp(app, _safe_credential_fingerprint(app, ctx))
         fp = _safe_fingerprint(app, ctx)
         if getattr(app, '_catalog_skipped_fp', _UNSET) != fp:
             _clear_skipped_catalog(ctx, app.spec.name)
@@ -317,27 +319,47 @@ def refresh_once(topics, app, ctx):
         return
     if getattr(app, '_catalog_skipped_fp', _UNSET) is not _UNSET:
         app._catalog_skipped_fp = _UNSET
+    _record_valid_credential_fp(app, _safe_credential_fingerprint(app, ctx))
     try:
         refresh_catalog(app, ctx, background=True)
     except Exception as exc:
         if topics.runtime.shutdown.is_set():
             return
+        suffix = ''
         if isinstance(exc, RuntimeError):
             note_unanswered(ctx, app.spec.name)
+            failures = int(getattr(app, '_catalog_transient_failures', 0) or 0) + 1
+            app._catalog_transient_failures = failures
+            suffix = f' backoff={int(_refresh_wait_seconds(failures))}s failures={failures}'
         elif isinstance(exc, ValueError):
             end_unanswered(ctx, app.spec.name)
+            app._catalog_transient_failures = 0
         topics.runtime.log(f'launch catalog unavailable harness={app.spec.name} error={type(exc).__name__} '
-                           f'detail={" ".join(str(exc).split())[:80]}')
+                           f'detail={" ".join(str(exc).split())[:80]}{suffix}')
+        return
+    app._catalog_transient_failures = 0
+    _record_valid_credential_fp(app, _safe_credential_fingerprint(app, ctx))
 
 
 STARTUP_STAGGER = 35  # Delay initial CLI catalog probe on multi-harness startup when a fresh cache already exists.
 CATALOG_REFRESH_SECONDS = 300
+CATALOG_BACKOFF_MAX_SECONDS = 1800  # 30 minutes cap for consecutive transient catalog refresh failures.
 FINGERPRINT_POLL_SECONDS = 5
 FINGERPRINT_MIN_GAP = 10.0
 
 
+def _refresh_wait_seconds(failures: int) -> float:
+    """Next background refresh interval: CATALOG_REFRESH_SECONDS normally, doubling per consecutive transient
+    failure up to CATALOG_BACKOFF_MAX_SECONDS (30 minutes)."""
+    base = CATALOG_REFRESH_SECONDS
+    if failures <= 0:
+        return base
+    cap = max(base, CATALOG_BACKOFF_MAX_SECONDS)
+    return min(base * (2 ** min(failures, 10)), cap)
+
+
 def _safe_fingerprint(app, ctx):
-    probe = getattr(app.backend, 'catalog_fingerprint', None)
+    probe = getattr(getattr(app, 'backend', None), 'catalog_fingerprint', None)
     if not callable(probe):
         return None
     try:
@@ -347,13 +369,61 @@ def _safe_fingerprint(app, ctx):
         return None
 
 
-def _wait_for_next_refresh(topics, name, app, ctx, last_fp, last_at: float) -> bool:
-    """Wait up to CATALOG_REFRESH_SECONDS; wake early when ``catalog_fingerprint`` changes. Returns True on stop."""
-    probe = getattr(app.backend, 'catalog_fingerprint', None)
+def _safe_credential_fingerprint(app, ctx):
+    probe = getattr(getattr(app, 'backend', None), 'catalog_credential_fingerprint', None)
     if not callable(probe):
-        return topics.runtime.shutdown.wait(CATALOG_REFRESH_SECONDS)
-    deadline = time.monotonic() + CATALOG_REFRESH_SECONDS
+        return None
+    try:
+        return probe(ctx)
+    except Exception as exc:  # noqa: BLE001 - credential check failure falls back to timed polling
+        logging.getLogger(__name__).warning('catalog credential check failed harness=%s: %s', app.spec.name, exc)
+        return None
+
+
+def _record_valid_credential_fp(app, cred_fp):
+    """Remember the latest valid non-empty credential fingerprint; never overwrite a valid one with None."""
+    if cred_fp is not None:
+        app._catalog_last_valid_cred_fp = cred_fp
+    elif getattr(app, '_catalog_last_valid_cred_fp', _UNSET) is _UNSET:
+        app._catalog_last_valid_cred_fp = None
+
+
+def _wait_for_next_refresh(topics, name, app, ctx, last_fp, last_at: float) -> bool:
+    """Wait up to CATALOG_REFRESH_SECONDS (or exponential backoff up to CATALOG_BACKOFF_MAX_SECONDS after
+    consecutive transient failures). While in backoff, ordinary fingerprint changes never puncture backoff;
+    only valid non-empty new credentials (``catalog_credential_fingerprint``) clear backoff and wake immediately.
+    Returns True on stop."""
+    backend = getattr(app, 'backend', None)
+    probe = getattr(backend, 'catalog_fingerprint', None)
+    cred_probe = getattr(backend, 'catalog_credential_fingerprint', None)
+    failures = int(getattr(app, '_catalog_transient_failures', 0) or 0)
+    in_backoff = failures > 0
+    wait_seconds = _refresh_wait_seconds(failures)
+    if in_backoff and not callable(cred_probe):
+        return topics.runtime.shutdown.wait(wait_seconds)
+    if not callable(probe) and not callable(cred_probe):
+        return topics.runtime.shutdown.wait(wait_seconds)
+    if callable(cred_probe) and getattr(app, '_catalog_last_valid_cred_fp', _UNSET) is _UNSET:
+        _record_valid_credential_fp(app, _safe_credential_fingerprint(app, ctx))
+    baseline_cred = getattr(app, '_catalog_last_valid_cred_fp', _UNSET)
+    deadline = time.monotonic() + wait_seconds
     while True:
+        if topics.runtime.shutdown.is_set():
+            return True
+        if topics.apps.get(name) is not app:
+            return True
+        if callable(cred_probe):
+            current_cred = _safe_credential_fingerprint(app, ctx)
+            if current_cred is not None and current_cred != baseline_cred:
+                app._catalog_last_valid_cred_fp = current_cred
+                if in_backoff:
+                    app._catalog_transient_failures = 0
+                    topics.runtime.log(
+                        f'launch catalog credentials updated harness={name}; clearing backoff and refreshing now'
+                    )
+                else:
+                    topics.runtime.log(f'launch catalog credentials updated harness={name}; refreshing early')
+                return False
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return False
@@ -361,12 +431,15 @@ def _wait_for_next_refresh(topics, name, app, ctx, last_fp, last_at: float) -> b
             return True
         if topics.apps.get(name) is not app:
             return True
+        if in_backoff:
+            continue
         if time.monotonic() - last_at < FINGERPRINT_MIN_GAP:
             continue
-        current = _safe_fingerprint(app, ctx)
-        if current is not None and current != last_fp:
-            topics.runtime.log(f'launch catalog fingerprint changed harness={name}; refreshing early')
-            return False
+        if callable(probe):
+            current = _safe_fingerprint(app, ctx)
+            if current is not None and current != last_fp:
+                topics.runtime.log(f'launch catalog fingerprint changed harness={name}; refreshing early')
+                return False
 
 
 def _has_fresh_catalog(ctx, name: str) -> bool:
