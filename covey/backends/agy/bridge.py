@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import hashlib
 import json
 import logging
 from pathlib import Path
@@ -51,6 +52,7 @@ import os
 import shlex
 import signal
 import sqlite3
+import stat
 import subprocess
 import sys
 import threading
@@ -112,7 +114,8 @@ REGION_RE = re.compile(
 AUTH_TIMEOUT_RE = re.compile(
     r"(?:authentication\s+failed\s+or\s+timed\s+out|auth\w*\s+timed?\s*out)[^\n]{0,120}"
     r"(?:i/o timeout|tls handshake timeout|context deadline exceeded|dial tcp|proxy|connection reset|connection refused)"
-    r"|(?:i/o timeout|tls handshake timeout|context deadline exceeded|dial tcp|proxy)[^\n]{0,120}oauth",
+    r"|(?:i/o timeout|tls handshake timeout|context deadline exceeded|dial tcp|proxy)[^\n]{0,120}oauth"
+    r"|oauth[^\n]{0,120}(?:i/o timeout|tls handshake timeout|context deadline exceeded|dial tcp|proxy|connection reset|connection refused)",
     re.I,
 )
 # Broader transient OAuth/TLS timeout signature: only turns authentication_error -> server_fault when local
@@ -270,6 +273,67 @@ AGY_SPEC = HarnessSpec(
 def native_home():
     """Where agy keeps its settings, conversations and logs."""
     return Path.home() / ".gemini" / "antigravity-cli"
+
+
+_TOKEN_READ_MAX = 65536
+
+
+def _token_file_state(path: Path) -> tuple[str, tuple | None]:
+    """Inspect one OAuth token path (following symlinks):
+    - ("valid", (name, mtime_ns, size, sha256_prefix)) when readable with non-whitespace content;
+    - ("transient_empty", None) when the path is a dangling symlink (ENOENT), empty (0 bytes / whitespace), or
+      vanishes mid-read;
+    - ("missing", None) when no file or symlink exists at ``path``.
+    """
+    is_link = path.is_symlink()
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return ("transient_empty" if is_link else "missing"), None
+    except OSError:
+        return "transient_empty", None
+    if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
+        return "transient_empty", None
+    try:
+        with path.open("rb") as handle:
+            head = handle.read(_TOKEN_READ_MAX)
+    except OSError:
+        return "transient_empty", None
+    if not head.strip():
+        return "transient_empty", None
+    digest = hashlib.sha256(head).hexdigest()[:16]
+    return "valid", (path.name, st.st_mtime_ns, st.st_size, digest)
+
+
+def _env_credential_state(env: dict) -> tuple[str, tuple | None]:
+    """Classify local credentials in ``env``:
+    - ("valid", (env_flags, valid_files)): non-empty env auth or at least one readable non-empty token file
+      (or macOS Keychain installation_id);
+    - ("transient_empty", None): no valid credential readable, and at least one token path is a dangling symlink
+      or empty/unreadable file;
+    - ("missing", None): no env auth and no token files or symlinks exist.
+    """
+    env_flags = tuple(bool(str(env.get(name) or "").strip()) for name in agy_home.SIGN_IN_ENV)
+    cli_dir = agy_home.real_home(env) / agy_home.GEMINI / agy_home.CLI
+    valid_files = []
+    saw_transient_empty = False
+    for name in agy_home.TOKENS:
+        state, entry = _token_file_state(cli_dir / name)
+        if state == "valid":
+            valid_files.append(entry)
+        elif state == "transient_empty":
+            saw_transient_empty = True
+    if any(env_flags) or valid_files:
+        return "valid", (env_flags, tuple(valid_files))
+    if sys.platform == "darwin":
+        state, entry = _token_file_state(cli_dir / "installation_id")
+        if state == "valid":
+            return "valid", (env_flags, (entry,))
+        if state == "transient_empty":
+            saw_transient_empty = True
+    if saw_transient_empty:
+        return "transient_empty", None
+    return "missing", None
 
 
 class AntigravitySessionStore:
@@ -1503,6 +1567,35 @@ class AntigravityBackend(BackendRuntime):
             pass
         return env, account
 
+    def _valid_auth_cache(self) -> dict:
+        cache = getattr(self, "_native_catalog_last_valid_auth", None)
+        if cache is None:
+            cache = {}
+            self._native_catalog_last_valid_auth = cache
+        return cache
+
+    def _remember_valid_auth(self, cache_key: tuple, auth_fp, cred_fp) -> None:
+        self._valid_auth_cache()[cache_key] = (auth_fp, cred_fp)
+
+    def _last_valid_auth(self, cache_key: tuple):
+        return self._valid_auth_cache().get(cache_key)
+
+    def _has_valid_auth(self, cache_key: tuple) -> bool:
+        return cache_key in self._valid_auth_cache()
+
+    def _stable_auth_fingerprint(self, cache_key: tuple, env: dict):
+        """Auth fingerprint that ignores transient symlink read-empty / ENOENT by retaining the last valid
+        non-empty auth fingerprint for ``cache_key``."""
+        cred_state, cred_fp = _env_credential_state(env)
+        raw_fp = agy_home.auth_fingerprint(env)
+        if cred_state == "valid":
+            self._remember_valid_auth(cache_key, raw_fp, cred_fp)
+            return raw_fp
+        saved = self._last_valid_auth(cache_key)
+        if saved is not None:
+            return saved[0]
+        return raw_fp
+
     def _login_held_fingerprint(self, ctx, base: dict) -> tuple | None:
         """Auth-fingerprint tuple across every enabled account when all are held out for login or unsigned-in
         with unchanged token file marks; None otherwise."""
@@ -1518,23 +1611,26 @@ class AntigravityBackend(BackendRuntime):
         logins = state.get("login")
         logins = logins if isinstance(logins, dict) else {}
         real = agy_home.real_home(base)
+        state_key = str(getattr(ctx, "state_dir", None) or "")
         entries = []
         for account in listed:
             acc_env = base if account.home is None else {**base, "HOME": str(account.home)}
-            fp = agy_home.auth_fingerprint(acc_env)
+            acc_key = (state_key, account.name)
+            fp = self._stable_auth_fingerprint(acc_key, acc_env)
             row = logins.get(account.name)
             held_by_record = (
                 isinstance(row, dict)
                 and row.get("reason") != "eligibility"
                 and row.get("mark", False) == accounts.login_mark(account, real)
             )
-            if not held_by_record and agy_home.signed_in(acc_env):
+            if not held_by_record and (agy_home.signed_in(acc_env) or self._has_valid_auth(acc_key)):
                 return None
             entries.append((account.name, fp))
         return tuple(entries)
 
     def _single_account_unlogged_fingerprint(self, ctx, base: dict):
-        """Auth fingerprint when running in single-account mode with no local agy login (token file or env); None otherwise."""
+        """Auth fingerprint when running in single-account mode with no local agy login (token file or env); None
+        otherwise (including transient symlink read-empty / ENOENT states)."""
         if device_of(ctx):
             return None
         try:
@@ -1542,9 +1638,49 @@ class AntigravityBackend(BackendRuntime):
                 return None
         except ValueError:
             pass
+        cache_key = (str(getattr(ctx, "state_dir", None) or ""), "")
+        cred_state, _cred_fp = _env_credential_state(base)
+        if cred_state == "transient_empty" or self._has_valid_auth(cache_key):
+            return None
         if not agy_home.signed_in(base):
             return agy_home.auth_fingerprint(base)
         return None
+
+    def catalog_credential_fingerprint(self, ctx):
+        """Fingerprint of valid, non-empty native credentials only (for clearing transient backoff on real re-login).
+        Returns None when credentials are missing, empty, or transiently unreadable (dangling symlink / ENOENT), so
+        transient races and unrelated fingerprint changes never puncture backoff."""
+        if device_of(ctx):
+            return None
+        base = native_env(self.environment(ctx))
+        state_key = str(getattr(ctx, "state_dir", None) or "")
+        try:
+            listed = accounts.load(base)
+        except ValueError:
+            listed = ()
+        if listed:
+            entries = []
+            any_valid_now = False
+            for account in listed:
+                acc_env = base if account.home is None else {**base, "HOME": str(account.home)}
+                acc_key = (state_key, account.name)
+                cred_state, cred_fp = _env_credential_state(acc_env)
+                if cred_state == "valid":
+                    any_valid_now = True
+                    self._remember_valid_auth(acc_key, agy_home.auth_fingerprint(acc_env), cred_fp)
+                    entries.append((account.name, cred_fp))
+                else:
+                    saved = self._last_valid_auth(acc_key)
+                    if saved is not None:
+                        entries.append((account.name, saved[1]))
+            return ("multi", tuple(entries)) if any_valid_now and entries else None
+        env, account = self._native_catalog_env(ctx, base)
+        cache_key = (state_key, account)
+        cred_state, cred_fp = _env_credential_state(env)
+        if cred_state != "valid":
+            return None
+        self._remember_valid_auth(cache_key, agy_home.auth_fingerprint(env), cred_fp)
+        return ("single", account, cred_fp)
 
     def catalog_fingerprint(self, ctx):
         """Stat-only fingerprint of the active native Antigravity login, account, CLI command, refresh hint, and login-hold state."""
@@ -1560,7 +1696,9 @@ class AntigravityBackend(BackendRuntime):
                 hint_mtime = (Path(ctx.state_dir) / "launch-models" / REFRESH_HINT_FILE).stat().st_mtime_ns
             except OSError:
                 hint_mtime = 0
-        return account, agy_home.auth_fingerprint(env), command_fingerprint(getattr(ctx, "backend_cmd", None) or ("agy",)), hint_mtime, held_fp
+        cache_key = (str(getattr(ctx, "state_dir", None) or ""), account)
+        auth_fp = self._stable_auth_fingerprint(cache_key, env)
+        return account, auth_fp, command_fingerprint(getattr(ctx, "backend_cmd", None) or ("agy",)), hint_mtime, held_fp
 
     def catalog_refresh_skip(self, ctx) -> bool:
         """Skip periodic background refresh while native agy is unsigned-in or all enabled accounts stay login-held
@@ -1597,12 +1735,40 @@ class AntigravityBackend(BackendRuntime):
                     "agy models native probe skipped (not signed in; waiting for auth fingerprint change)",
                 )
             return True
-        env, _account = self._native_catalog_env(ctx, base)
-        fail_key = (str(ctx.state_dir), "auth_fail", agy_home.auth_fingerprint(env))
+        env, account = self._native_catalog_env(ctx, base)
+        cache_key = (str(ctx.state_dir), account)
+        fail_key = (str(ctx.state_dir), "auth_fail", self._stable_auth_fingerprint(cache_key, env))
         if getattr(self, "_native_catalog_auth_fail_fp", None) == fail_key:
             return True
         self._native_catalog_skip_fp = None
         return False
+
+    def _is_catalog_auth_failure(
+        self,
+        output: str,
+        env: dict,
+        cache_key: tuple,
+        cred_fp_before,
+        *,
+        background: bool,
+    ) -> bool:
+        """Whether non-zero ``agy models`` output is a genuine sign-out rather than a transient OAuth/TLS/proxy
+        timeout or a concurrent symlink read-empty/ENOENT token swap."""
+        if not auth_failure(output):
+            return False
+        cleaned = ERROR_ID_RE.sub("", output or "")
+        cred_state_after, cred_fp_after = _env_credential_state(env)
+        signed_in_now = cred_state_after == "valid" or agy_home.signed_in(env)
+        if signed_in_now and AUTH_TRANSIENT_RE.search(cleaned) and not LOGIN_PROMPT_RE.search(cleaned):
+            return False
+        if background:
+            if cred_state_after == "transient_empty":
+                return False
+            if cred_state_after == "missing" and self._has_valid_auth(cache_key):
+                return False
+            if cred_fp_before is not None and cred_fp_after != cred_fp_before:
+                return False
+        return True
 
     def refresh_model_catalog_background(self, ctx):
         """Background periodic catalog refresh; records auth failure fingerprints to avoid repeated log spam."""
@@ -1613,6 +1779,14 @@ class AntigravityBackend(BackendRuntime):
         Runs inside ``ScratchHome`` (login only, no conversations) so non-topic invocations never touch conversation DBs."""
         base = native_env(self.environment(ctx))
         env, account = self._native_catalog_env(ctx, base)
+        cache_key = (str(ctx.state_dir), account)
+        cred_state_before, cred_fp_before = _env_credential_state(env)
+        if cred_state_before == "valid":
+            self._remember_valid_auth(cache_key, agy_home.auth_fingerprint(env), cred_fp_before)
+        elif background and (cred_state_before == "transient_empty" or self._has_valid_auth(cache_key)):
+            # Symlink read-empty or transient ENOENT during concurrent token refresh: never poison
+            # _native_catalog_auth_fail_fp and let launch_models keep the last good catalog with backoff.
+            raise RuntimeError("agy 登录凭据暂时不可读（瞬态读空/ENOENT）")
         if not agy_home.signed_in(env):
             raise ValueError(NOT_LOGGED_IN)
         try:
@@ -1625,17 +1799,19 @@ class AntigravityBackend(BackendRuntime):
         except OSError as exc:
             raise ValueError(f"agy 不能运行：{exc.strerror or exc}") from None
         if done.returncode != 0:
-            if AUTH_RE.search(done.stderr + done.stdout):
+            combined = f"{done.stderr or ''}\n{done.stdout or ''}"
+            if self._is_catalog_auth_failure(combined, env, cache_key, cred_fp_before, background=background):
                 if background:
                     held_fp = self._login_held_fingerprint(ctx, base)
                     if held_fp is not None:
                         self._native_catalog_auth_fail_fp = (str(ctx.state_dir), "held", held_fp)
                     else:
                         self._native_catalog_auth_fail_fp = (
-                            str(ctx.state_dir), "auth_fail", agy_home.auth_fingerprint(env),
+                            str(ctx.state_dir), "auth_fail", self._stable_auth_fingerprint(cache_key, env),
                         )
                 raise ValueError(NOT_LOGGED_IN)
-            # A command failure yielded no list. Let the launch menu keep the last verified catalog temporarily.
+            # A command failure (or transient OAuth/TLS timeout / symlink race) yielded no list.
+            # Let the launch menu keep the last verified catalog temporarily.
             raise RuntimeError(f"agy models 失败（退出码 {done.returncode}）")
         catalog = models_from_listing(done.stdout)
         if not catalog:
