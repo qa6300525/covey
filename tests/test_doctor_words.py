@@ -203,8 +203,9 @@ class ProjectMemoryDoctorTest(unittest.TestCase):
 
     def test_project_memory_waterline_surfaces_as_note_without_degrading_service(self):
         import threading
+        import time
         from types import SimpleNamespace
-        from covey.app.health import bridge_snapshot
+        from covey.app import health
         from covey.core import project_memory as pm, projects
         now = 1_760_000_000.0
         with tempfile.TemporaryDirectory() as tmp:
@@ -240,7 +241,15 @@ class ProjectMemoryDoctorTest(unittest.TestCase):
                 "card.action.trigger": {"ready": True, "handling_seconds": 0},
             }
             with mock.patch("covey.app.health.consumers_snapshot", return_value=fake_consumers):
-                snap = bridge_snapshot(rt, {})
+                try:
+                    deadline = time.monotonic() + 2.0
+                    snap = health.bridge_snapshot(rt, {})
+                    while "project_memory" not in snap and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                        snap = health.bridge_snapshot(rt, {})
+                finally:
+                    rt.shutdown.set()
+                    health.stop_waterline_refreshers(state, timeout=2.0)
             self.assertEqual(snap["status"], "ready")
             self.assertEqual(snap["project_memory"]["flagged_count"], 2)
 

@@ -12,7 +12,7 @@ from covey.core.loops import degraded_workers
 from covey.core.process import process_identity
 
 WATERLINE_REFRESH_SECONDS = 60.0
-_MOCK_SHUTDOWN_POLL_SECONDS = 0.05
+_WAIT_SLICE_SECONDS = 0.1
 _WATERLINE_LOCK = threading.Lock()
 _WATERLINE_CACHE: dict[str, _WaterlineEntry] = {}
 
@@ -58,34 +58,20 @@ def _shutdown_is_set(shutdown) -> bool:
 def _wait_waterline_interval(entry: _WaterlineEntry, shutdown, interval: float) -> None:
     if interval <= 0:
         return
-    wait = getattr(shutdown, 'wait', None)
-    if callable(wait):
-        started = time.monotonic()
-        try:
-            wait(interval)
-        except TypeError:
-            pass
-        else:
-            if entry.stop.is_set() or _shutdown_is_set(shutdown):
-                return
-            remaining = interval - (time.monotonic() - started)
-            if remaining <= 0:
-                return
-            interval = remaining
-    if shutdown is None or not callable(getattr(shutdown, 'is_set', None)):
-        entry.stop.wait(interval)
-        return
     deadline = time.monotonic() + interval
     while not entry.stop.is_set() and not _shutdown_is_set(shutdown):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return
-        entry.stop.wait(min(remaining, _MOCK_SHUTDOWN_POLL_SECONDS))
+        entry.stop.wait(min(remaining, _WAIT_SLICE_SECONDS))
 
 
 def _waterline_loop(entry: _WaterlineEntry, shutdown) -> None:
     try:
         while not entry.stop.is_set() and not _shutdown_is_set(shutdown):
+            if not os.path.isdir(entry.key):
+                entry.stop.set()
+                break
             try:
                 diag = project_memory.diagnose_waterline(entry.state_dir)
                 next_value = diag if isinstance(diag, dict) and diag.get('flagged_count') else None

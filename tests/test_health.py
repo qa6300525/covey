@@ -603,6 +603,56 @@ class BridgeSnapshotWaterlineTests(unittest.TestCase):
                 health.stop_waterline_refreshers(state_d, timeout=2.0)
                 self.assertFalse(thread_d.is_alive())
 
+    def test_stop_refresher_wakes_without_shutdown_and_missing_state_dir_auto_exits(self):
+        from covey.app import health
+
+        done_a = threading.Event()
+        done_b = threading.Event()
+
+        def fast_diag(state):
+            if os.path.normpath(os.fspath(state)).endswith('state-a'):
+                done_a.set()
+            else:
+                done_b.set()
+            return {'flagged_count': 0, 'scanned': 0}
+
+        with tempfile.TemporaryDirectory() as root:
+            state_a = Path(root) / 'state-a'
+            state_b = Path(root) / 'state-b'
+            state_a.mkdir()
+            state_b.mkdir()
+            key_a = os.path.normpath(os.fspath(state_a))
+            key_b = os.path.normpath(os.fspath(state_b))
+
+            rt_a = self._runtime(state_a)
+            with mock.patch('covey.app.health.consumers_snapshot', return_value=self.FAKE_CONSUMERS), \
+                 mock.patch('covey.app.health.project_memory.diagnose_waterline', side_effect=fast_diag):
+                health.bridge_snapshot(rt_a, {})
+                self.assertTrue(done_a.wait(2.0))
+                thread_a = health._WATERLINE_CACHE[key_a].thread
+                self.assertIsNotNone(thread_a)
+                # Even without rt_a.shutdown.set(), stop_waterline_refreshers wakes and joins immediately.
+                t0 = time.perf_counter()
+                health.stop_waterline_refreshers(state_a, timeout=1.0)
+                stop_ms = (time.perf_counter() - t0) * 1000.0
+                self.assertFalse(thread_a.is_alive())
+                self.assertLess(stop_ms, 300.0)
+                self.assertNotIn(key_a, health._WATERLINE_CACHE)
+
+            rt_b = self._runtime(state_b)
+            with mock.patch('covey.app.health.consumers_snapshot', return_value=self.FAKE_CONSUMERS), \
+                 mock.patch.object(health, 'WATERLINE_REFRESH_SECONDS', 0.02, create=True), \
+                 mock.patch('covey.app.health.project_memory.diagnose_waterline', side_effect=fast_diag):
+                health.bridge_snapshot(rt_b, {})
+                self.assertTrue(done_b.wait(2.0))
+                thread_b = health._WATERLINE_CACHE[key_b].thread
+                self.assertIsNotNone(thread_b)
+                # Removing state_dir causes the background refresher to self-exit and evict its cache entry.
+                state_b.rmdir()
+                thread_b.join(2.0)
+                self.assertFalse(thread_b.is_alive())
+                self.assertNotIn(key_b, health._WATERLINE_CACHE)
+
 
 if __name__ == '__main__':
     unittest.main()
